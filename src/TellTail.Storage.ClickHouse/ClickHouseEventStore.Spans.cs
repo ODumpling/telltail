@@ -32,6 +32,12 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     internal long TraceSpillBytes { get; set; } = ClickHouseOptions.DefaultSpillBytes;
 
     /// <summary>
+    /// Tests: the most bytes a trace search's candidate ids may take (<see cref="CandidateSetSetting"/>; 0 sends none) in
+    /// place of <see cref="TraceSpillBytes"/>, so a sort spilling at a few KiB doesn't refuse a few thousand candidates.
+    /// </summary>
+    internal long? CandidateSetBytes { get; set; }
+
+    /// <summary>
     /// From this many characters of filter SQL, a trace search's filter is heavy (#210): the query writes it once, for
     /// each first copy, rather than also to pick the candidate traces (which are then every trace with a span in range),
     /// and the search runs one at a time on each TellTail node. Analysing a filter that reads attributes hundreds of
@@ -139,8 +145,12 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// <summary>
     /// The trace's spans through the trace id bloom filter. A span stored twice (e.g. a client retry after a lost
     /// response) is returned once, the first ingested (<see cref="FirstCopyOrder"/>; copies equal in all of it, by
-    /// <see cref="CopyTieBreak"/>), with LIMIT 1 BY on every server, unlike trace search (<see cref="FirstCopies"/>): its
-    /// keys are one trace's spans, and on ClickHouse 25.8 the window took a 10-span trace twice as long (8 ms against 4).
+    /// <see cref="CopyTieBreak"/>), as trace search keeps them (<see cref="FirstCopies"/>): with the window where LIMIT 1 BY
+    /// holds a key per span until the query ends (before 26.8), as a runaway trace of millions of spans would (#349).
+    /// Measured on ClickHouse 25.8 (the median of 200 runs after 20 warm-ups), the window took a 10-span trace 3 to 6 ms
+    /// longer than LIMIT 1 BY and a 10,000-span trace 1.1 to 1.3 times as long, within #349's rule for using it on every
+    /// trace (10 ms, 1.5 times); spilling at 32 MiB, a 2.5-million-span trace peaked at 233 to 319 MiB against 614 to
+    /// 642 MiB with LIMIT 1 BY (<c>ClickHouseSpillMemoryTests</c>).
     /// </summary>
     public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default) =>
         GetTraceAsync(traceId, limit, null, cancellationToken);
@@ -158,11 +168,11 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             AddParameters(parameters, scope.Parameters);
         }
 
+        var copies = FirstCopies(SpanColumns, SpanColumns, "FROM spans WHERE trace_id = {trace_id:String}", "span_id", $"{FirstCopyOrder}, {CopyTieBreak}");
         var sql =
             $$"""
             SELECT {{SpanColumns}} FROM (
-                SELECT {{SpanColumns}} FROM spans WHERE trace_id = {trace_id:String}
-                ORDER BY span_id, {{FirstCopyOrder}}, {{CopyTieBreak}} LIMIT 1 BY span_id
+                {{copies}}
             )
             {{(scope is null ? "" : "WHERE " + scope.Sql)}}
             ORDER BY start, span_id
@@ -173,6 +183,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         // the first copies spills past TraceSpillBytes, whatever the server's free memory (ReadSpillingSortAsync).
         var settings = new Dictionary<string, object>();
         AddSpillLimits(settings, TraceSpillBytes, groupBy: false);
+        AddFirstCopySettings(settings);
         return await ReadSpillingSortAsync(sql, parameters, async reader =>
         {
             var spans = new List<Span>();
@@ -285,7 +296,9 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// a filter; <see cref="FirstCopies"/>), which, with the aggregation by trace, spills to disk past
     /// <see cref="TraceSpillBytes"/>; on a server whose aggregations don't measure their own size, the aggregation spills
     /// by its keys (<see cref="SpillAggregationsByKeys"/>), on one thread. What still grows with the data: the candidate
-    /// ids (a set of every candidate trace's id) and, merging a spilled sort, a block and a read buffer per file (the
+    /// ids (a set of every candidate trace's id, which doesn't spill: newest first, the search reads the newest of them
+    /// first, <see cref="TraceSearchWindowSteps"/>, and past <see cref="TraceSpillBytes"/> the search is refused,
+    /// <see cref="CandidateSetSetting"/>) and, merging a spilled sort, a block and a read buffer per file (the
     /// sorted spans over the limit's share of a thread). (A GROUP BY with argMin, as the service map keeps its copies,
     /// measured four to ten times slower, and four times the memory without spilling.) The filter
     /// is written twice, for the candidates and for each first copy; a heavy one (<see cref="TraceFilterWeight"/>)
@@ -335,19 +348,153 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         }
 
         parameters.AddParameter("limit", search.Limit);
-        var order = search.Sort == TraceSort.Duration ? "trace_duration DESC, trace_id" : "trace_start DESC, trace_id DESC";
-        var copies = FirstCopies(
-            "trace_id, span_id, parent_span_id, name, service, start, duration_ns, status, "
-                + $"{(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")} AS is_match, ({inScope}) AS in_scope",
-            "trace_id, span_id, parent_span_id, name, service, start, duration_ns, status, is_match, in_scope",
-            $"""
-            FROM spans
-            WHERE trace_id IN (
-                SELECT DISTINCT trace_id FROM spans
-                {(candidates.Count == 0 ? "" : "WHERE " + string.Join(" AND ", candidates))}
-            )
-            """,
-            "trace_id, span_id", FirstCopyOrder, orderColumns: "ingested_at");
+        var newestFirst = search.Sort != TraceSort.Duration;
+        var order = newestFirst ? "trace_start DESC, trace_id DESC" : "trace_duration DESC, trace_id";
+        // Newest first, the candidates are read from the newest window that fills the page (TraceSearchWindowSteps): its
+        // start bounds the candidates alone, the range still decides what matches (is_match).
+        var windows = newestFirst && TraceSearchWindows && search.Limit > 0
+            ? TraceSearchWindowStarts(search.From, search.To ?? search.Now ?? Time.GetUtcNow())
+            : [];
+        string Sql(DateTimeOffset? windowStart)
+        {
+            var candidatesIn = windowStart is { } start
+                ? [.. candidates, $"start >= {ClickHouseDialect.Bound("{window_from:DateTime64(9, 'UTC')}", start)}"]
+                : candidates;
+            var copies = FirstCopies(
+                "trace_id, span_id, parent_span_id, name, service, start, duration_ns, status, "
+                    + $"{(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")} AS is_match, ({inScope}) AS in_scope",
+                "trace_id, span_id, parent_span_id, name, service, start, duration_ns, status, is_match, in_scope",
+                $"""
+                FROM spans
+                WHERE trace_id IN (
+                    SELECT DISTINCT trace_id FROM spans
+                    {(candidatesIn.Count == 0 ? "" : "WHERE " + string.Join(" AND ", candidatesIn))}
+                )
+                """,
+                "trace_id, span_id", FirstCopyOrder, orderColumns: "ingested_at");
+            return Summaries(copies, order);
+        }
+
+        // The first-copy sort spills once one of its streams holds more than its share of TraceSpillBytes, whatever
+        // the server's free memory (ReadSpillingSortAsync); the outer ORDER BY keeps only the LIMIT's rows.
+        var settings = new Dictionary<string, object>();
+        AddSpillLimits(settings, TraceSpillBytes);
+        AddFirstCopySettings(settings);
+        AddAggregationSpill(settings, TraceSpillBytes);
+        AddTwoLevelAggregation(settings);
+        if (heavy)
+        {
+            await _heavyTraceSearches.WaitAsync(cancellationToken);
+        }
+
+        try
+        {
+            // Each window in turn (the heavy search's turn held throughout), then the whole range: a page of the limit's
+            // traces whose last starts in the window is the whole range's (TraceSearchPageIsFinal).
+            foreach (var start in windows)
+            {
+                var windowed = new ClickHouseParameterCollection();
+                foreach (var parameter in parameters.Cast<ClickHouseDbParameter>())
+                {
+                    windowed.AddParameter(parameter.ParameterName, parameter.Value);
+                }
+
+                windowed.AddParameter("window_from", Microseconds(start));
+                var page = await ReadTraceSummariesAsync(Sql(start), windowed, settings, oldAnalyzer, cancellationToken);
+                if (TraceSearchPageIsFinal(page, search.Limit, start))
+                {
+                    return page;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            return await ReadTraceSummariesAsync(Sql(null), parameters, settings, oldAnalyzer, cancellationToken);
+        }
+        catch (ClickHouseServerException e) when (heavy && e.ErrorCode == MemoryLimitExceeded)
+        {
+            // Analysing the filter alone can take most of a GiB (HeavyTraceFilterSql), and the candidates are every trace
+            // with a span in range, whose ids ClickHouse holds in memory: a server with less to give a query refuses it,
+            // which a 400 says rather than a server error.
+            throw new QueryTooLargeException(
+                "The filter is too large for ClickHouse to run over this time range within the memory it gives one query. Shorten the filter or narrow the time range, then try again.");
+        }
+        catch (ClickHouseServerException e) when (e.ErrorCode == SetSizeLimitExceeded)
+        {
+            // The candidate trace ids passed CandidateSetSetting (TraceSpillBytes): a bounded refusal, a 400, rather than
+            // a set that grows with the traces in range.
+            throw new QueryTooLargeException(TooManyTraces);
+        }
+        finally
+        {
+            if (heavy)
+            {
+                _heavyTraceSearches.Release();
+            }
+        }
+    }
+
+    /// <summary>The refusal of a trace search whose candidate trace ids pass <see cref="CandidateSetSetting"/>.</summary>
+    internal const string TooManyTraces = "Too many traces in this time range; narrow it or add a filter.";
+
+    // SET_SIZE_LIMIT_EXCEEDED: a set (the candidate trace ids) past max_bytes_in_set, with set_overflow_mode 'throw'.
+    private const int SetSizeLimitExceeded = 191;
+
+    /// <summary>
+    /// The windows a newest-first trace search reads its candidates from before the whole range (#349): the last 15
+    /// minutes of the range, then 2 hours, then a day. A trace whose matching spans all start before a window's start
+    /// starts before it too, so a page of the search's limit whose last trace starts in the window is the whole range's
+    /// (<see cref="TraceSearchPageIsFinal"/>); otherwise the next, wider window, then the whole range as before. A window
+    /// as wide as the range or wider is skipped, and so are the wider ones: at most three queries more. Each holds the ids
+    /// of the traces with a matching span in its window, rather than in the range. Longest first has no such bound.
+    /// </summary>
+    internal static readonly TimeSpan[] TraceSearchWindowSteps = [TimeSpan.FromMinutes(15), TimeSpan.FromHours(2), TimeSpan.FromDays(1)];
+
+    /// <summary>
+    /// Whether newest-first trace searches read their candidates by <see cref="TraceSearchWindowSteps"/> (on); off reads
+    /// the whole range at once. Settable so tests measure one query.
+    /// </summary>
+    internal bool TraceSearchWindows { get; set; } = true;
+
+    /// <summary>
+    /// The starts of the windows (<see cref="TraceSearchWindowSteps"/>) a newest-first search of the range from
+    /// <paramref name="from"/> (null: none) to <paramref name="end"/> (its end, or now without one) reads, narrowest first,
+    /// in whole microseconds (as the bound is sent): those after <paramref name="from"/>.
+    /// </summary>
+    internal static IReadOnlyList<DateTimeOffset> TraceSearchWindowStarts(DateTimeOffset? from, DateTimeOffset end)
+    {
+        var starts = new List<DateTimeOffset>(TraceSearchWindowSteps.Length);
+        foreach (var width in TraceSearchWindowSteps)
+        {
+            if (end - DateTimeOffset.MinValue <= width)
+            {
+                break;
+            }
+
+            var start = end.ToUniversalTime() - width;
+            start = new DateTimeOffset(start.UtcTicks - start.UtcTicks % 10, TimeSpan.Zero);
+            if (start <= from)
+            {
+                break;
+            }
+
+            starts.Add(start);
+        }
+
+        return starts;
+    }
+
+    /// <summary>
+    /// Whether a page read from the candidates of the window from <paramref name="windowStart"/> is the whole range's
+    /// (<see cref="TraceSearchWindowSteps"/>): it holds <paramref name="limit"/> traces and the last starts in the window.
+    /// A trace with no matching span in the window starts before it, so after every trace on the page.
+    /// </summary>
+    internal static bool TraceSearchPageIsFinal(IReadOnlyList<TraceSummary> page, int limit, DateTimeOffset windowStart) =>
+        limit > 0 && page.Count >= limit && page[^1].Start >= windowStart;
+
+    // The trace summaries (newest first or longest first, by order) of the first copies copies gives, and of the traces
+    // where one of those still matches.
+    private static string Summaries(string copies, string order) =>
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
         // Candidates: traces with a matching span in range (any copy). Then their spans, each once (first by
         // FirstCopyOrder: the copy the waterfall shows, but of copies tied on it, any one, which summarizes the same but
@@ -355,7 +502,6 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         // root is the parentless span, else the earliest; of those that start together, the lowest span id (each span is
         // there once, #320): argMin over (has parent, start, span id), as the embedded store's; a tuple value, so a root
         // without a service doesn't take a child's. Durations are summed in 128 bits, then capped to 64.
-        var sql =
             $$"""
             SELECT trace_id,
                    min(start) AS trace_start,
@@ -375,54 +521,28 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             LIMIT {limit:UInt32}
             """;
 
-        // The first-copy sort spills once one of its streams holds more than its share of TraceSpillBytes, whatever
-        // the server's free memory (ReadSpillingSortAsync); the outer ORDER BY keeps only the LIMIT's rows.
-        var settings = new Dictionary<string, object>();
-        AddSpillLimits(settings, TraceSpillBytes);
-        AddFirstCopySettings(settings);
-        AddAggregationSpill(settings, TraceSpillBytes);
-        AddTwoLevelAggregation(settings);
-        if (heavy)
+    // Reads a trace search's summaries (Summaries), its first-copy sort and aggregation spilling at TraceSpillBytes and its
+    // candidate ids refused past it (CandidateSetSetting).
+    private Task<List<TraceSummary>> ReadTraceSummariesAsync(
+        string sql, ClickHouseParameterCollection parameters, Dictionary<string, object> settings, bool oldAnalyzer, CancellationToken cancellationToken) =>
+        ReadSpillingSortAsync(sql, parameters, async reader =>
         {
-            await _heavyTraceSearches.WaitAsync(cancellationToken);
-        }
-
-        try
-        {
-            return await ReadSpillingSortAsync(sql, parameters, async reader =>
+            var traces = new List<TraceSummary>();
+            while (await reader.ReadAsync(cancellationToken))
             {
-                var traces = new List<TraceSummary>();
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    var root = (System.Runtime.CompilerServices.ITuple)reader.GetValue(3);
-                    traces.Add(new TraceSummary(
-                        reader.GetString(0),
-                        Utc(reader.GetValue(1)),
-                        Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
-                        (string)root[0]!,
-                        root[1] as string,
-                        Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture),
-                        Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture),
-                        Convert.ToBoolean(reader.GetValue(6), CultureInfo.InvariantCulture)));
-                }
-
-                return traces;
-            }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent, sortByBytes: TraceSpillBytes > 0, threadsFor: TraceSpillBytes);
-        }
-        catch (ClickHouseServerException e) when (heavy && e.ErrorCode == MemoryLimitExceeded)
-        {
-            // Analysing the filter alone can take most of a GiB (HeavyTraceFilterSql), and the candidates are every trace
-            // with a span in range, whose ids ClickHouse holds in memory: a server with less to give a query refuses it,
-            // which a 400 says rather than a server error.
-            throw new QueryTooLargeException(
-                "The filter is too large for ClickHouse to run over this time range within the memory it gives one query. Shorten the filter or narrow the time range, then try again.");
-        }
-        finally
-        {
-            if (heavy)
-            {
-                _heavyTraceSearches.Release();
+                var root = (System.Runtime.CompilerServices.ITuple)reader.GetValue(3);
+                traces.Add(new TraceSummary(
+                    reader.GetString(0),
+                    Utc(reader.GetValue(1)),
+                    Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
+                    (string)root[0]!,
+                    root[1] as string,
+                    Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture),
+                    Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture),
+                    Convert.ToBoolean(reader.GetValue(6), CultureInfo.InvariantCulture)));
             }
-        }
-    }
+
+            return traces;
+        }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent, sortByBytes: TraceSpillBytes > 0,
+            threadsFor: TraceSpillBytes, setBytes: CandidateSetBytes ?? TraceSpillBytes);
 }

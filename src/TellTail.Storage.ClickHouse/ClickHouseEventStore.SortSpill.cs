@@ -107,6 +107,20 @@ public sealed partial class ClickHouseEventStore
     internal long AggregationSpillGrowth { get; set; } = 2;
 
     /// <summary>
+    /// The setting that caps the bytes of a set a query builds for IN from a subquery (<c>max_bytes_in_set</c>; none by
+    /// default): a trace search's candidate trace ids, which don't spill (#349). Sent at <see cref="TraceSpillBytes"/>
+    /// (none at 0) with <see cref="CandidateSetOverflowSetting"/> at <c>throw</c>, so a search with more candidates fails
+    /// with SET_SIZE_LIMIT_EXCEEDED, refused as too large (a 400), rather than holding a set that grows with the traces in
+    /// its range: at 512 MiB, about 6 million candidate traces on ClickHouse 26.11 and 10 million on 25.8 (87 and 52 bytes
+    /// a trace id, in a set of 120,000). A server whose profile rejects either gets the query again without both, as for
+    /// the spill settings.
+    /// </summary>
+    internal const string CandidateSetSetting = "max_bytes_in_set";
+
+    /// <inheritdoc cref="CandidateSetSetting"/>
+    internal const string CandidateSetOverflowSetting = "set_overflow_mode";
+
+    /// <summary>
     /// The setting that caps a query's threads (<c>max_threads</c>; by default one per core, shown as <c>auto(N)</c>).
     /// Read when the store opens (<see cref="ServerThreads"/>), and lowered for the reads that spill (see
     /// <see cref="SpillThreadCap"/>).
@@ -416,6 +430,7 @@ public sealed partial class ClickHouseEventStore
     private readonly SpillSetting _oldAnalyzer = new(OldAnalyzerSetting, OldAnalyzerName());
     private readonly SpillSetting _sharedSnapshot = new(SharedSnapshotSetting, SharedSnapshotName());
     private readonly SpillSetting _threads = new(ThreadsSetting, ThreadsName());
+    private readonly SpillSetting _candidateSet = new(CandidateSetSetting, CandidateSetName(), CandidateSetOverflowSetting);
 
     // The settings of the shapes #321 picks for the server, which a query sets among its own (AddAggregationSpill,
     // AddFirstCopySettings, and the tests' AddTwoLevelAggregation): ReadSpillingSortAsync sends each group with the same
@@ -464,18 +479,19 @@ public sealed partial class ClickHouseEventStore
     /// <see cref="AggregationBytesSetting"/>, and <see cref="AfterWindowThreadsSetting"/>) are sent with the same fallback,
     /// the first two as one: a settings profile may forbid changing them. A read that spills at
     /// <paramref name="threadsFor"/> (its spill limit; 0 for none) runs on at most <see cref="SpillThreadCap"/> threads
-    /// where the user's queries would run on more (<see cref="ThreadsSetting"/>), with the same fallback. Each query sent
-    /// is announced to <paramref name="sending"/> (its id and settings) first.
+    /// where the user's queries would run on more (<see cref="ThreadsSetting"/>), with the same fallback. A read whose IN
+    /// set is capped (<paramref name="setBytes"/> above 0) sends <see cref="CandidateSetSetting"/> at it, with the same
+    /// fallback. Each query sent is announced to <paramref name="sending"/> (its id and settings) first.
     /// </summary>
     private async Task<T> ReadSpillingSortAsync<T>(
         string sql, ClickHouseParameterCollection parameters, Func<DbDataReader, Task<T>> read,
         Dictionary<string, object> settings, bool smallSortBlocks, CancellationToken cancellationToken,
         bool oldAnalyzer = false, Action<string, IReadOnlyDictionary<string, object>>? sending = null,
-        bool sortByBytes = true, bool sharedSnapshot = false, long threadsFor = 0)
+        bool sortByBytes = true, bool sharedSnapshot = false, long threadsFor = 0, long setBytes = 0)
     {
         // The settings this query sends that a server may reject, each with its values and the state it saw (see
         // SpillSetting.ToSend); the rest are always sent.
-        var optional = new List<(SpillSetting Setting, (string Name, object Value)[] Values, long Seen)>(7);
+        var optional = new List<(SpillSetting Setting, (string Name, object Value)[] Values, long Seen)>(8);
         var always = new Dictionary<string, object>(settings);
         if (sortByBytes && _sortRatio.ToSend(Time) is { } ratio)
         {
@@ -500,6 +516,11 @@ public sealed partial class ClickHouseEventStore
         if (ThreadsToSend(threadsFor) is { } cap && _threads.ToSend(Time) is { } threads)
         {
             optional.Add((_threads, [(ThreadsSetting, cap)], threads));
+        }
+
+        if (setBytes > 0 && _candidateSet.ToSend(Time) is { } set)
+        {
+            optional.Add((_candidateSet, [(CandidateSetSetting, setBytes), (CandidateSetOverflowSetting, "throw")], set));
         }
 
         foreach (var shape in _shapeSettings)
@@ -605,6 +626,10 @@ public sealed partial class ClickHouseEventStore
 
     [GeneratedRegex($"(?<![A-Za-z0-9_]){ThreadsSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex ThreadsName();
+
+    // Either of the settings that cap the candidate trace ids' set.
+    [GeneratedRegex($"(?<![A-Za-z0-9_])(?:{CandidateSetSetting}|{CandidateSetOverflowSetting})(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex CandidateSetName();
 
     // Either of the settings that have an aggregation spill by its keys.
     [GeneratedRegex($"(?<![A-Za-z0-9_]){AggregationKeysSetting}(?:_bytes)?(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]

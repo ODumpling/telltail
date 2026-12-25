@@ -289,6 +289,8 @@ public abstract partial class StorageConformanceTests<TBackend>
                 log.Add((id, settings, null));
             }
         };
+        // The whole range in one query, as the requests are counted (#349).
+        store.TraceSearchWindows = false;
         var traces = packed ? await PackedAsync(() => store.ListTracesAsync(search, Ct)) : await store.ListTracesAsync(search, Ct);
 
         var sent = new List<(string Id, IReadOnlyDictionary<string, object> Settings)>();

@@ -119,7 +119,7 @@ public sealed class ClickHouseSpillSettingsTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Trace_search_takes_first_copies_from_a_window_on_one_stream_unless_the_server_s_limit_by_streams(bool limitByInOrder)
+    public async Task Trace_search_and_the_waterfall_take_first_copies_from_a_window_on_one_stream_unless_the_server_s_limit_by_streams(bool limitByInOrder)
     {
         await using var server = await FakeClickHouse.StartAsync(_ => null);
         using var store = server.Connect(new ManualTime());
@@ -129,14 +129,15 @@ public sealed class ClickHouseSpillSettingsTests
         await Reads["trace"](store);
 
         // LIMIT 1 BY holds a key per span until the query ends where it doesn't stream over sorted input (before 26.8):
-        // there, trace search keeps the first copy of each span as the one whose previous row in the sort is another
-        // span's (#321). The waterfall keeps LIMIT 1 BY, over one trace's spans.
-        var (search, trace) = (server.Sql[0], server.Sql[1]);
-        Assert.Equal(limitByInOrder, search.Contains("LIMIT 1 BY", StringComparison.Ordinal));
-        Assert.Equal(!limitByInOrder, search.Contains("lagInFrame", StringComparison.Ordinal));
-        Assert.Contains("LIMIT 1 BY span_id", trace, StringComparison.Ordinal);
-        Assert.DoesNotContain("lagInFrame", trace, StringComparison.Ordinal);
-        Assert.Equal([limitByInOrder ? null : "0", null], Sent(server, "query_plan_enable_multithreading_after_window_functions"));
+        // there, trace search (#321) and the waterfall (#349) keep the first copy of each span as the one whose previous
+        // row in the sort is another span's.
+        foreach (var sql in server.Sql)
+        {
+            Assert.Equal(limitByInOrder, sql.Contains("LIMIT 1 BY", StringComparison.Ordinal));
+            Assert.Equal(!limitByInOrder, sql.Contains("lagInFrame", StringComparison.Ordinal));
+        }
+
+        Assert.Equal(limitByInOrder ? [null, null] : ["0", "0"], Sent(server, "query_plan_enable_multithreading_after_window_functions"));
     }
 
     [Theory]
@@ -257,7 +258,7 @@ public sealed class ClickHouseSpillSettingsTests
 
         // The service map is rejected and runs again without both (the key count alone leaves the bytes at 50 MB, which
         // the query's growth passes, and the bytes alone leave the key count at 100,000); the reads after it leave both out
-        // until the retry time. Trace search still runs what follows its window on one stream.
+        // until the retry time. Trace search and the waterfall still run what follows their window on one stream.
         foreach (var read in Reads.Values)
         {
             await read(store);
@@ -266,7 +267,7 @@ public sealed class ClickHouseSpillSettingsTests
         string?[] none = [null, null, null, null, null];
         Assert.Equal(["10000", .. none], Sent(server, Keys));
         Assert.Equal([OneGiB, .. none], Sent(server, KeyBytes));
-        Assert.Equal([null, null, "0", null, null, null], Sent(server, AfterWindow));
+        Assert.Equal([null, null, "0", "0", null, null], Sent(server, AfterWindow));
 
         // Then one query sends them again (an upgrade, or a changed profile, may take them by now), and once the server
         // takes them, every one does.
@@ -410,6 +411,225 @@ public sealed class ClickHouseSpillSettingsTests
         await store.ReadServerSpillingAsync(Ct);
 
         Assert.Equal(threads, store.ServerThreads);
+    }
+
+    private static readonly DateTimeOffset End = DateTimeOffset.Parse("2026-12-03T12:00:00.1234567Z", System.Globalization.CultureInfo.InvariantCulture);
+
+    // End in whole microseconds, as a window's start is sent.
+    private static readonly DateTimeOffset EndMicroseconds = new(End.UtcTicks - End.UtcTicks % 10, TimeSpan.Zero);
+
+    [Fact]
+    public void A_newest_first_trace_search_reads_windows_of_15_minutes_2_hours_and_a_day_that_start_after_its_range()
+    {
+        var (quarter, hours, day) = (EndMicroseconds.AddMinutes(-15), EndMicroseconds.AddHours(-2), EndMicroseconds.AddDays(-1));
+        Assert.Equal([quarter, hours, day], ClickHouseEventStore.TraceSearchWindowStarts(null, End));
+        Assert.Equal([quarter, hours, day], ClickHouseEventStore.TraceSearchWindowStarts(End.AddDays(-2), End));
+        Assert.Equal([quarter, hours], ClickHouseEventStore.TraceSearchWindowStarts(End.AddHours(-3), End));
+        // A window as wide as the range or wider is skipped, and so are the wider ones.
+        Assert.Equal([quarter, hours], ClickHouseEventStore.TraceSearchWindowStarts(day.AddTicks(1), End));
+        Assert.Equal([quarter], ClickHouseEventStore.TraceSearchWindowStarts(End.AddHours(-2), End));
+        Assert.Empty(ClickHouseEventStore.TraceSearchWindowStarts(End.AddMinutes(-15), End));
+        Assert.Empty(ClickHouseEventStore.TraceSearchWindowStarts(End.AddMinutes(-1), End));
+        Assert.Empty(ClickHouseEventStore.TraceSearchWindowStarts(null, DateTimeOffset.MinValue.AddMinutes(15)));
+        Assert.Equal([DateTimeOffset.MinValue.AddMinutes(1)], ClickHouseEventStore.TraceSearchWindowStarts(null, DateTimeOffset.MinValue.AddMinutes(16)));
+
+        // A page is the range's when it is full and its last trace starts in the window.
+        TraceSummary At(DateTimeOffset start) => new("t", start, 1, "root", null, 1, 0, true);
+        Assert.True(ClickHouseEventStore.TraceSearchPageIsFinal([At(End), At(quarter)], 2, quarter));
+        Assert.False(ClickHouseEventStore.TraceSearchPageIsFinal([At(End), At(quarter.AddTicks(-1))], 2, quarter));
+        Assert.False(ClickHouseEventStore.TraceSearchPageIsFinal([At(End)], 2, quarter));
+        Assert.False(ClickHouseEventStore.TraceSearchPageIsFinal([], 0, quarter));
+    }
+
+    // The window start each query sent (null for none), read back as a time.
+    private static DateTimeOffset?[] WindowStarts(FakeClickHouse server) =>
+    [
+        .. server.Parameters.Select(p => p.TryGetValue("window_from", out var value)
+            ? DateTimeOffset.Parse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal)
+            : (DateTimeOffset?)null),
+    ];
+
+    [Fact]
+    public async Task A_newest_first_trace_search_widens_its_window_until_a_full_page_ends_in_it_then_reads_the_range()
+    {
+        var (quarter, hours, day) = (EndMicroseconds.AddMinutes(-15), EndMicroseconds.AddHours(-2), EndMicroseconds.AddDays(-1));
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+        store.TraceSearchWindows = true;
+
+        // Nothing in any window: each in turn, then the range, its candidates bounded by the window's start alone.
+        Assert.Empty(await store.ListTracesAsync(new TraceSearch { Limit = 2, To = End }, Ct));
+        Assert.Equal([quarter, hours, day, null], WindowStarts(server));
+        Assert.Equal([true, true, true, false], server.Sql.Select(sql => sql.Contains("start >= {window_from:DateTime64(9, 'UTC')}", StringComparison.Ordinal)));
+
+        // A full page whose last trace starts in the window ends it; one whose last trace starts before the window, or
+        // that isn't full, reads the next: here the day's.
+        byte[][] pages =
+        [
+            TraceRows(("b", End.AddMinutes(-1)), ("a", quarter.AddTicks(-10))),
+            TraceRows(("b", End.AddMinutes(-1))),
+            TraceRows(("b", End.AddMinutes(-1)), ("a", day)),
+        ];
+        var asked = 0;
+        server.Answer = (_, _) => (pages[Interlocked.Increment(ref asked) - 1], null);
+        var traces = await store.ListTracesAsync(new TraceSearch { Limit = 2, To = End }, Ct);
+        Assert.Equal(["b", "a"], traces.Select(t => t.TraceId));
+        Assert.Equal([quarter, hours, day], WindowStarts(server)[4..]);
+
+        // Without an end, the windows end at the search's now, else the store's clock.
+        server.Answer = null;
+        await store.ListTracesAsync(new TraceSearch { Limit = 2, Now = End }, Ct);
+        Assert.Equal([quarter, hours, day, null], WindowStarts(server)[7..]);
+        await store.ListTracesAsync(new TraceSearch { Limit = 2 }, Ct);
+        Assert.Equal(time.GetUtcNow().AddMinutes(-15), WindowStarts(server)[11]);
+
+        // A range narrower than a window reads the narrower ones; longest first, the range alone; and so with the
+        // windows off.
+        await store.ListTracesAsync(new TraceSearch { Limit = 2, From = End.AddMinutes(-30), To = End }, Ct);
+        Assert.Equal([quarter, null], WindowStarts(server)[15..]);
+        await store.ListTracesAsync(new TraceSearch { Limit = 2, To = End, Sort = TraceSort.Duration }, Ct);
+        store.TraceSearchWindows = false;
+        await store.ListTracesAsync(new TraceSearch { Limit = 2, To = End }, Ct);
+        Assert.Equal([null, null], WindowStarts(server)[17..]);
+    }
+
+    [Fact]
+    public async Task A_heavy_newest_first_trace_search_holds_its_turn_across_its_windows_and_stops_at_a_cancel()
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        store.TraceSearchWindows = true;
+        var turns = new List<int>();
+        server.Answer = (_, _) =>
+        {
+            lock (turns)
+            {
+                turns.Add(store.HeavyTraceSearchesFree);
+            }
+
+            return null;
+        };
+
+        Assert.Empty(await store.ListTracesAsync(HeavySearch with { To = End }, Ct));
+        Assert.Equal([0, 0, 0, 0], turns);
+        Assert.Equal(1, store.HeavyTraceSearchesFree);
+
+        // Cancelled as the second window's query is sent: no other follows, and the turn is given up.
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var sending = 0;
+        store.TraceSearchSent = (_, _) =>
+        {
+            if (Interlocked.Increment(ref sending) == 2)
+            {
+                cancel.Cancel();
+            }
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.ListTracesAsync(HeavySearch with { To = End }, cancel.Token));
+        Assert.Equal(2, sending);
+        Assert.True(server.Sql.Count <= 6, string.Join(Environment.NewLine, server.Sql));
+        Assert.Equal(1, store.HeavyTraceSearchesFree);
+    }
+
+    [Fact]
+    public async Task Trace_search_caps_its_candidate_trace_ids_at_its_spill_limit_and_refuses_a_search_past_it()
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+        store.TraceSpillBytes = 22L << 20;
+
+        // Trace search alone, at its limit, and the set past it fails rather than overflowing quietly.
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        Assert.Equal([null, "23068672", null, null, null], Sent(server, ClickHouseEventStore.CandidateSetSetting));
+        Assert.Equal([null, "throw", null, null, null], Sent(server, ClickHouseEventStore.CandidateSetOverflowSetting));
+
+        // None at 0.
+        store.TraceSpillBytes = 0;
+        await Reads["trace search"](store);
+        Assert.Equal([null], Sent(server, ClickHouseEventStore.CandidateSetSetting, skip: Reads.Count));
+
+        // SET_SIZE_LIMIT_EXCEEDED, as 25.8 and 26.11 say it: refused as too large (a 400).
+        store.TraceSpillBytes = 1L << 20;
+        server.Answer = (_, _) => (null, (191, "Limit for set exceeded, max bytes: 1.00 MiB, current bytes: 4.00 MiB. (SET_SIZE_LIMIT_EXCEEDED)"));
+        var refused = await Assert.ThrowsAsync<QueryTooLargeException>(() => Reads["trace search"](store));
+        Assert.Equal(ClickHouseEventStore.TooManyTraces, refused.Message);
+    }
+
+    [Theory]
+    [InlineData(452, "Setting max_bytes_in_set shouldn't be greater than 1000000. (SETTING_CONSTRAINT_VIOLATION)")]
+    [InlineData(452, "Setting set_overflow_mode should not be changed. (SETTING_CONSTRAINT_VIOLATION)")]
+    [InlineData(164, "Cannot modify 'max_bytes_in_set' setting in readonly mode. (READONLY)")]
+    public async Task A_server_that_rejects_the_candidate_cap_gets_the_search_again_without_it_until_the_retry_time(int code, string message)
+    {
+        var accepts = false;
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (_, settings) => !accepts && settings.ContainsKey(ClickHouseEventStore.CandidateSetSetting) ? (null, (code, message)) : null;
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+
+        // Rejected, the search runs again without both, the spill settings kept; the next leaves them out.
+        await Reads["trace search"](store);
+        await Reads["trace search"](store);
+        Assert.Equal(["536870912", null, null], Sent(server, ClickHouseEventStore.CandidateSetSetting));
+        Assert.Equal(["throw", null, null], Sent(server, ClickHouseEventStore.CandidateSetOverflowSetting));
+        Assert.Equal(Enumerable.Repeat<string?>(SmallBlocks, 3), server.Blocks);
+
+        // Then one search sends them again, and once the server takes them, every one does.
+        accepts = true;
+        time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
+        await Reads["trace search"](store);
+        await Reads["trace search"](store);
+        Assert.Equal(["536870912", "536870912"], Sent(server, ClickHouseEventStore.CandidateSetSetting, skip: 3));
+    }
+
+    // RowBinaryWithNamesAndTypes: the trace search's columns, a row per trace (its id and start; one root span).
+    private static byte[] TraceRows(params (string Id, DateTimeOffset Start)[] traces)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        void Text(string text)
+        {
+            var bytes = Encoding.UTF8.GetBytes(text);
+            writer.Write((byte)bytes.Length);
+            writer.Write(bytes);
+        }
+
+        (string Name, string Type)[] columns =
+        [
+            ("trace_id", "String"), ("trace_start", "DateTime64(6, 'UTC')"), ("trace_duration", "Int64"),
+            ("root", "Tuple(String, Nullable(String))"), ("span_count", "UInt64"), ("error_count", "UInt64"), ("has_root", "UInt8"),
+        ];
+        writer.Write((byte)columns.Length);
+        foreach (var (name, _) in columns)
+        {
+            Text(name);
+        }
+
+        foreach (var (_, type) in columns)
+        {
+            Text(type);
+        }
+
+        foreach (var (id, start) in traces)
+        {
+            Text(id);
+            writer.Write((start.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10);
+            writer.Write(1_000L);
+            Text("GET /");
+            writer.Write((byte)0);
+            Text("api");
+            writer.Write(1UL);
+            writer.Write(0UL);
+            writer.Write((byte)1);
+        }
+
+        writer.Flush();
+        return stream.ToArray();
     }
 
     // RowBinaryWithNamesAndTypes: two String columns, `name` and `value`, with these rows (each part shorter than 128 bytes).
@@ -1096,6 +1316,7 @@ public sealed class ClickHouseSpillSettingsTests
         private readonly List<string> _sql = [];
         private readonly List<string?> _groupByLimits = [];
         private readonly List<IReadOnlyDictionary<string, string>> _settings = [];
+        private readonly List<IReadOnlyDictionary<string, string>> _parameters = [];
 
         private FakeClickHouse(WebApplication app) => _app = app;
 
@@ -1173,6 +1394,18 @@ public sealed class ClickHouseSpillSettingsTests
             }
         }
 
+        /// <summary>For each query but kills, its parameters (by name, without <c>param_</c>), as sent.</summary>
+        public IReadOnlyList<IReadOnlyDictionary<string, string>> Parameters
+        {
+            get
+            {
+                lock (_queries)
+                {
+                    return [.. _parameters];
+                }
+            }
+        }
+
         /// <summary>For each query but kills, its SQL.</summary>
         public IReadOnlyList<string> Sql
         {
@@ -1240,6 +1473,8 @@ public sealed class ClickHouseSpillSettingsTests
                     server._sql.Add(sql);
                     server._groupByLimits.Add(Setting("max_bytes_before_external_group_by"));
                     server._settings.Add(settings);
+                    server._parameters.Add(context.Request.Query.Where(p => p.Key.StartsWith("param_", StringComparison.Ordinal))
+                        .ToDictionary(p => p.Key["param_".Length..], p => p.Value.ToString()));
                 }
 
                 if (hold is not null)
@@ -1292,6 +1527,9 @@ public sealed class ClickHouseSpillSettingsTests
             var port = new Uri(_app.Urls.Single()).Port;
             var store = ClickHouseEventStore.Connect($"Host=127.0.0.1;Port={port};Protocol=http;Compression=false{extra}");
             store.Time = time;
+            // One query per newest-first trace search, as the tests that count queries expect (#349): those of the
+            // windows turn them on.
+            store.TraceSearchWindows = false;
             return store;
         }
 
