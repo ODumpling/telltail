@@ -62,6 +62,9 @@ public sealed class CurrentClickHouseConformanceTests(CurrentClickHouseBackend b
 /// <summary>ClickHouse 26.9, which refuses the old analyzer (Testcontainers; see <see cref="ClickHouse269Backend"/>).</summary>
 public sealed class ClickHouse269ConformanceTests(ClickHouse269Backend backend) : StorageConformanceTests<ClickHouse269Backend>(backend);
 
+/// <summary>ClickHouse opened as a tenant's own user (Testcontainers; see <see cref="TenantUserClickHouseBackend"/>).</summary>
+public sealed class TenantUserClickHouseConformanceTests(TenantUserClickHouseBackend backend) : StorageConformanceTests<TenantUserClickHouseBackend>(backend);
+
 /// <summary>Written embedded, then migrated to ClickHouse (Testcontainers).</summary>
 public sealed class MigratedConformanceTests(MigratedBackend backend) : StorageConformanceTests<MigratedBackend>(backend);
 

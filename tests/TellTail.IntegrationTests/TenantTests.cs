@@ -956,6 +956,7 @@ public sealed class TenantTests : IDisposable
     [InlineData("Tenants:DefaultHosts:0", "admin.logs.test", "super-admins' console")]
     [InlineData("Tenants:RefreshInterval", "00:05:00", "Tenants:RefreshInterval")]
     [InlineData("Tenants:MemoryBytes", "1000", "Tenants:MemoryBytes")]
+    [InlineData("Tenants:DatabaseUsers:Enabled", "true", "Tenants:DatabaseUsers:Secret must be set")]
     [InlineData("Tenants:Defaults:Storage:DataPath", "/data", "Storage:DataPath can't be set")]
     [InlineData("Tenants:Defaults:Cluster:Enabled", "true", "Cluster:Enabled can't be set")]
     [InlineData("Tenants:Defaults:Auth:Oidc:Authority", "https://idp.test", "can't be set for every tenant")]
