@@ -949,10 +949,19 @@ public static partial class TqlParser
                 throw new TqlException($"{text} is nested too deeply (over {MaxDepth} levels of arithmetic, if, functions and their conditions, with the fields it uses written out).", span);
             }
 
-            // A new field of a column's name is itself: it no longer keeps a field before, nor was written as that text.
-            _scope!.Fields[text] = field;
-            _scope.Kept.Remove(text);
-            _scope.Origins.Remove(text);
+            // A new field of a column's name is itself: it no longer keeps a field before, nor was written as that text;
+            // unless it is that field again (eval Status = Status), which stands for what it did.
+            if (value is ComputedProperty { Local: var local } && local == text && _scope!.Fields.ContainsKey(text))
+            {
+                _scope.Kept[text] = Means(_scope, text);
+            }
+            else
+            {
+                _scope!.Kept.Remove(text);
+                _scope.Origins.Remove(text);
+            }
+
+            _scope.Fields[text] = field;
             if (pipeline is not null)
             {
                 // (The result's columns are counted at the end: a later fields or stats can choose fewer.)
