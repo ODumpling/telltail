@@ -7,7 +7,12 @@ The server binary has a `migrate` command:
 ```text
 TellTail.Server migrate metadata --to postgres [--connection <connection string>] [--overwrite]
 TellTail.Server migrate events --to clickhouse [--connection <connection string>] [--cutover]
+TellTail.Server migrate metadata --to postgres (--tenant <name> | --all-tenants)
+TellTail.Server migrate events --to clickhouse (--tenant <name> | --all-tenants)
+TellTail.Server migrate registry --to postgres [--overwrite]
 ```
+
+The last three move [tenants](#tenants).
 
 It reads the same configuration as the server (environment variables, `appsettings.json`), so `Storage__DataPath` must point at the data folder. `--connection` works but puts the password in your shell history; prefer the environment variable. Exit code: 0 success, 1 failed or refused, 2 bad arguments. In Docker, run it with the server's image and volume (`docker run --rm -v telltail:/data -e ... telltail migrate ...`).
 
@@ -101,3 +106,38 @@ The embedded store locks its data folder (`store.lock`), so `--cutover` refuses 
 ### Afterwards
 
 The embedded data (`hot.duckdb` and `segments/` in the data folder) stays untouched. Delete it once you no longer need it. Retention on ClickHouse uses table TTLs and drops whole daily partitions; see [Retention](/operations/retention).
+
+## Tenants
+
+With [tenants](/operations/tenants) on, each tenant keeps its data where the server did when it was created, and doesn't start once `Storage:Provider` or `Metadata:Provider` says otherwise. The same commands move tenants, from the embedded store to ClickHouse and from SQLite to PostgreSQL (not the other way round), into a database of each tenant's own there, named after it (`telltail_<name>_<id>`) and marked as its own. Run them with the server's **new** settings, as the server runs after the move: they find each tenant's database from those, so `--connection` isn't taken.
+
+```sh
+TellTail.Server migrate events --to clickhouse --tenant acme       # one tenant
+TellTail.Server migrate events --to clickhouse --all-tenants       # every tenant, one after the other
+TellTail.Server migrate metadata --to postgres --all-tenants
+```
+
+- The server may run meanwhile, on its new settings: a tenant whose data isn't moved yet doesn't start (the console says which command moves it), and starts within seconds of its move, without a restart. Tenants move one at a time; one run of these commands at a time (`<data>/tenants/migrate.lock`). A tenant still open in a server on the old settings is refused as in use.
+- Each tenant's events are copied, verified and cut over in one go (as `--cutover` does, see [above](#events-to-clickhouse)), without a dual-write phase: the tenant is offline meanwhile. Segments in [object storage](/operations/tiered-storage) are refused, as for an install.
+- Only once its data is copied (and, for events, verified) is the move recorded in the registry; then the server starts it. One cut off before that is done again by running the same command: its metadata is copied again, its events go on from `migration/clickhouse.json` in its folder. Once the move is recorded, that file (which holds the server's ClickHouse credentials) is deleted; one left by a run cut off just then is deleted by the next run.
+- While that file is in a tenant's folder, a server on the embedded store doesn't start the tenant (the console says why): it would write to ClickHouse too, and after a cutover not recorded, events stored on the embedded store would be missing in ClickHouse. To give up a move of its events and keep the tenant on the embedded store, delete that file and drop the tenant's ClickHouse database; a later move starts over. A move is refused, rather than resumed, when that file names another ClickHouse server than the settings do (set `Storage:ClickHouse:ConnectionString` back, or drop the tenant's database there and delete the file) or when the database it copied into is gone (delete the file, then run it again), has lost its mark (drop it, if nothing but the move put data there, and delete the file), or is marked as another tenant's (nothing is done: check the settings, and how that came to be, before dropping anything). One that can't read that file says so: drop the tenant's ClickHouse database, if it is there, delete the file and run it again.
+- A tenant whose data is there already is refused when named with `--tenant`, and skipped with `--all-tenants`. Either way, a state file left by a move cut off after recording it is deleted, and with database users on (`Tenants:DatabaseUsers:Enabled`), a disabled tenant whose data is all where the server keeps it gets its databases handed to its users, once they're checked to be marked as its own (as a start does; the server doesn't start a disabled tenant). Both are said in the output (the hand-over is checked on every such run, as on every start). Deleting the state file is recorded in the console's audit log, and so is a hand-over that finishes what its newest entry there left to do (once), and anything still left to do, as a failure (the move's own entry, a success, said what it left). `--all-tenants` goes on past a tenant that fails, prints what was moved, skipped, failed or left with something to do, and exits with `1` if any failed or has something left to do in this run (a move whose database users couldn't be made, say). For an enabled tenant the server makes those users as it starts it, so that alone doesn't count against a later `--all-tenants` run that finds its data there already.
+- With [database users](/operations/tenants#database-users) on (`Tenants:DatabaseUsers:Enabled`), the data is copied in as the server's own user, and the tenant's users take its new databases over once its move is done (or, should that fail, as it starts, or on the next run while it is disabled), as for a tenant made before the setting was on.
+- Each move, done or failed, is in the console's audit log as `tenant.migrate`.
+- What was copied from stays (`hot.duckdb` and `segments/` in the tenant's folder, `telltail.db` there): the command says what can be deleted. Keep the folder itself, which holds the tenant's mark and (outside scaled mode) its cookie keys.
+
+### Events
+
+Move the default tenant's events first, as [above](#events-to-clickhouse) (the copy while the server runs, then `--cutover` with it stopped). Then set `Storage__Provider=ClickHouse` and `Storage__ClickHouse__ConnectionString` for the server, start it, and run `migrate events --to clickhouse --all-tenants`: each tenant starts as soon as its events are moved (and, if it waits for that too, its metadata).
+
+### Metadata and the registry
+
+The tenant registry (tenants, super-admins, the console's audit log and its single sign-on keys) is kept where metadata is, so it moves too. With the server stopped, in this order:
+
+1. Move the default tenant's metadata: `migrate metadata --to postgres` ([above](#metadata-to-postgresql)).
+2. Set `Metadata__Provider=Postgres` and `Metadata__ConnectionString` for the server.
+3. `migrate registry --to postgres` copies the registry from `<data>/tenants/registry.db` into the schema `telltail_tenants` of that database: tenants, super-admins, their access tokens and the audit log (not their sessions: super-admins sign in again; nor the console's single sign-on keys, which the server makes again as it starts), then renames the file to `registry.db.migrated`. It refuses a database whose registry lists tenants already, unless you pass `--overwrite`, which replaces everything there (super-admins and audit log too); one without tenants is replaced without asking.
+4. `migrate metadata --to postgres --all-tenants` (this step may also run once the server is started).
+5. Start the server.
+
+Until the registry is moved, the server on PostgreSQL refuses to start while `registry.db` lists tenants, and says so.

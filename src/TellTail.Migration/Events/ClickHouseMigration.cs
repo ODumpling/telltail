@@ -2427,7 +2427,8 @@ public sealed class ClickHouseMigration : IDisposable
         return at > 0 && table.Length > at + "_fixes".Length && table.AsSpan(at + "_fixes".Length).IndexOfAnyExceptInRange('0', '9') < 0 ? table[..at] : table;
     }
 
-    private static bool SameTarget(string a, string b)
+    /// <summary>Whether two connection strings name the same ClickHouse server and database (their credentials may differ).</summary>
+    public static bool SameTarget(string a, string b)
     {
         var x = new ClickHouseClientSettings(a);
         var y = new ClickHouseClientSettings(b);

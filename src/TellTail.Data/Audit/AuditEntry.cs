@@ -187,6 +187,7 @@ public static class TenantAuditActions
     public const string TokenRevoke = "super_admin_token.revoke";
     public const string TenantCreate = "tenant.create";
     public const string TenantAdopt = "tenant.adopt";
+    public const string TenantMigrate = "tenant.migrate";
     public const string TenantRename = "tenant.rename";
     public const string TenantDisable = "tenant.disable";
     public const string TenantEnable = "tenant.enable";

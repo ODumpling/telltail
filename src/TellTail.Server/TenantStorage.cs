@@ -9,6 +9,7 @@ using Npgsql;
 using TellTail.Core.Storage;
 using TellTail.Data;
 using TellTail.Data.Tenants;
+using TellTail.Migration.Events;
 using TellTail.Storage.ClickHouse;
 
 namespace TellTail.Server;
@@ -40,7 +41,9 @@ internal sealed partial class TenantStorage
     /// <summary>The table in a tenant's ClickHouse database that holds its id.</summary>
     public const string OwnerTable = "telltail_tenant";
 
-    private const string PostgresProvider = "Postgres";
+    public const string PostgresProvider = "Postgres";
+
+    public const string SqliteProvider = "Sqlite";
 
     private const string CommentPrefix = "TellTail tenant ";
 
@@ -70,7 +73,7 @@ internal sealed partial class TenantStorage
 
         var metadata = configuration.GetSection(MetadataOptions.SectionName).Get<MetadataOptions>() ?? new();
         _postgres = metadata.IsPostgres ? metadata.ConnectionString : null;
-        MetadataProvider = metadata.IsPostgres ? PostgresProvider : "Sqlite";
+        MetadataProvider = metadata.IsPostgres ? PostgresProvider : SqliteProvider;
         _users = TenantOptions.From(configuration).DatabaseUsers;
     }
 
@@ -87,6 +90,9 @@ internal sealed partial class TenantStorage
     public string MetadataProvider { get; }
 
     public bool Embedded => StorageProvider == StorageOptions.EmbeddedProvider;
+
+    /// <summary>Whether tenants open their databases as their own users (<see cref="TenantDatabaseUserOptions.Enabled"/>).</summary>
+    public bool DatabaseUsers => _users.Enabled;
 
     /// <summary>The default tenant's Postgres database, which the registry is in too; null with SQLite.</summary>
     public string? Postgres => _postgres;
@@ -161,9 +167,25 @@ internal sealed partial class TenantStorage
         if (tenant.StorageProvider != StorageProvider || tenant.MetadataProvider != MetadataProvider)
         {
             throw new TenantStorageException(
-                $"This tenant was created with its events in {tenant.StorageProvider} and its metadata in {tenant.MetadataProvider}, and the server is now configured for "
-                + $"{StorageProvider} and {MetadataProvider}. Moving a tenant's data between them isn't supported: change the settings back"
-                + (OutOfReach(tenant) is null ? ", or delete the tenant." : " (to delete the tenant too)."));
+                $"This tenant keeps its events in {tenant.StorageProvider} and its metadata in {tenant.MetadataProvider}, and the server is now configured for "
+                + $"{StorageProvider} and {MetadataProvider}. "
+                + (MoveCommands(tenant) is [_, ..] commands
+                    ? $"Move its data with {string.Join(", then ", commands)} (with the server's settings), or change the settings back."
+                    : "Moving a tenant's data that way isn't supported: change the settings back"
+                        + (OutOfReach(tenant) is null ? ", or delete the tenant." : " (to delete the tenant too).")));
+        }
+
+        // A move to ClickHouse that didn't finish (only those leave this file in a tenant's folder: a tenant has no migration of
+        // its own). Started on the embedded store, the tenant would write to ClickHouse too and stop compacting, and after a
+        // cutover, events stored here would be missing there.
+        if (Embedded && File.Exists(EventMigrationState.PathIn(stores.DataPath)))
+        {
+            throw new TenantStorageException(
+                (CutOver(stores.DataPath)
+                    ? "Its events were copied to ClickHouse by a move that stopped before it was recorded. "
+                    : "A move of its events to ClickHouse was started and didn't finish. ")
+                + $"Finish it with TellTail.Server migrate events --to clickhouse --tenant {tenant.Slug} (with the server's settings for ClickHouse); or, to keep it "
+                + $"on the embedded store, delete {EventMigrationState.PathIn(stores.DataPath)} and drop its ClickHouse database {tenant.DatabaseName}.");
         }
 
         if (!stores.KeptInFolder && !File.Exists(Path.Combine(stores.DataPath, OwnerFileName)))
@@ -182,6 +204,46 @@ internal sealed partial class TenantStorage
         {
             Require(tenant, (await OwnerOfClickHouseAsync(tenant.DatabaseName, cancellationToken)).Owner, $"ClickHouse database {tenant.DatabaseName}");
         }
+    }
+
+    /// <summary>Whether a move of the events in the folder to ClickHouse cut over; an unreadable state file says it didn't.</summary>
+    private static bool CutOver(string dataPath)
+    {
+        try
+        {
+            return EventMigrationState.Read(dataPath) is { Phase: EventMigrationPhase.CutOver };
+        }
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The server commands (<see cref="MigrateCommand"/>) that move the tenant's data to where the server keeps it now, in
+    /// that order; none when it is there already, or when some of it would have to move the other way, which isn't supported.
+    /// </summary>
+    public IReadOnlyList<string> MoveCommands(Tenant tenant)
+    {
+        bool? events = tenant.StorageProvider == StorageProvider ? null : tenant.StorageProvider == StorageOptions.EmbeddedProvider && !Embedded;
+        bool? metadata = tenant.MetadataProvider == MetadataProvider ? null : tenant.MetadataProvider == SqliteProvider && MetadataProvider == PostgresProvider;
+        if (events == false || metadata == false)
+        {
+            return [];
+        }
+
+        var commands = new List<string>();
+        if (events == true)
+        {
+            commands.Add($"TellTail.Server migrate events --to clickhouse --tenant {tenant.Slug}");
+        }
+
+        if (metadata == true)
+        {
+            commands.Add($"TellTail.Server migrate metadata --to postgres --tenant {tenant.Slug}");
+        }
+
+        return commands;
     }
 
     /// <summary>Why the tenant's data can't be removed with the settings the server has now, or null.</summary>
@@ -426,6 +488,81 @@ internal sealed partial class TenantStorage
             using var undo = ClickHouseServer();
             await undo.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {tenant.DatabaseName}.{OwnerTable} SYNC", null, null, CancellationToken.None);
             await undo.ExecuteNonQueryAsync($"RENAME DATABASE {tenant.DatabaseName} TO {QuoteClickHouse(database)}", null, null, CancellationToken.None);
+        }
+    }
+
+    // Moving a tenant's data to where the server keeps it now (MigrateCommand): its database there is made and marked, or,
+    // made by a run that was cut off, taken up again. Each returns whether it was there already, as this tenant's.
+
+    /// <summary>
+    /// The tenant's stores opened as the server's own user, whatever <see cref="TenantDatabaseUserOptions.Enabled"/> says, for
+    /// moving its data in (MigrateCommand): its user may not be there yet (it is made when the tenant starts, which it can't
+    /// before the move), and the copy's checks read columns of <c>system.processes</c> it may not. What the copy makes is
+    /// handed to its user afterwards (<see cref="EnsureUsersAsync"/>), as for a tenant made before the setting was on.
+    /// </summary>
+    public TenantStores AsServer(Tenant tenant) => new(
+        tenant,
+        Path.Combine(Root, tenant.StorageName),
+        _clickHouse is null ? null : ClickHouseDatabase(tenant.DatabaseName),
+        _postgres is null ? null : PostgresDatabase(tenant.DatabaseName));
+
+    public async Task<bool> PreparePostgresAsync(Tenant tenant, CancellationToken cancellationToken)
+    {
+        var (exists, owner) = await OwnerOfPostgresAsync(tenant.DatabaseName, cancellationToken);
+        if (!exists)
+        {
+            await CreatePostgresAsync(tenant, cancellationToken);
+            return false;
+        }
+
+        // A creation cut off before its marker.
+        if (owner is null && !await HasTablesAsync(tenant.DatabaseName, cancellationToken))
+        {
+            await MarkPostgresAsync(tenant, cancellationToken);
+            return false;
+        }
+
+        RequireToMoveInto(tenant, owner, $"Postgres database {tenant.DatabaseName}");
+        return true;
+    }
+
+    public async Task<bool> PrepareClickHouseAsync(Tenant tenant, CancellationToken cancellationToken)
+    {
+        var (exists, owner) = await OwnerOfClickHouseAsync(tenant.DatabaseName, cancellationToken);
+        if (!exists)
+        {
+            await CreateClickHouseAsync(tenant, cancellationToken);
+            return false;
+        }
+
+        using var client = ClickHouseServer();
+        if (owner is null && (await ClickHouseTablesAsync(client, tenant.DatabaseName, cancellationToken)).Count == 0)
+        {
+            await MarkClickHouseAsync(client, tenant, cancellationToken);
+            return false;
+        }
+
+        RequireToMoveInto(tenant, owner, $"ClickHouse database {tenant.DatabaseName}");
+        return true;
+    }
+
+    /// <summary>
+    /// Whether the tenant's ClickHouse database is there, and whose its mark says it is: its own (true), nobody's (null) or
+    /// another tenant's (false).
+    /// </summary>
+    public async Task<(bool Exists, bool? Own)> ClickHouseMarkAsync(Tenant tenant, CancellationToken cancellationToken)
+    {
+        var (exists, owner) = await OwnerOfClickHouseAsync(tenant.DatabaseName, cancellationToken);
+        return (exists, owner is null ? null : owner == Id(tenant));
+    }
+
+    private static void RequireToMoveInto(Tenant tenant, string? owner, string what)
+    {
+        if (owner != Id(tenant))
+        {
+            throw new TenantStorageException(owner is null
+                ? $"There is a {what}, which holds data but isn't marked as this tenant's, so nothing is copied into it. If it is left from an earlier move of this tenant, remove it, then run this again."
+                : $"The {what} belongs to another tenant ({owner}).");
         }
     }
 
