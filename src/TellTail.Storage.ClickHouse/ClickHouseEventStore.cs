@@ -122,9 +122,33 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             return;
         }
 
+        var settings = $"{ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.QuerySettings)} ({string.Join(", ", _querySettings.Keys)})";
+        List<string> cutting;
         try
         {
-            await ReadAsync("SELECT 1", null, async reader => await reader.ReadAsync(cancellationToken), cancellationToken);
+            // A read under them, which also says whether they (a profile among them) make reads stop short without an
+            // error, as ClickHouseOptions.Validate refuses for the ones named outright.
+            cutting = await ReadAsync(
+                "SELECT name, value FROM system.settings WHERE (endsWith(name, '_overflow_mode') AND value != 'throw') OR (name IN ('limit', 'offset') AND value != '0') ORDER BY name",
+                null,
+                async reader =>
+                {
+                    var found = new List<string>();
+                    while (await reader.ReadAsync(cancellationToken))
+                    {
+                        found.Add($"{reader.GetString(0)}={reader.GetString(1)}");
+                    }
+
+                    return found;
+                },
+                cancellationToken);
+        }
+        catch (ClickHouseServerException e) when (TransientErrors.Contains(ServerErrorCode(e)) && OwnLimits().ToList() is [_, ..] limits)
+        {
+            // Of the moment, unless the operator's own cap is why: a max_memory_usage or max_execution_time a read can't
+            // run under at all.
+            throw new InvalidOperationException(
+                $"ClickHouse stopped a read under {settings}, which may be too low ({string.Join(", ", limits)}): {e.Message.Split('\n')[0].Trim()}", e);
         }
         catch (ClickHouseServerException e) when (!TransientErrors.Contains(ServerErrorCode(e)))
         {
@@ -133,11 +157,21 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             var message = e.Message.Split('\n')[0].Trim();
             var named = _querySettings.Any(s => message.Contains(s.Key, StringComparison.OrdinalIgnoreCase)
                 || (s.Key == ProfileSetting && message.Contains(s.Value, StringComparison.OrdinalIgnoreCase)));
-            var settings = $"{ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.QuerySettings)} ({string.Join(", ", _querySettings.Keys)})";
             throw new InvalidOperationException(
                 named ? $"ClickHouse refused {settings}: {message}" : $"ClickHouse refused a read under {settings} and the store's own settings: {message}", e);
         }
+
+        if (cutting.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"Reads under {settings} would stop short without an error ({string.Join(", ", cutting)}, from a profile or the user's settings): leave overflow modes at throw and limit and offset at 0.");
+        }
     }
+
+    // The operator's caps a read may fail under: memory and time.
+    private IEnumerable<string> OwnLimits() =>
+        _querySettings.Keys.Where(k => k.Contains("memory", StringComparison.Ordinal) || k.Contains("execution_time", StringComparison.Ordinal)
+            || k == ProfileSetting);
 
     /// <summary>A store on <paramref name="connectionString"/> without touching the server (tests).</summary>
     internal static ClickHouseEventStore Connect(string connectionString) => new(connectionString);

@@ -519,6 +519,17 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
 
         Assert.Equal(("2", "99"), sent);
         Assert.Equal(TimeSpan.FromSeconds(99), store.QueryExecutionTimeLimit);
+
+        // A profile that makes reads stop short without an error fails the store, as naming the setting outright does.
+        var cutting = "p370_" + Guid.NewGuid().ToString("N")[..8];
+        using (var admin = new ClickHouseClient(fixture.ConnectionString("default")))
+        {
+            await admin.ExecuteNonQueryAsync($"CREATE SETTINGS PROFILE {cutting} SETTINGS group_by_overflow_mode = 'any'", null, null, Ct);
+        }
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => ClickHouseEventStore.OpenAsync(
+            new ClickHouseOptions { ConnectionString = fixture.ConnectionString(database), QuerySettings = { ["profile"] = cutting } }, Ct));
+        Assert.Contains("group_by_overflow_mode=any", refused.Message, StringComparison.Ordinal);
     }
 
     [Fact]
