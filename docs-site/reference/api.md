@@ -243,7 +243,7 @@ Counts, sums, minimums and maximums of a `select` query kept per time bucket, wh
 | `POST` | `/api/rollups/{id}/rebuild` | Editor | Build the buckets again from the events (after events were imported with the `migrate events` command, which bypasses ingest) |
 | `DELETE` | `/api/rollups/{id}` | Editor | Delete; queries read the events at once, and the leader deletes its buckets a few minutes later |
 
-Rollups are returned as `{ id, name, description, query, interval, retainDays, status, builtTo, error, createdAt, updatedAt }`: `status` is `pending` (not started yet), `building` (catching up with the events), `ready` (up to the newest closed buckets), `failing` (the leader's last pass couldn't build it: `error` says why; each pass tries again) or `error` (its query no longer parses: `error` says why); `builtTo` is the time every bucket before has been built to (null until it starts).
+Rollups are returned as `{ id, name, description, query, interval, retainDays, status, builtTo, error, managed, createdAt, updatedAt }`: `status` is `pending` (not started yet), `building` (catching up with the events), `ready` (up to the newest closed buckets), `failing` (the leader's last pass couldn't build it: `error` says why; each pass tries again) or `error` (its query no longer parses: `error` says why); `builtTo` is the time every bucket before has been built to (null until it starts); `managed` is true for one a [template directory applied at startup](/features/templates#rollups-managed-by-the-startup-apply) declared: it can still be changed or deleted here, but a start that applies the directory sets it back (or deletes it, once the directory no longer declares it). The mark stays until the rollup is deleted.
 
 ## Workspaces
 
@@ -325,12 +325,12 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 
 ## Templates
 
-Config as code: signals, dashboards, notification channels and alert rules as portable JSON templates, without secrets and with references by name. See [Config as code](/features/templates) for the format and how imports match and update.
+Config as code: signals, dashboards, notification channels, alert rules and rollups as portable JSON templates, without secrets and with references by name. See [Config as code](/features/templates) for the format and how imports match and update.
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/templates/export` | Editor | A template bundle (`{ kind: "Bundle", version: 1, signals, dashboards, channels, alerts }`), sorted by name; `kinds` (comma-separated `signals`, `dashboards`, `channels`, `alerts`; default all) picks what it holds. Secrets are left out. `409` if two objects of a kind share a name (`detail` lists them) |
-| `POST` | `/api/templates/import` | Editor | The body is one template document (a bundle or a single object) or a JSON array of them. Each object is created or updated by name (ignoring case), all in one transaction → `{ dryRun, createOnly, applied, valid, summary: { create, update, unchanged, skip, invalid }, items: [{ kind, name, action, changes: [{ field, before, after }], warnings, errors }] }`. `dryRun=true` works out and checks everything, then saves nothing; `createOnly=true` skips objects that exist. `400` if the body isn't valid templates (`errors` by document and path), `413` past 10 MB, `422` with the result if any object is invalid (nothing is saved) |
+| `GET` | `/api/templates/export` | Editor | A template bundle (`{ kind: "Bundle", version: 1, signals, dashboards, channels, alerts, rollups }`), sorted by name; `kinds` (comma-separated `signals`, `dashboards`, `channels`, `alerts`, `rollups`; default all) picks what it holds. Secrets are left out. `409` if two objects of a kind share a name (`detail` lists them) |
+| `POST` | `/api/templates/import` | Editor | The body is one template document (a bundle or a single object) or a JSON array of them. Each object is created or updated by name (ignoring case), all in one transaction → `{ dryRun, createOnly, applied, valid, summary: { create, update, unchanged, skip, invalid, delete }, items: [{ kind, name, action, changes: [{ field, before, after }], warnings, errors }] }`. `dryRun=true` works out and checks everything, then saves nothing; `createOnly=true` skips objects that exist. Never deletes (`delete` is always 0: only the [startup apply](/features/templates#rollups-managed-by-the-startup-apply) deletes managed rollups). `400` if the body isn't valid templates (`errors` by document and path), `413` past 10 MB, `422` with the result if any object is invalid (nothing is saved) |
 
 ## HTTP checks
 
