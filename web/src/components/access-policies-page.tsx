@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Plus } from 'lucide-react'
+import { Plus, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -119,9 +119,10 @@ export function AccessPoliciesPage() {
   )
 }
 
-/** Whom a policy applies to, in words: its roles, then users and keys by name (ids no longer listed by count). */
+/** Whom a policy applies to, in words: its roles and groups, then users and keys by name (ids no longer listed by count). */
 function appliesTo(policy: AccessPolicy, users: User[], keys: ApiKey[]): string {
   const parts: string[] = policy.roles.map((role) => `${role}s`)
+  parts.push(...(policy.groups ?? []).map((group) => `group “${group}”`))
   const userNames = policy.userIds.map((id) => users.find((u) => u.id === id)?.userName).filter((n): n is string => !!n)
   const keyNames = policy.apiKeyIds.map((id) => keys.find((k) => k.id === id)?.title).filter((n): n is string => !!n)
   parts.push(...userNames, ...keyNames.map((title) => `key “${title}”`))
@@ -218,8 +219,103 @@ type FormState = {
   filter: string
   hidden: string
   roles: Role[]
+  groups: string[]
   userIds: string[]
   apiKeyIds: number[]
+}
+
+/** The distinct groups users were last recorded in, for suggestions. */
+function knownGroups(users: User[]): string[] {
+  return [...new Set(users.flatMap((u) => u.groups ?? []))].sort((a, b) => a.localeCompare(b))
+}
+
+/**
+ * The groups a policy lists, as chips: typed (or picked from the groups users were last recorded in) and added with
+ * Enter or the Add button, one per line when pasted. No commas split them: a DN holds commas.
+ */
+function GroupsInput({
+  id,
+  groups,
+  suggestions,
+  invalid,
+  describedBy,
+  onChange,
+}: {
+  id: string
+  groups: string[]
+  suggestions: string[]
+  invalid: boolean
+  describedBy: string | undefined
+  onChange: (groups: string[]) => void
+}) {
+  const [text, setText] = useState('')
+  const add = (value: string) => {
+    const added = value
+      .split(/\r?\n/)
+      .map((g) => g.trim())
+      .filter((g) => g.length > 0 && !groups.includes(g))
+    if (added.length > 0) onChange([...groups, ...new Set(added)])
+    setText('')
+  }
+  const offered = suggestions.filter((g) => !groups.includes(g))
+  return (
+    <div className="flex flex-col gap-2">
+      {groups.length > 0 && (
+        <ul aria-label="Listed groups" className="flex flex-wrap gap-1">
+          {groups.map((group) => (
+            <li key={group}>
+              <Badge variant="secondary" className="max-w-full gap-1 font-mono break-all whitespace-normal">
+                {group}
+                <button
+                  type="button"
+                  className="rounded-sm opacity-70 hover:opacity-100"
+                  aria-label={`Remove group ${group}`}
+                  onClick={() => onChange(groups.filter((g) => g !== group))}
+                >
+                  <X className="size-3" aria-hidden />
+                </button>
+              </Badge>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex gap-2">
+        <Input
+          id={id}
+          value={text}
+          list={`${id}-suggestions`}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              add(text)
+            }
+          }}
+          onPaste={(e) => {
+            const pasted = e.clipboardData.getData('text')
+            if (/\r?\n/.test(pasted)) {
+              e.preventDefault()
+              add(pasted)
+            }
+          }}
+          placeholder="CN=Contractors,OU=Groups,DC=corp,DC=example,DC=com"
+          className="font-mono"
+          autoComplete="off"
+          spellCheck={false}
+          aria-invalid={invalid}
+          aria-describedby={describedBy}
+        />
+        <Button type="button" variant="outline" size="sm" disabled={!text.trim()} onClick={() => add(text)}>
+          Add
+        </Button>
+      </div>
+      <datalist id={`${id}-suggestions`}>
+        {offered.map((group) => (
+          <option key={group} value={group} />
+        ))}
+      </datalist>
+    </div>
+  )
 }
 
 function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | null; users: User[]; keys: ApiKey[]; onDone: () => void }) {
@@ -232,6 +328,7 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
     filter: policy?.filter ?? '',
     hidden: policy?.hiddenAttributes.join('\n') ?? '',
     roles: policy?.roles ?? [],
+    groups: policy?.groups ?? [],
     userIds: policy?.userIds ?? [],
     apiKeyIds: policy?.apiKeyIds ?? [],
   }))
@@ -272,6 +369,7 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
       filter: form.filter.trim() || null,
       hiddenAttributes: parseHidden(form.hidden),
       roles: form.roles,
+      groups: form.groups,
       userIds: form.userIds,
       apiKeyIds: form.apiKeyIds,
       ...(policy ? { version: policy.version } : {}),
@@ -388,6 +486,24 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
         <>
           One a line, as TQL names them: <code className="font-mono">Email</code> hides that attribute and all it holds; quote a
           name with dots in it (<code className="font-mono">`user.email`</code>). Messages rendered from them aren’t rewritten.
+        </>,
+      )}
+
+      {field(
+        'groups',
+        'Groups (optional)',
+        <GroupsInput
+          id={`${id}-groups`}
+          groups={form.groups}
+          suggestions={knownGroups(users)}
+          invalid={!!errors.groups}
+          describedBy={describedBy('groups', true)}
+          onChange={(groups) => set('groups', groups)}
+        />,
+        <>
+          Single sign-on and directory groups: the policy applies to Viewers and Editors their last sign-in found in one. An
+          OIDC claim or SAML attribute value, an LDAP group’s DN or name, or a Windows group’s SID (not{' '}
+          <code className="font-mono">DOMAIN\Group</code>). Suggestions are the groups users were last seen in.
         </>,
       )}
 

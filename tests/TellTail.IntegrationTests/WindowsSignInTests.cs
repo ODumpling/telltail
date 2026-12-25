@@ -296,6 +296,25 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Stores_the_tokens_sids_as_groups_and_with_a_directory_its_group_dns_too()
+    {
+        // No role mapping: groups are recorded for access policies all the same.
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        await SignInAsync(server, new FakeWindowsAccount(@"CORP\jill", $"{Domain}-1111", [EditorsGroup, $"{Domain}-513"]));
+        var jill = (await Users(admin)).Single(u => u.UserName == "jill");
+        Assert.Equal([EditorsGroup, $"{Domain}-513"], jill.Groups);
+        Assert.Equal("Windows", jill.GroupsProvider);
+
+        _directory.Add("alice", "unused", groups: [DirectoryAdmins], dn: AliceDn);
+        var directory = Server([("AutoProvision", "true"), ("LdapGroups", "true")], ldap: true);
+        var directoryAdmin = directory.CreateAuthenticatedClient();
+        await SignInAsync(directory, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+        Assert.Equal([DirectoryAdmins], (await Users(directoryAdmin)).Single(u => u.UserName == "alice").Groups);
+    }
+
+    [Fact]
     public async Task Group_names_are_looked_up_only_when_a_role_is_mapped_by_name_and_a_failed_lookup_decides_nothing()
     {
         var bySid = Server(("AutoProvision", "true"), ("Roles:Admin:0", AdminsGroup));

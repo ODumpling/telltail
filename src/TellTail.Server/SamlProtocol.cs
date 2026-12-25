@@ -309,7 +309,7 @@ internal sealed class SamlIdentityProvider(
 /// <param name="RequestId">The sign-in request it answers (its <c>InResponseTo</c>).</param>
 /// <param name="Issuer">The identity provider's entity ID.</param>
 /// <param name="UserName">The only value of <see cref="SamlOptions.UserNameAttribute"/>, else the NameID; null when that attribute has none or several.</param>
-/// <param name="Groups">The values of <see cref="SamlOptions.RoleAttribute"/> that <see cref="SamlOptions.Roles"/> maps.</param>
+/// <param name="Groups">The values of <see cref="SamlOptions.RoleAttribute"/>, each once: role mapping and access policies read them.</param>
 internal sealed record SamlIdentity(string RequestId, string Issuer, string NameId, string? NameIdFormat, string? UserName, string? Email, string[] Groups);
 
 /// <summary>A validated assertion (<see cref="Identity"/>), or why the response was refused.</summary>
@@ -517,8 +517,7 @@ internal sealed class SamlServiceProvider(
             ? Values(userNameAttribute) is [var only] ? only : null
             : nameId.Value;
         var email = Values(Options.EmailAttribute) is [var address] ? address.Trim() : null;
-        var mapped = Options.Roles.Values.SelectMany(v => v).ToHashSet(StringComparer.Ordinal);
-        var groups = Values(Options.RoleAttribute).Where(mapped.Contains).Distinct(StringComparer.Ordinal).ToArray();
+        var groups = Values(Options.RoleAttribute).Distinct(StringComparer.Ordinal).ToArray();
 
         var expires = new[] { conditionsEnd, confirmation.SubjectConfirmationData.NotOnOrAfter ?? conditionsEnd }.Max();
         var identity = new SamlIdentity(requestId, provider.EntityId, nameId.Value, format, userName, email, groups);

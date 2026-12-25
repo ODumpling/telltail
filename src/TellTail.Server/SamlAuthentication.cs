@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
+using TellTail.Data.Access;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
 
@@ -197,7 +198,14 @@ public static class SamlAuthentication
     /// responses are audited and go back to the login page.
     /// </summary>
     private static async Task<IResult> AssertionConsumer(
-        HttpContext http, SamlServiceProvider saml, SamlReplayGuard replays, IAuditLog audit, ILogger<SamlServiceProvider> logger, CancellationToken cancellationToken)
+        HttpContext http,
+        SamlServiceProvider saml,
+        SamlReplayGuard replays,
+        IAuditLog audit,
+        MetadataDbContext db,
+        IOptions<SamlOptions> options,
+        ILogger<SamlServiceProvider> logger,
+        CancellationToken cancellationToken)
     {
         NoStore(http);
         if (await ReadResponseAsync(http, cancellationToken) is not { } samlResponse)
@@ -226,7 +234,51 @@ public static class SamlAuthentication
             return await RefuseAsync(audit, identity, "the assertion was used before (replayed)", cancellationToken);
         }
 
+        if (TicketGroupsLength(identity.Groups) > MaxTicketGroupsLength)
+        {
+            // Those the role mapping or a policy lists first: what decides the role and the policies always fits.
+            var policyGroups = await db.AccessPolicies.AsNoTracking().Select(p => p.Groups).ToListAsync(cancellationToken);
+            var kept = TicketGroups(identity.Groups, [.. options.Value.Roles.Values.SelectMany(v => v), .. policyGroups.SelectMany(g => g)]);
+            logger.LogWarning(
+                "SAML sign-in of {NameId}: {RoleAttribute} has {Count} values, more than the sign-in carries ({Max} characters); kept {Kept}, those the role mapping or an access policy lists first",
+                identity.NameId,
+                options.Value.RoleAttribute,
+                identity.Groups.Length,
+                MaxTicketGroupsLength,
+                kept.Length);
+            identity = identity with { Groups = kept };
+        }
+
         return new SeeOther($"{CompletePath}?ticket={Uri.EscapeDataString(saml.ProtectTicket(identity))}");
+    }
+
+    /// <summary>
+    /// Most characters the groups take (as JSON) in the ticket the assertion consumer hands to <see cref="CompletePath"/>
+    /// in its URL, which a server or proxy may cap at 8 KB with the rest of the request line.
+    /// </summary>
+    internal const int MaxTicketGroupsLength = 3072;
+
+    private static int TicketGroupsLength(IEnumerable<string> groups) => groups.Sum(g => JsonEncodedText.Encode(g).EncodedUtf8Bytes.Length + 3);
+
+    /// <summary>
+    /// The groups that fit in <see cref="MaxTicketGroupsLength"/>: those <paramref name="listed"/> names (the role mapping's
+    /// values and the groups policies list) first, then the others, each kept in the order sent.
+    /// </summary>
+    internal static string[] TicketGroups(IReadOnlyList<string> groups, IReadOnlyCollection<string> listed)
+    {
+        var kept = new HashSet<string>(StringComparer.Ordinal);
+        var length = 0;
+        foreach (var group in groups.Where(g => new PolicyGroups.Stored([g]).NamesAny(listed)).Concat(groups))
+        {
+            var size = TicketGroupsLength([group]);
+            if (!kept.Contains(group) && length + size <= MaxTicketGroupsLength)
+            {
+                kept.Add(group);
+                length += size;
+            }
+        }
+
+        return [.. groups.Where(kept.Contains)];
     }
 
     /// <summary>Signs in the identity of a validated response, when this browser started the sign-in it answers.</summary>
@@ -375,6 +427,7 @@ public static class SamlAuthentication
         UserAuthentication.UserGate gate,
         IAuditLog audit,
         IOptions<SamlOptions> options,
+        TimeProvider time,
         ILogger<SamlSignIn> logger)
     {
         /// <summary>Actor of changes the identity provider drives (provisioning, linking, role mapping) rather than an Admin.</summary>
@@ -471,6 +524,9 @@ public static class SamlAuthentication
                     return (user, "couldn't apply the mapped role");
                 }
             }
+
+            await ExternalSignIn.ApplyGroupsAsync(
+                db, audit, logger, time, Mapping, "SAML", user, identity.Groups, Options.Roles.Values.SelectMany(v => v), cancellationToken);
 
             await audit.RecordAsync(AuditActions.Login, details: "SAML", actor: UserEndpoints.Actor(user), cancellationToken: cancellationToken);
             await held.CommitAsync(cancellationToken);

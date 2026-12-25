@@ -316,6 +316,7 @@ internal sealed class WindowsSignIn(
     WindowsGroupSids groupSids,
     IServiceProvider services,
     IOptions<WindowsSignInOptions> options,
+    TimeProvider time,
     ILogger<WindowsSignIn> logger)
 {
     /// <summary>Actor of changes the sign-in drives (provisioning, linking, role mapping) rather than an Admin.</summary>
@@ -513,6 +514,19 @@ internal sealed class WindowsSignIn(
                 return (user, Denied("couldn't apply the mapped role"));
             }
         }
+
+        // Token SIDs, and with LdapGroups the directory's group DNs; a DOMAIN\Group the role mapping names counts as its SID.
+        await ExternalSignIn.ApplyGroupsAsync(
+            db,
+            audit,
+            logger,
+            time,
+            Mapping,
+            "Windows",
+            user,
+            groups!.Sids.Concat(groups.Dns),
+            Options.Roles.Values.SelectMany(v => v).Concat(groups.NameSids.Values),
+            cancellationToken);
 
         await audit.RecordAsync(
             AuditActions.Login, details: $"Windows ({(kerberos ? "Kerberos" : "NTLM")})", actor: UserEndpoints.Actor(user), cancellationToken: cancellationToken);

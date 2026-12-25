@@ -1,7 +1,9 @@
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
 using TellTail.Data;
+using TellTail.Data.Access;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
 
@@ -10,7 +12,8 @@ namespace TellTail.Server;
 /// <summary>
 /// What OIDC (<see cref="OidcAuthentication"/>), LDAP (<see cref="LdapAuthentication"/>), SAML
 /// (<see cref="SamlAuthentication"/>) and Windows (<see cref="WindowsSignIn"/>) sign-in share: role mapping from the
-/// provider's groups, user names for provisioned users, and applying a mapped role. Callers hold the
+/// provider's groups, user names for provisioned users, applying a mapped role and storing the groups access policies
+/// match (<see cref="ApplyGroupsAsync"/>). Callers hold the
 /// <see cref="UserAuthentication.UserGate"/>.
 /// </summary>
 internal static class ExternalSignIn
@@ -87,6 +90,98 @@ internal static class ExternalSignIn
             actor: actor,
             cancellationToken: cancellationToken);
         return true;
+    }
+
+    /// <summary>Most group names an audit entry of a membership change lists, added and removed each.</summary>
+    public const int AuditedGroupNames = 20;
+
+    /// <summary>
+    /// Stores the groups the provider said the user is in (#363), replacing those of their last sign-in, as access
+    /// policies match them (<see cref="PolicyGroups"/>): recorded at every sign-in, whatever the role mapping, so policies
+    /// listing groups apply to every session of the user at once. Over <see cref="TellTailUser.MaxGroups"/>, those
+    /// <paramref name="mapped"/> (the role mapping's values) or a policy lists are kept first, with a warning. A change of
+    /// the set is audited as made by <paramref name="actor"/>. Saved with the caller's other changes, under its gate.
+    /// </summary>
+    public static async Task ApplyGroupsAsync(
+        MetadataDbContext db,
+        IAuditLog audit,
+        ILogger logger,
+        TimeProvider time,
+        AuditActor actor,
+        string provider,
+        TellTailUser user,
+        IEnumerable<string> groups,
+        IEnumerable<string> mapped,
+        CancellationToken cancellationToken)
+    {
+        var sent = groups.ToList();
+        IReadOnlyCollection<string> listed = [.. mapped];
+        if (sent.Count > TellTailUser.MaxGroups)
+        {
+            var policyGroups = await db.AccessPolicies.AsNoTracking().Select(p => p.Groups).ToListAsync(cancellationToken);
+            listed = [.. listed, .. policyGroups.SelectMany(g => g)];
+        }
+
+        var kept = PolicyGroups.Cap(sent, listed, out var dropped);
+        if (dropped > 0)
+        {
+            logger.LogWarning(
+                "{Provider} sign-in of {UserName}: kept {Kept} of the groups sent and left out {Dropped} (at most {Max}, of at most {Length} characters each;"
+                + " those the role mapping or an access policy lists are kept first)",
+                provider,
+                user.UserName,
+                kept.Count,
+                dropped,
+                TellTailUser.MaxGroups,
+                TellTailUser.MaxGroupLength);
+        }
+
+        var before = user.Groups;
+        var added = kept.Except(before, StringComparer.Ordinal).ToList();
+        var removed = before.Except(kept, StringComparer.Ordinal).ToList();
+        user.Groups = kept;
+        user.GroupsUpdatedAt = time.GetUtcNow();
+        user.GroupsProvider = provider;
+        if (db.Entry(user).State == EntityState.Detached)
+        {
+            db.Users.Attach(user);
+        }
+
+        db.Entry(user).Property(u => u.Groups).IsModified = true;
+        db.Entry(user).Property(u => u.GroupsUpdatedAt).IsModified = true;
+        db.Entry(user).Property(u => u.GroupsProvider).IsModified = true;
+        await db.SaveChangesAsync(cancellationToken);
+
+        if (added.Count > 0 || removed.Count > 0)
+        {
+            await audit.RecordAsync(
+                AuditActions.UserGroupsChange,
+                UserEndpoints.Target(user),
+                GroupChanges(provider, added, removed),
+                actor: actor,
+                cancellationToken: cancellationToken);
+        }
+    }
+
+    /// <summary>A membership change for the audit log: <c>+N −M</c>, then the names (at most <see cref="AuditedGroupNames"/> each).</summary>
+    internal static string GroupChanges(string provider, IReadOnlyList<string> added, IReadOnlyList<string> removed)
+    {
+        var parts = new List<string> { string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Groups: +{added.Count} −{removed.Count} ({provider} sign-in)") };
+        if (added.Count > 0)
+        {
+            parts.Add("added: " + Names(added));
+        }
+
+        if (removed.Count > 0)
+        {
+            parts.Add("removed: " + Names(removed));
+        }
+
+        return string.Join("; ", parts);
+
+        static string Names(IReadOnlyList<string> names) =>
+            string.Join(", ", names.Take(AuditedGroupNames))
+            + (names.Count > AuditedGroupNames ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $", … ({names.Count - AuditedGroupNames} more)") : "");
     }
 
     /// <summary>Logs an Identity change <paramref name="provider"/> sign-in made that was refused (failing to <paramref name="action"/> the user).</summary>

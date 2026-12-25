@@ -113,10 +113,11 @@ public sealed class OidcTests : IAsyncDisposable
         Assert.Equal(
             [
                 ("auth.login", "user", "b@corp.test", "Single sign-on"),
+                ("user.groups_change", "system", "single sign-on", "Groups: +2 −0 (OIDC sign-in); added: telltail-editors, telltail-admins"),
                 ("user.role_change", "system", "single sign-on", "Role: Viewer → Admin (role mapping)"),
                 ("user.link", "system", "single sign-on", "Linked by verified email"),
             ],
-            (await Audit(admin, "")).Take(3));
+            (await Audit(admin, "")).Take(4));
         Assert.Equal(
             [("auth.login", "anonymous", "a@corp.test", "Single sign-on refused: unknown user and auto-provisioning is off")],
             await Audit(admin, "outcome=failure"));
@@ -139,6 +140,33 @@ public sealed class OidcTests : IAsyncDisposable
         // Claim gone: back to the default role.
         await SignInAsync(server, Identity("u1", "c@corp.test", verified: true));
         Assert.Equal("Viewer", (await Users(admin)).Single(u => u.UserName == "c@corp.test").Role);
+    }
+
+    [Fact]
+    public async Task Every_value_of_the_role_claim_is_stored_as_the_users_groups_at_every_sign_in()
+    {
+        // No role mapping: groups are still recorded, for access policies.
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        await SignInAsync(server, Identity("u1", "h@corp.test", verified: true, groups: ["ops", "staff", "ops"]));
+        var user = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "h@corp.test");
+        Assert.Equal(["ops", "staff"], user.Groups);
+        Assert.Equal("OIDC", user.GroupsProvider);
+        Assert.NotNull(user.GroupsUpdatedAt);
+
+        await SignInAsync(server, Identity("u1", "h@corp.test", verified: true, groups: ["ops"]));
+        await SignInAsync(server, Identity("u1", "h@corp.test", verified: true, groups: ["ops"]));
+        user = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "h@corp.test");
+        Assert.Equal(["ops"], user.Groups);
+
+        // Audited when the set changes only.
+        Assert.Equal(
+            [
+                ("user.groups_change", "system", "single sign-on", "Groups: +0 −1 (OIDC sign-in); removed: staff"),
+                ("user.groups_change", "system", "single sign-on", "Groups: +2 −0 (OIDC sign-in); added: ops, staff"),
+            ],
+            await Audit(admin, "action=user.groups_change"));
     }
 
     [Fact]

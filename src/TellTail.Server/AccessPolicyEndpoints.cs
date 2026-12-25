@@ -110,11 +110,11 @@ public static class AccessPolicyEndpoints
         new(AuditTargets.AccessPolicy, policy.Id.ToString(CultureInfo.InvariantCulture), policy.Name);
 
     // What it does, for the audit log: whether it filters (not the filter: its values may be ones the log shouldn't hold,
-    // as with other filters), what it hides and whom it applies to (users and keys by count).
+    // as with other filters), what it hides and whom it applies to (groups, users and keys by count).
     private static string Describe(AccessPolicy policy) =>
         $"{(policy.Filter is null ? "No filter" : "Filtered")}; hidden: {(policy.HiddenAttributes.Count == 0 ? "(none)" : string.Join(", ", policy.HiddenAttributes))}; "
         + $"roles: {(policy.Roles.Count == 0 ? "(none)" : string.Join(", ", policy.Roles))}; "
-        + string.Create(CultureInfo.InvariantCulture, $"users: {policy.UserIds.Count}; API keys: {policy.ApiKeyIds.Count}");
+        + string.Create(CultureInfo.InvariantCulture, $"groups: {policy.Groups.Count}; users: {policy.UserIds.Count}; API keys: {policy.ApiKeyIds.Count}");
 
     private static string Changes(AccessPolicy before, AccessPolicy after)
     {
@@ -138,6 +138,8 @@ public static class AccessPolicyEndpoints
         List(parts, "Unhid", before.HiddenAttributes.Except(after.HiddenAttributes, StringComparer.Ordinal));
         List(parts, "Added roles", after.Roles.Except(before.Roles, StringComparer.Ordinal));
         List(parts, "Removed roles", before.Roles.Except(after.Roles, StringComparer.Ordinal));
+        List(parts, "Added groups", after.Groups.Except(before.Groups, StringComparer.Ordinal));
+        List(parts, "Removed groups", before.Groups.Except(after.Groups, StringComparer.Ordinal));
         Count(parts, "users", after.UserIds.Except(before.UserIds, StringComparer.Ordinal).Count(), before.UserIds.Except(after.UserIds, StringComparer.Ordinal).Count());
         Count(parts, "API keys", after.ApiKeyIds.Except(before.ApiKeyIds).Count(), before.ApiKeyIds.Except(after.ApiKeyIds).Count());
         return parts.Count == 0 ? "No change" : string.Join("; ", parts);
@@ -174,6 +176,7 @@ public static class AccessPolicyEndpoints
         policy.Roles,
         policy.UserIds,
         policy.ApiKeyIds,
+        policy.Groups,
         policy.CreatedAt,
         policy.UpdatedAt,
         policy.Version,
@@ -189,6 +192,7 @@ public static class AccessPolicyEndpoints
         IReadOnlyList<string> Roles,
         IReadOnlyList<string> UserIds,
         IReadOnlyList<int> ApiKeyIds,
+        IReadOnlyList<string> Groups,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt,
         int Version,

@@ -77,6 +77,20 @@ public sealed class AccessScope
     /// <summary>No policy: everything is readable.</summary>
     public static AccessScope Unrestricted { get; } = new([], null, null, NoNames, NoNames, null);
 
+    /// <summary>
+    /// A scope that refuses every read with <paramref name="problem"/> (as a policy that no longer parses does): for a
+    /// caller whose policies can't be worked out yet, such as a user whose single sign-on groups aren't known. Restricted,
+    /// with a <see cref="Key"/> no policy's scope has, so a live tail through it ends when the caller's scope is known.
+    /// </summary>
+    public static AccessScope Refused(string problem)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(problem);
+
+        // Its one rule is no policy (id 0) and hides a name no policy can (NUL), so neither its Key nor its PolicyKeys is
+        // ever a real scope's.
+        return new([new AccessRule(0, problem, null, ["\0refused"])], null, null, NoNames, NoNames, problem);
+    }
+
     /// <summary>The policies this scope combines, by id; empty when unrestricted.</summary>
     public IReadOnlyList<AccessRule> Rules { get; }
 

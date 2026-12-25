@@ -159,6 +159,7 @@ public static class OidcAuthentication
         UserAuthentication.UserGate gate,
         IAuditLog audit,
         Microsoft.Extensions.Options.IOptions<OidcOptions> options,
+        TimeProvider time,
         ILogger<OidcSignIn> logger)
     {
         /// <summary>Actor of changes the provider drives (provisioning, linking, role mapping) rather than an Admin.</summary>
@@ -256,6 +257,19 @@ public static class OidcAuthentication
                     return (user, "couldn't apply the mapped role");
                 }
             }
+
+            // Every value of the role claim, mapped or not: access policies may list any of them.
+            await ExternalSignIn.ApplyGroupsAsync(
+                db,
+                audit,
+                logger,
+                time,
+                Mapping,
+                "OIDC",
+                user,
+                principal.FindAll(Options.RoleClaim).Select(c => c.Value),
+                Options.Roles.Values.SelectMany(v => v),
+                cancellationToken);
 
             await audit.RecordAsync(AuditActions.Login, details: "Single sign-on", actor: UserEndpoints.Actor(user), cancellationToken: cancellationToken);
             await held.CommitAsync(cancellationToken);

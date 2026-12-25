@@ -153,6 +153,43 @@ public sealed class SamlTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Every_value_of_the_role_attribute_is_stored_as_the_users_groups_mapped_or_not()
+    {
+        var server = Server(("AutoProvision", "true"), ("RoleAttribute", "role"), ("Roles:Editor:0", "editors"));
+        var admin = server.CreateAuthenticatedClient();
+
+        await SignInAsync(server, id => Valid(id) with { NameId = "d", Attributes = new() { ["role"] = ["editors", "contractors"] } });
+        var user = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "d");
+        Assert.Equal("Editor", user.Role);
+        Assert.Equal(["editors", "contractors"], user.Groups);
+        Assert.Equal("SAML", user.GroupsProvider);
+
+        // None sent: none stored.
+        await SignInAsync(server, id => Valid(id) with { NameId = "d" });
+        user = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "d");
+        Assert.Empty(user.Groups);
+        Assert.Contains(("user.groups_change", "system", "SAML", "Groups: +0 −2 (SAML sign-in); removed: editors, contractors"), await Audit(admin, ""));
+    }
+
+    [Fact]
+    public async Task Groups_beyond_what_the_sign_in_url_carries_are_left_out_keeping_those_mapped_or_listed_first()
+    {
+        var server = Server(("AutoProvision", "true"), ("RoleAttribute", "role"), ("Roles:Editor:0", "editors"));
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PostAsJsonAsync("/api/access-policies", new { name = "Contractors", groups = new[] { "contractors" } }, Ct)).EnsureSuccessStatusCode();
+        var many = Enumerable.Range(0, 300).Select(i => $"{i:D3}-{new string('g', 40)}").ToList();
+
+        var (browser, _) = await SignInAsync(
+            server, id => Valid(id) with { NameId = "m", Attributes = new() { ["role"] = [.. many, "contractors", "editors"] } });
+
+        Assert.Equal("Editor", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
+        var groups = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "m").Groups;
+        Assert.Equal(["contractors", "editors"], groups.TakeLast(2));
+        Assert.InRange(groups.Count, 3, many.Count - 1);
+        Assert.Equal(many[..(groups.Count - 2)], groups.Take(groups.Count - 2));
+    }
+
+    [Fact]
     public async Task Default_role_none_refuses_users_no_value_maps()
     {
         var server = Server(("AutoProvision", "true"), ("DefaultRole", "none"), ("Roles:Editor:0", "editors"));

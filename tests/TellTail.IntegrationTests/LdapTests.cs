@@ -180,6 +180,46 @@ public sealed class LdapTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Group_dns_are_stored_at_every_sign_in_and_kept_through_a_refused_one()
+    {
+        var server = Server(("AutoProvision", "true"), ("DefaultRole", "none"), ("Roles:Editor:0", "editors"));
+        var admin = server.CreateAuthenticatedClient();
+        _directory.Add("ines", Password, groups: ["cn=editors,ou=groups,dc=example,dc=org", "cn=ops,ou=groups,dc=example,dc=org"]);
+
+        Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, "ines", Password)).Status);
+        var user = await Summary(admin, "ines");
+        Assert.Equal(["cn=editors,ou=groups,dc=example,dc=org", "cn=ops,ou=groups,dc=example,dc=org"], user.Groups);
+        Assert.Equal("LDAP", user.GroupsProvider);
+
+        // Refused (no group grants a role): nothing it found is stored.
+        _directory.SetGroups("ines", "cn=ops,ou=groups,dc=example,dc=org");
+        Assert.Equal(HttpStatusCode.Forbidden, (await LoginAsync(server, "ines", Password)).Status);
+        Assert.Equal(user.Groups, (await Summary(admin, "ines")).Groups);
+    }
+
+    [Fact]
+    public async Task Over_a_thousand_groups_those_the_role_mapping_or_a_policy_lists_are_kept_first()
+    {
+        var server = Server(("AutoProvision", "true"), ("Roles:Editor:0", "cn=editors,ou=groups,dc=example,dc=org"));
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PostAsJsonAsync("/api/access-policies", new { name = "Contractors", groups = new[] { "contractors" } }, Ct)).EnsureSuccessStatusCode();
+        var many = Enumerable.Range(0, 1200).Select(i => $"cn=g{i},ou=groups,dc=example,dc=org").ToList();
+        _directory.Add(
+            "jan",
+            Password,
+            groups: [.. many, "cn=editors,ou=groups,dc=example,dc=org", "cn=Contractors,ou=teams,dc=example,dc=org", "cn=" + new string('x', 600)]);
+
+        Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, "jan", Password)).Status);
+
+        var groups = (await Summary(admin, "jan")).Groups;
+        Assert.Equal(1000, groups.Count);
+        Assert.Contains("cn=editors,ou=groups,dc=example,dc=org", groups);
+        Assert.Contains("cn=Contractors,ou=teams,dc=example,dc=org", groups);
+        Assert.Equal(many[..998], groups.Where(g => g.StartsWith("cn=g", StringComparison.Ordinal)));
+        Assert.Equal("Editor", (await Summary(admin, "jan")).Role);
+    }
+
+    [Fact]
     public async Task Default_role_none_refuses_users_no_group_maps_and_keeps_their_role()
     {
         var server = Server(("AutoProvision", "true"), ("DefaultRole", "none"), ("Roles:Editor:0", "editors"));
@@ -831,6 +871,9 @@ public sealed class LdapTests : IAsyncDisposable
     private static async Task<List<(string, string, string?, string?)>> Audit(HttpClient admin, string query) =>
         [.. (await admin.GetFromJsonAsync<AuditEndpoints.AuditPage>($"/api/audit?{query}", Ct))!.Entries
             .Select(e => (e.Action, e.Actor.Type, e.Actor.Name, e.Details))];
+
+    private static async Task<UserEndpoints.UserSummary> Summary(HttpClient admin, string userName) =>
+        (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == userName);
 
     private static async Task<List<UserRow>> Users(HttpClient admin) => (await admin.GetFromJsonAsync<List<UserRow>>("/api/users", Ct))!;
 

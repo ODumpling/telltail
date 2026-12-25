@@ -14,7 +14,8 @@ public sealed record AccessPolicyInput(
     IReadOnlyList<string>? Roles = null,
     IReadOnlyList<string>? UserIds = null,
     IReadOnlyList<int>? ApiKeyIds = null,
-    int? Version = null);
+    int? Version = null,
+    IReadOnlyList<string>? Groups = null);
 
 /// <summary>
 /// Validates and stores access policies (<see cref="AccessPolicy"/>), and works out the <see cref="AccessScope"/> a
@@ -91,9 +92,26 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
         return policy;
     }
 
-    /// <summary>The scope of a signed-in user of <paramref name="role"/> (an Admin, or no role, reads everything).</summary>
-    public async Task<AccessScope> ScopeForUserAsync(string userId, string? role, CancellationToken cancellationToken = default) =>
-        role is null || role == Role.Admin ? AccessScope.Unrestricted : ScopeForUser(await RulesAsync(cancellationToken), userId, role);
+    /// <summary>
+    /// The scope of a signed-in user of <paramref name="role"/> (an Admin, or no role, reads everything), with the groups
+    /// stored at their last sign-in (never the session's: a new sign-in applies to every session at once).
+    /// </summary>
+    public async Task<AccessScope> ScopeForUserAsync(string userId, string? role, CancellationToken cancellationToken = default)
+    {
+        if (role is null || role == Role.Admin)
+        {
+            return AccessScope.Unrestricted;
+        }
+
+        var policies = await RulesAsync(cancellationToken);
+        if (!policies.Any(p => p.Groups.Count > 0))
+        {
+            return ScopeForUser(policies, userId, role, []);
+        }
+
+        var groups = (await GroupsOfAsync([userId], cancellationToken)).GetValueOrDefault(userId);
+        return groups is { Known: false } ? AccessScope.Refused(PolicyGroups.SignInAgain) : ScopeForUser(policies, userId, role, groups?.Groups ?? []);
+    }
 
     /// <summary>The scope of a read API key.</summary>
     public async Task<AccessScope> ScopeForApiKeyAsync(int keyId, CancellationToken cancellationToken = default) =>
@@ -124,12 +142,16 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
         var users = await db.Users.AsNoTracking().Where(u => ids.Contains(u.Id) && (includeDisabled || !u.Disabled)).Select(u => u.Id).ToListAsync(cancellationToken);
         var roles = await db.UserRoles.AsNoTracking().Where(r => users.Contains(r.UserId)).ToListAsync(cancellationToken);
         IReadOnlyList<AccessPolicy> policies = users.Count == 0 ? [] : await RulesAsync(cancellationToken);
+        var groups = policies.Any(p => p.Groups.Count > 0) ? await GroupsOfAsync(users, cancellationToken) : null;
         foreach (var id in users)
         {
             var roleIds = roles.Where(r => r.UserId == id).Select(r => r.RoleId).ToList();
             if (Role.All.FirstOrDefault(role => roleIds.Contains(Role.Id(role))) is { } role)
             {
-                scopes[id] = ScopeForUser(policies, id, role);
+                var stored = groups?.GetValueOrDefault(id);
+                scopes[id] = role != Role.Admin && stored is { Known: false }
+                    ? AccessScope.Refused(PolicyGroups.SignInAgain)
+                    : ScopeForUser(policies, id, role, stored?.Groups ?? []);
             }
         }
 
@@ -140,11 +162,40 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
     private async Task<IReadOnlyList<AccessPolicy>> RulesAsync(CancellationToken cancellationToken = default) =>
         await db.AccessPolicies.AsNoTracking().ToListAsync(cancellationToken);
 
-    /// <summary>The scope of a user of <paramref name="role"/> under <paramref name="policies"/>.</summary>
-    public static AccessScope ScopeForUser(IEnumerable<AccessPolicy> policies, string userId, string role) =>
-        role == Role.Admin
-            ? AccessScope.Unrestricted
-            : AccessScope.Of(policies.Where(p => p.Roles.Contains(role) || p.UserIds.Contains(userId)).Select(p => p.ToRule()));
+    /// <summary>
+    /// The groups stored for <paramref name="userIds"/> at their last sign-in. <c>Known</c> is false for a user with an
+    /// external login whose groups were never recorded (they last signed in before groups were kept): they must sign in
+    /// again before a policy listing groups can tell whether it applies. A user with no external login has no groups.
+    /// </summary>
+    private async Task<Dictionary<string, StoredGroups>> GroupsOfAsync(
+        IReadOnlyCollection<string> userIds, CancellationToken cancellationToken)
+    {
+        var ids = userIds.ToArray();
+        var users = await db.Users.AsNoTracking()
+            .Where(u => ids.Contains(u.Id))
+            .Select(u => new { u.Id, u.Groups, u.GroupsUpdatedAt, External = db.UserLogins.Any(l => l.UserId == u.Id) })
+            .ToListAsync(cancellationToken);
+        return users.ToDictionary(u => u.Id, u => new StoredGroups(u.GroupsUpdatedAt is not null || !u.External, u.Groups), StringComparer.Ordinal);
+    }
+
+    private sealed record StoredGroups(bool Known, List<string> Groups);
+
+    /// <summary>
+    /// The scope of a user of <paramref name="role"/> in <paramref name="groups"/> (as stored at their last sign-in) under
+    /// <paramref name="policies"/>: those listing the role, the user or one of the groups (<see cref="PolicyGroups.Matches"/>).
+    /// </summary>
+    public static AccessScope ScopeForUser(IEnumerable<AccessPolicy> policies, string userId, string role, IEnumerable<string> groups)
+    {
+        if (role == Role.Admin)
+        {
+            return AccessScope.Unrestricted;
+        }
+
+        var stored = new PolicyGroups.Stored(groups);
+        return AccessScope.Of(policies
+            .Where(p => p.Roles.Contains(role) || p.UserIds.Contains(userId) || stored.NamesAny(p.Groups))
+            .Select(p => p.ToRule()));
+    }
 
     /// <summary>The scope of an API key under <paramref name="policies"/>.</summary>
     public static AccessScope ScopeForApiKey(IEnumerable<AccessPolicy> policies, int keyId) =>
@@ -265,6 +316,12 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
             userIds = [.. userIds.Where(known.Contains)];
         }
 
+        var (groups, groupErrors) = PolicyGroups.Validate(input.Groups);
+        if (groupErrors.Count > 0)
+        {
+            errors["groups"] = [.. groupErrors];
+        }
+
         var keyIds = (input.ApiKeyIds ?? []).Distinct().ToList();
         if (keyIds.Count > AccessPolicy.MaxMembers)
         {
@@ -293,6 +350,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
         policy.HiddenAttributes = hidden;
         policy.Roles = [.. RestrictableRoles.Where(roles.Contains)];
         policy.UserIds = userIds;
+        policy.Groups = groups;
         policy.ApiKeyIds = [.. keyIds.Order()];
         return null;
     }
@@ -337,6 +395,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
         HiddenAttributes = [.. p.HiddenAttributes],
         Roles = [.. p.Roles],
         UserIds = [.. p.UserIds],
+        Groups = [.. p.Groups],
         ApiKeyIds = [.. p.ApiKeyIds],
         CreatedAt = p.CreatedAt,
         UpdatedAt = p.UpdatedAt,
