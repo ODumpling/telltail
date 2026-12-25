@@ -149,7 +149,11 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
       value: formatCount(profiles.totalRows),
       detail: `Hot table and segments · ${formatBytes(profiles.totalBytes)}`,
     },
-    { label: 'On disk', value: formatBytes(usage.totalBytes), detail: 'Hot database, segment files and the files beside them' },
+    {
+      label: 'On disk',
+      value: formatBytes(usage.totalBytes),
+      detail: `Hot database, segment files and the files beside them${usage.rollupBytes > 0 ? ` · ${formatBytes(usage.rollupBytes)} rollup files` : ''}`,
+    },
     {
       label: 'Hot table',
       value: formatCount(usage.hotRows + spans.hotRows + metrics.hotRows + profiles.hotRows),

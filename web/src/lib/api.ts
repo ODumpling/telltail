@@ -1658,7 +1658,8 @@ export type SpanStorage = {
 
 /**
  * `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events, spans, metrics and profiles.
- * `sidecarBytes`: the event segments' token filters, beside `segmentBytes`.
+ * `sidecarBytes`: the event segments' token filters, beside `segmentBytes`. `rollupBytes`: embedded rollup segment files
+ * (rollup buckets sealed out of the hot database), in `totalBytes`; 0 on ClickHouse.
  */
 export type StorageUsage = {
   totalRows: number
@@ -1669,6 +1670,7 @@ export type StorageUsage = {
   segmentRows: number
   segmentBytes: number
   sidecarBytes: number
+  rollupBytes: number
   /** Newest data first. */
   segments: Segment[]
   spans: SpanStorage
@@ -2875,7 +2877,8 @@ export type RollupInput = {
  * Counts, sums, minimums and maximums of a `select` query per bucket of `interval`, which long-range queries read.
  * `status`: `pending` (not started), `building` (catching up), `ready`, `failing` (the last pass couldn't build it;
  * `error` says why, and each pass tries again), or `error` (`error` says why its query no longer parses); `builtTo`:
- * every bucket before it is built.
+ * every bucket before it is built; `rows` and `bytes`: what its buckets take (`null` until it starts); `large`: past 1 GiB or
+ * 100,000,000 rows, worth a second look at its group-by keys, interval and retention.
  */
 export type Rollup = {
   id: number
@@ -2891,6 +2894,9 @@ export type Rollup = {
   managed: boolean
   createdAt: string
   updatedAt: string
+  rows: number | null
+  bytes: number | null
+  large: boolean
 }
 
 export const rollupsQuery = queryOptions({

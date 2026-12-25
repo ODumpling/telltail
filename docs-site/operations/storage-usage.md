@@ -8,6 +8,8 @@
 
 The breakdown counts events only, not spans, metrics or profiles, and works on both embedded storage and ClickHouse.
 
+On embedded storage, **On disk** also counts the files of [rollup buckets sealed out of the hot database](/features/rollups#in-the-embedded-store). The hot database file keeps its size when rows are sealed or deleted: the room they took is used for new rows before the file grows again.
+
 ## How bytes are estimated
 
 Compressed files can't be split by service or level, so the breakdown estimates each event's size the same way on every store: its text **uncompressed**, as UTF-8 bytes, plus 36 bytes for its fixed-size fields:

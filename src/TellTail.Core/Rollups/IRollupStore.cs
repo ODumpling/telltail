@@ -73,6 +73,12 @@ public interface IRollupStore
     /// (<see cref="IEventQuery.AggregateAsync"/>).
     /// </summary>
     Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// How much each rollup the store holds rows of (by data key) stores: its rows and about how many bytes they take
+    /// (<see cref="RollupSize"/>).
+    /// </summary>
+    Task<IReadOnlyDictionary<Guid, RollupSize>> RollupSizesAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -98,6 +104,19 @@ public sealed record RollupProgress(DateTimeOffset Watermark, string Signature, 
 /// <summary>Rows to write: <paramref name="Shape"/>'s partial aggregates of the events from <paramref name="From"/> to <paramref name="To"/>.</summary>
 /// <param name="Advance">Also move the watermark from <paramref name="From"/> to <paramref name="To"/> (it must be at <paramref name="From"/>).</param>
 public sealed record RollupWrite(Guid Key, RollupShape Shape, DateTimeOffset From, DateTimeOffset To, bool Advance);
+
+/// <summary>A rollup's stored rows (expired ones the store hasn't deleted yet included) and about how many bytes they take on disk.</summary>
+public sealed record RollupSize(long Rows, long Bytes)
+{
+    /// <summary>The bytes from which a rollup counts as large (1 GiB): the Rollups page warns.</summary>
+    public const long LargeBytes = 1L << 30;
+
+    /// <summary>The rows from which a rollup counts as large (100,000,000).</summary>
+    public const long LargeRows = 100_000_000;
+
+    /// <summary>Whether it is large enough that its definition is worth a second look (<see cref="LargeBytes"/>, <see cref="LargeRows"/>).</summary>
+    public bool Large => Bytes >= LargeBytes || Rows >= LargeRows;
+}
 
 /// <summary>A query answered from a rollup's rows (see <see cref="IRollupStore.AggregateRollupAsync"/>).</summary>
 public sealed record RollupAggregation
