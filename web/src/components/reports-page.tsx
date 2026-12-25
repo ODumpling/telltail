@@ -216,7 +216,15 @@ export function ReportsPage() {
           </TableHeader>
           <TableBody>
             {data.map((report) => (
-              <ReportRow key={report.id} report={report} canEdit={canEdit} editing={shown !== null} onEdit={() => setOpening({ report })} />
+              <ReportRow
+                key={report.id}
+                report={report}
+                canEdit={canEdit}
+                editing={shown !== null}
+                // Without an owner it reads as nobody while sign-in is on (a startup template made it): it fails until saved.
+                needsOwner={auth?.enabled === true && report.ownerName === null}
+                onEdit={() => setOpening({ report })}
+              />
             ))}
           </TableBody>
         </Table>
@@ -239,7 +247,19 @@ function LatestRun({ report }: { report: Report }) {
   )
 }
 
-function ReportRow({ report, canEdit, editing, onEdit }: { report: Report; canEdit: boolean; editing: boolean; onEdit: () => void }) {
+function ReportRow({
+  report,
+  canEdit,
+  editing,
+  needsOwner,
+  onEdit,
+}: {
+  report: Report
+  canEdit: boolean
+  editing: boolean
+  needsOwner: boolean
+  onEdit: () => void
+}) {
   const mounted = useMounted()
   const queryClient = useQueryClient()
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null)
@@ -271,6 +291,11 @@ function ReportRow({ report, canEdit, editing, onEdit }: { report: Report; canEd
         <div className="flex items-center gap-2">
           {report.title}
           {!report.enabled && <Badge variant="outline">Disabled</Badge>}
+          {needsOwner && (
+            <Badge variant="destructive" title="It has no owner to read as, so it doesn't run until an Editor saves it (which makes them its owner).">
+              Needs owner
+            </Badge>
+          )}
         </div>
         {report.ownerName && <div className="text-xs font-normal text-muted-foreground">Reads as {report.ownerName}</div>}
       </TableCell>

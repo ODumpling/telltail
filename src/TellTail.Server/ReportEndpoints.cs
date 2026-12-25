@@ -201,8 +201,8 @@ public static class ReportEndpoints
     }
 
     /// <summary>The signed-in user, who the report then reads as; the server while sign-in is off (everyone reads everything then).</summary>
-    private static ReportOwner Owner(ClaimsPrincipal user) =>
-        user.GetRole() is not null && user.FindFirstValue(ClaimTypes.NameIdentifier) is { } id ? new ReportOwner(id, user.Identity?.Name) : ReportOwner.Server;
+    public static ReportOwner Owner(ClaimsPrincipal user) =>
+        user.GetRole() is not null && user.GetUserId() is { } id ? new ReportOwner(id, user.GetUserName()) : ReportOwner.Server;
 
     /// <summary>What an Editor may read, for the reports' errors; null for others, who see neither those nor the recipients.</summary>
     private static async Task<AccessScope?> EditorAsync(
