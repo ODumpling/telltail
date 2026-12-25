@@ -68,6 +68,8 @@ What a report reads through, and where it goes, can also be changed without savi
 - change a dashboard, signal or computed field that a report uses, unless each such report's owner is under at least their own policies;
 - change a notification channel that a report goes to, unless each such report is their own.
 
+A report [imported from a template](/features/templates#scheduled-reports) reads as whoever imports it, as a save does. A restricted Editor's import can't update a report whose owner may read more than they may (an error on its title: give yours another title). A template's `owner` is used only by a [startup apply](/features/templates#startup-apply), which has no user of its own: never the server while sign-in is on.
+
 ## Read API keys
 
 A read key listed in a policy reads through it, on every read endpoint and the command-line client, exactly as a user would. A request with both a user's sign-in (or access token) and an API key reads as the user. Public (browser) keys only ingest, so they can't be listed. Keys created with ingest permission only can be listed, though they read nothing.
