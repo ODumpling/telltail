@@ -24,11 +24,16 @@ internal static class TenantConsole
     private const string SignInRateLimit = "SuperAdminSignIn";
     private const int MaxAuditPage = 500;
 
-    /// <summary>What the console takes from the process's settings.</summary>
+    /// <summary>
+    /// What the console takes from the process's settings: its key ring is encrypted at rest as the server's is
+    /// (<c>DataProtection:*</c>). Its single sign-on is in <see cref="TenantOptions.Console"/>, not here.
+    /// </summary>
     public static Dictionary<string, string?> Settings(IConfiguration process) =>
         new[] { "Auth:RequireHttps", "Auth:LoginAttemptsPerMinute", "HTTPS_PORT", "ANCM_HTTPS_PORT" }
             .Where(key => process[key] is not null)
-            .ToDictionary(key => key, key => process[key]);
+            .Select(key => KeyValuePair.Create(key, process[key]))
+            .Concat(process.GetSection(KeyProtectionOptions.SectionName).AsEnumerable().Where(s => s.Value is not null))
+            .ToDictionary(s => s.Key, s => s.Value);
 
     public static void Add(
         WebApplicationBuilder builder, TenantOptions options, TenantSupervisor supervisor, TenantRegistry registry, ILoggerFactory loggers, TimeProvider time)
@@ -43,8 +48,10 @@ internal static class TenantConsole
         var auth = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new();
         builder.Services.AddSingleton(Options.Create(auth));
         builder.AddHttpsRequirement();
-        builder.Services.AddAuthentication(SuperAdminAuthentication.SchemeName)
+        ConsoleOidc.AddKeyRing(builder, registry);
+        var authentication = builder.Services.AddAuthentication(SuperAdminAuthentication.SchemeName)
             .AddScheme<AuthenticationSchemeOptions, SuperAdminAuthentication>(SuperAdminAuthentication.SchemeName, null);
+        ConsoleOidc.Add(builder, authentication, options.Console.Oidc);
 
         // Everything needs a super-admin unless it says otherwise.
         var superAdmin = new AuthorizationPolicyBuilder(SuperAdminAuthentication.SchemeName).RequireAuthenticatedUser().Build();
@@ -54,6 +61,19 @@ internal static class TenantConsole
         {
             limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
             limiter.AddPolicy(SignInRateLimit, http => ExternalSignIn.ClientLimit(http, SignInRateLimit, Math.Max(1, auth.LoginAttemptsPerMinute)));
+
+            // Single sign-on starts with the browser going there: it is sent back to the sign-in page to say so, not shown a bare 429.
+            limiter.OnRejected = (context, _) =>
+            {
+                if (HttpMethods.IsGet(context.HttpContext.Request.Method))
+                {
+                    context.HttpContext.Response.Headers.CacheControl = "no-store";
+                    context.HttpContext.Response.StatusCode = StatusCodes.Status303SeeOther;
+                    context.HttpContext.Response.Headers.Location = ExternalSignIn.BrowserRateLimit.BusyRedirect;
+                }
+
+                return ValueTask.CompletedTask;
+            };
         });
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddSingleton<SuperAdminAudit>();
@@ -84,6 +104,11 @@ internal static class TenantConsole
 
         var console = app.MapGroup(ConsolePath);
         console.MapPost("/session", SignIn).WithName("SuperAdminSignIn").AllowAnonymous().RequireRateLimiting(SignInRateLimit);
+        if (app.Services.GetRequiredService<TenantOptions>().Console.Oidc.Enabled)
+        {
+            console.MapGet("/oidc/login", ConsoleOidc.Login).WithName("SuperAdminOidcLogin").AllowAnonymous().RequireRateLimiting(SignInRateLimit);
+        }
+
         console.MapDelete("/session", SignOut).WithName("SuperAdminSignOut");
         console.MapGet("/super-admins", ListSuperAdmins).WithName("ListSuperAdmins");
         console.MapPost("/super-admins", CreateSuperAdmin).WithName("CreateSuperAdmin");
@@ -128,10 +153,14 @@ internal static class TenantConsole
 
     private static async Task<IResult> GetState(HttpContext http, TenantRegistry registry, TenantOptions options, CancellationToken cancellationToken)
     {
-        var user = http.User.Identity is { IsAuthenticated: true, Name: { } name } ? new SuperAdminName(name) : null;
-        var anyone = user is not null || (await registry.ListSuperAdminsAsync(cancellationToken)).Count > 0;
+        var user = http.User.Identity is { IsAuthenticated: true, Name: { } name } ? new SuperAdminName(name, SuperAdminAuthentication.IsExternal(http.User)) : null;
+        var oidc = options.Console.Oidc;
+        var sso = oidc.Enabled ? new SsoInfo(oidc.DisplayName, ConsoleOidc.LoginPath) : null;
+
+        // With single sign-on, someone can sign in before there is any super-admin: that makes the first.
+        var anyone = user is not null || sso is not null || (await registry.ListSuperAdminsAsync(cancellationToken)).Count > 0;
         return TypedResults.Ok(new ConsoleState(
-            Enabled: true, SetupRequired: false, User: null, new ConsoleInfo(user, TenantOptions.NormalizeHost(options.BaseDomain)!, NoSuperAdmins: !anyone)));
+            Enabled: true, SetupRequired: false, User: null, new ConsoleInfo(user, TenantOptions.NormalizeHost(options.BaseDomain)!, NoSuperAdmins: !anyone, sso)));
     }
 
     // Sign-in
@@ -147,6 +176,7 @@ internal static class TenantConsole
         {
             var reason = admin is null ? "Unknown user name"
                 : result == SuperAdminSignIn.LockedOut ? "Locked out after too many failed attempts"
+                : admin.External ? "Has no password: signs in with single sign-on"
                 : result == SuperAdminSignIn.Succeeded ? "The password was changed meanwhile" : "Wrong password";
             await audit.RecordAsync(TenantAuditActions.SignIn, null, reason, AuditOutcome.Failure, actor, cancellationToken);
 
@@ -159,7 +189,7 @@ internal static class TenantConsole
 
         await audit.RecordAsync(TenantAuditActions.SignIn, actor: actor, cancellationToken: cancellationToken);
         http.Response.Cookies.Append(SuperAdminAuthentication.CookieName, secret, SessionCookie(http, auth.Value, TenantRegistry.SessionLifetime));
-        return TypedResults.Ok(new SuperAdminName(admin!.UserName));
+        return TypedResults.Ok(new SuperAdminName(admin!.UserName, External: false));
     }
 
     private static async Task<IResult> SignOut(
@@ -176,7 +206,7 @@ internal static class TenantConsole
         return TypedResults.NoContent();
     }
 
-    private static CookieOptions SessionCookie(HttpContext http, AuthOptions auth, TimeSpan? lifetime) => new()
+    internal static CookieOptions SessionCookie(HttpContext http, AuthOptions auth, TimeSpan? lifetime) => new()
     {
         HttpOnly = true,
         SameSite = SameSiteMode.Strict,
@@ -189,7 +219,7 @@ internal static class TenantConsole
     // Super-admins and their tokens
 
     private static async Task<IResult> ListSuperAdmins(TenantRegistry registry, CancellationToken cancellationToken) =>
-        TypedResults.Ok((await registry.ListSuperAdminsAsync(cancellationToken)).Select(a => new SuperAdminDto(a.Id, a.UserName, a.CreatedAt)));
+        TypedResults.Ok((await registry.ListSuperAdminsAsync(cancellationToken)).Select(ToDto));
 
     private static async Task<IResult> CreateSuperAdmin(
         CredentialsRequest request, HttpContext http, TenantRegistry registry, SuperAdminAudit audit, CancellationToken cancellationToken)
@@ -215,7 +245,7 @@ internal static class TenantConsole
         }
 
         await audit.RecordAsync(TenantAuditActions.SuperAdminCreate, TargetOf(admin), cancellationToken: cancellationToken);
-        return TypedResults.Created((string?)null, new SuperAdminDto(admin.Id, admin.UserName, admin.CreatedAt));
+        return TypedResults.Created((string?)null, ToDto(admin));
     }
 
     private static async Task<IResult> SetPassword(
@@ -231,7 +261,16 @@ internal static class TenantConsole
             return Invalid("password", problem);
         }
 
-        if (await registry.SetPasswordAsync(id, request.Password!, cancellationToken) is not { } admin)
+        var (admin, external) = await registry.SetPasswordAsync(id, request.Password!, cancellationToken);
+        if (external)
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "This super-admin signs in with single sign-on",
+                detail: "They have no password here; their identity provider signs them in.");
+        }
+
+        if (admin is null)
         {
             return TypedResults.NotFound();
         }
@@ -273,6 +312,15 @@ internal static class TenantConsole
         if (RefuseToken(http, "An access token can't create tokens") is { } refused)
         {
             return refused;
+        }
+
+        // A token would outlive their leaving the super-admin groups, which only a sign-in checks.
+        if (SuperAdminAuthentication.IsExternal(http.User))
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status403Forbidden,
+                title: "Single sign-on accounts can't create access tokens",
+                detail: "A token would go on working after you leave the super-admin groups. For scripts, use a super-admin with a password.");
         }
 
         var name = request.Name?.Trim();
@@ -494,6 +542,8 @@ internal static class TenantConsole
 
     private static AuditActor ActorOf(SuperAdmin admin) => new(AuditActorType.User, admin.Id.ToString(CultureInfo.InvariantCulture), admin.UserName);
 
+    private static SuperAdminDto ToDto(SuperAdmin admin) => new(admin.Id, admin.UserName, admin.CreatedAt, admin.External);
+
     private static TokenDto ToDto(SuperAdminToken token) => new(token.Id, token.Name, token.TokenPrefix, token.CreatedAt, token.ExpiresAt);
 
     private static TenantDto ToDto(TenantReport report, HttpContext http, TenantOptions options)
@@ -524,10 +574,17 @@ internal static class TenantConsole
     /// </summary>
     internal sealed record ConsoleState(bool Enabled, bool SetupRequired, object? User, ConsoleInfo Console);
 
-    /// <summary><see cref="NoSuperAdmins"/>: nobody can sign in yet; the first super-admin is added on the server.</summary>
-    internal sealed record ConsoleInfo(SuperAdminName? User, string BaseDomain, bool NoSuperAdmins);
+    /// <summary>
+    /// <see cref="NoSuperAdmins"/>: nobody can sign in yet; the first super-admin is added on the server. <see cref="Sso"/>:
+    /// single sign-on, when it is set up (<c>Tenants:Console:Oidc</c>).
+    /// </summary>
+    internal sealed record ConsoleInfo(SuperAdminName? User, string BaseDomain, bool NoSuperAdmins, SsoInfo? Sso);
 
-    internal sealed record SuperAdminName(string UserName);
+    /// <summary><see cref="External"/>: signs in with single sign-on, so has no password and no access tokens.</summary>
+    internal sealed record SuperAdminName(string UserName, bool External);
+
+    /// <summary>Sign-in with <see cref="DisplayName"/> starts at <see cref="LoginUrl"/> (<c>?returnUrl=</c> a page of the console's).</summary>
+    internal sealed record SsoInfo(string DisplayName, string LoginUrl);
 
     internal sealed record SignInRequest(string? UserName, string? Password);
 
@@ -535,7 +592,8 @@ internal static class TenantConsole
 
     internal sealed record PasswordRequest(string? Password);
 
-    internal sealed record SuperAdminDto(int Id, string UserName, DateTimeOffset CreatedAt);
+    /// <summary><see cref="External"/>: made by single sign-on, which signs them in; they have no password.</summary>
+    internal sealed record SuperAdminDto(int Id, string UserName, DateTimeOffset CreatedAt, bool External);
 
     internal sealed record TokenRequest(string? Name, int? ExpiresInDays);
 

@@ -26,7 +26,7 @@ public sealed partial class DocsTests : IAsyncDisposable
         ["Query:Properties:CacheDuration"] = Format(PropertyCatalogCache.DefaultCacheDuration),
     };
 
-    // OIDC, SAML and Windows sign-in on, so their conditionally mapped endpoints are in the route table (the providers are
+    // OIDC (the console's too), SAML and Windows sign-in on, so their conditionally mapped endpoints are in the route table (the providers are
     // never contacted).
     private readonly TellTailFactory _server = TellTailFactory.With(new Dictionary<string, string>
     {
@@ -41,6 +41,9 @@ public sealed partial class DocsTests : IAsyncDisposable
         // Tenants on, so there is a console, whose endpoints are documented too.
         ["Tenants:Enabled"] = "true",
         ["Tenants:BaseDomain"] = Tenancy.Domain,
+        ["Tenants:Console:Oidc:Authority"] = FakeOidcProvider.Issuer,
+        ["Tenants:Console:Oidc:ClientId"] = FakeOidcProvider.ClientId,
+        ["Tenants:Console:Oidc:SuperAdminGroups:0"] = "super-admins",
     });
 
     public ValueTask DisposeAsync() => _server.DisposeAsync();

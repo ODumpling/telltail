@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.SignalR.Client;
@@ -55,6 +56,22 @@ internal static class Tenancy
 
         return settings;
     }
+
+    /// <summary>
+    /// Has the console's single sign-on (<c>Tenants:Console:Oidc</c>) talk to <paramref name="provider"/>: the console starts with
+    /// the server, so its hook is set as the server's services are made.
+    /// </summary>
+    public static void UseConsoleOidc(this IServiceCollection services, FakeOidcProvider provider, Action<IServiceCollection>? more = null) =>
+        services.AddSingleton(sp =>
+        {
+            var apps = ActivatorUtilities.CreateInstance<TenantApps>(sp);
+            apps.ConfigureConsoleServices = console =>
+            {
+                console.Configure<OpenIdConnectOptions>(ConsoleOidc.Scheme, o => o.BackchannelHttpHandler = provider);
+                more?.Invoke(console);
+            };
+            return apps;
+        });
 
     /// <summary>A client of one host of the server, as a browser at that address: its own cookies, and the CSRF header.</summary>
     public static HttpClient At(this TellTailFactory server, string host, bool cookies = true)

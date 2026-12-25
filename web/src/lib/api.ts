@@ -99,10 +99,21 @@ export type AuthState = {
 }
 
 /**
- * The console's sign-in: `user`, the super-admin signed in; `baseDomain`, which tenants' host names end with;
- * `noSuperAdmins`, nobody can sign in yet (the first one is added on the server).
+ * The console's sign-in: `user`, the super-admin signed in (`external`: with single sign-on, so without a password or
+ * access tokens); `baseDomain`, which tenants' host names end with; `noSuperAdmins`, nobody can sign in yet (the first
+ * one is added on the server); `sso`, the console's own single sign-on, when it is set up.
  */
-export type ConsoleState = { user: { userName: string } | null; baseDomain: string; noSuperAdmins: boolean }
+export type ConsoleState = {
+  user: { userName: string; external?: boolean } | null
+  baseDomain: string
+  noSuperAdmins: boolean
+  sso?: { displayName: string; loginUrl: string } | null
+}
+
+/** Starts the console's single sign-on (a full-page navigation); comes back to `returnUrl`, one of its pages. */
+export function consoleSsoHref(sso: { loginUrl: string }, returnUrl: string): string {
+  return `${sso.loginUrl}?returnUrl=${encodeURIComponent(returnUrl)}`
+}
 
 /** Starts single sign-on (a full-page navigation); comes back to `redirect` (a same-app path) once signed in. */
 export function oidcLoginHref(redirect?: string): string {
@@ -3678,7 +3689,8 @@ export async function consoleLogout(): Promise<void> {
   await send('DELETE', '/api/console/session')
 }
 
-export type SuperAdmin = { id: number; userName: string; createdAt: string }
+/** `external`: made by single sign-on, which signs them in; they have no password. */
+export type SuperAdmin = { id: number; userName: string; createdAt: string; external?: boolean }
 
 export const superAdminsQuery = queryOptions({
   queryKey: ['console', 'super-admins'],
