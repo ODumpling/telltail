@@ -460,7 +460,10 @@ public sealed class AccessScope
 /// <summary>What a read needs of the caller's <see cref="AccessScope"/> (<see cref="AccessScope.Demand"/>).</summary>
 public enum AccessNeed
 {
-    /// <summary>Reads the scope narrows itself (events, spans): refused only when a policy is broken.</summary>
+    /// <summary>
+    /// Reads the scope narrows itself (events, spans, the service map): refused only when a policy is broken, or hides an
+    /// attribute the read is made from (its sources).
+    /// </summary>
     Scoped,
 
     /// <summary>Data a row filter can't narrow (totals, error groups, profiles): refused when the scope filters rows.</summary>
