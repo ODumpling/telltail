@@ -138,6 +138,12 @@ public sealed partial class IngestQueue
             return EnqueueResult.OverLimit;
         }
 
+        // Shutting down: closed, not throttled, so inputs stop rather than wait.
+        if (_completed)
+        {
+            return EnqueueResult.Closed;
+        }
+
         // Taken in one step with the check (TryTake), so requests arriving together can't all get in on one small
         // balance, and given back if the queue doesn't take them after all.
         if (Records is { } rate && !rate.TryTake(count))
@@ -176,7 +182,13 @@ public sealed partial class IngestQueue
     }
 
     /// <summary>Stops accepting events; the writer drains what is queued, then stops.</summary>
-    internal void Complete() => _channel.Writer.TryComplete();
+    internal void Complete()
+    {
+        _completed = true;
+        _channel.Writer.TryComplete();
+    }
+
+    private volatile bool _completed;
 
     /// <summary>Called by the writer once a batch's events are done with (stored or failed).</summary>
     internal void Release(int events) => Interlocked.Add(ref _depth, -events);

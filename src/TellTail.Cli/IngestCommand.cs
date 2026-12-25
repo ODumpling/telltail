@@ -489,7 +489,8 @@ public static class IngestCommand
                     throw new CliException(ExitCodes.Error, $"Couldn't send events after {MaxAttempts} attempts: {result.Error}. {Sent} sent before.");
                 }
 
-                var wait = RetryBackoff.Delay(attempt, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), result.RetryAfter);
+                // Up to a minute: as long as a server's ingest rate limit may ask (Retry-After), so one large batch can be waited out.
+                var wait = RetryBackoff.Delay(attempt, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(60), result.RetryAfter);
                 await host.Error.WriteLineAsync($"Sending failed ({TerminalText.Escape(result.Error)}); retrying in {Math.Ceiling(wait.TotalSeconds).ToString(CultureInfo.InvariantCulture)} s.");
                 await Task.Delay(wait, host.Time, cancellationToken);
             }

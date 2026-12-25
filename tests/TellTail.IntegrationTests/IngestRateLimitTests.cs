@@ -126,6 +126,27 @@ public sealed class IngestRateLimitTests
     }
 
     [Fact]
+    public async Task An_input_past_the_record_rate_waits_and_its_batch_lands_once_the_allowance_is_back()
+    {
+        var clock = new ManualClock();
+        await using var server = Server(clock, ("Ingest:MaxRecordsPerSecond", "10"), ("Ingest:RetryAfter", "00:00:00.05"));
+        using var throttled = new ThrottledCounter(server);
+        var sink = server.Services.GetRequiredService<IInputSink>();
+
+        // Larger than a second's allowance: in at once, 15 short.
+        await sink.StoreAsync(Events(25), null, Ct);
+        var waiting = sink.StoreAsync(Events(1), null, Ct);
+        await Task.Delay(TimeSpan.FromMilliseconds(300), Ct);
+        Assert.False(waiting.IsCompleted);
+        Assert.Equal(TimeSpan.FromSeconds(2), server.Services.GetRequiredService<IngestQueue>().Records!.RetryAfter());
+
+        // Back above zero: the next poll takes it. Waiting isn't a refusal.
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await waiting.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        Assert.Equal((0, 0), (throttled.Records, throttled.Bytes));
+    }
+
+    [Fact]
     public void Retry_after_is_when_the_balance_is_back_above_zero_not_at_it()
     {
         var clock = new ManualClock();

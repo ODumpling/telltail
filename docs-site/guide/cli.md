@@ -150,7 +150,7 @@ events already read (for up to 5 seconds), prints how many were sent and how man
 - Ingest takes an **API key** with the ingest permission: `--api-key`, `TELLTAIL_API_KEY`, or `--token` /
   `TELLTAIL_TOKEN` when it is a key. Access tokens aren't accepted for ingest; without a key, events are sent without one
   (accepted while `Ingest:RequireApiKey` is `false`). The key's minimum level and properties apply as usual.
-- Network failures, `429` and `5xx` answers are retried (5 tries, with back-off); a batch the server finds too large is
+- Network failures, `429` and `5xx` answers are retried (5 tries, with back-off, waiting as long as a `Retry-After` asks, up to a minute); a batch the server finds too large is
   split.
 
 ## Signals, dashboards, alerts, reports, rollups and API keys

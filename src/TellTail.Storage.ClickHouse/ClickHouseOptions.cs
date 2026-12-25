@@ -83,12 +83,18 @@ public sealed class ClickHouseOptions
             yield return $"{SectionName}:{nameof(QuerySettings)}: '{name}' isn't a ClickHouse setting name (letters, digits and _).";
         }
 
-        // A limit that breaks off (returns what it has read so far) instead of failing would cut results short without a
-        // word: searches, aggregates and alert rules alike.
-        foreach (var name in QuerySettings.Where(s => s.Key.EndsWith("_overflow_mode", StringComparison.OrdinalIgnoreCase)
-            && s.Value.Trim().Equals("break", StringComparison.OrdinalIgnoreCase)).Select(s => s.Key))
+        // A limit that breaks off (break: returns what it has read so far; any: aggregates only the keys it has) instead
+        // of failing, or a cap on every read's rows, would cut results short without a word: searches, aggregates and
+        // alert rules alike.
+        foreach (var (name, value) in QuerySettings.Where(s => s.Key.EndsWith("_overflow_mode", StringComparison.OrdinalIgnoreCase)
+            && !s.Value.Trim().Equals("throw", StringComparison.OrdinalIgnoreCase)))
         {
-            yield return $"{SectionName}:{nameof(QuerySettings)}: {name.ToLowerInvariant()}=break would cut results (and alert rules' counts) short without saying so; leave it at throw.";
+            yield return $"{SectionName}:{nameof(QuerySettings)}: {name.ToLowerInvariant()}={value.Trim()} would cut results (and alert rules' counts) short without saying so; leave it at throw.";
+        }
+
+        foreach (var name in QuerySettings.Keys.Where(n => n.Equals("limit", StringComparison.OrdinalIgnoreCase) || n.Equals("offset", StringComparison.OrdinalIgnoreCase)))
+        {
+            yield return $"{SectionName}:{nameof(QuerySettings)}: {name.ToLowerInvariant()} would cut every read's rows short without saying so; use Query:MaxRows.";
         }
     }
 }

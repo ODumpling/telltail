@@ -106,6 +106,11 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     private const string ProfileSetting = "profile";
 
+    // Errors of the moment, not of the settings, which the open-time check (CheckQuerySettingsAsync) passes on as they
+    // are: TIMEOUT_EXCEEDED, TOO_SLOW, TOO_MANY_SIMULTANEOUS_QUERIES, NO_FREE_CONNECTION, SOCKET_TIMEOUT, NETWORK_ERROR,
+    // MEMORY_LIMIT_EXCEEDED, QUERY_WAS_CANCELLED.
+    private static readonly int[] TransientErrors = [159, 160, 202, 203, 209, 210, 241, 394];
+
     /// <summary>
     /// Runs <c>SELECT 1</c> under <see cref="QuerySettings"/>, so a setting the server doesn't know, or that the user's
     /// profile doesn't let it change, fails the store as it opens, with ClickHouse's message, rather than every read.
@@ -121,7 +126,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         {
             await ReadAsync("SELECT 1", null, async reader => await reader.ReadAsync(cancellationToken), cancellationToken);
         }
-        catch (ClickHouseServerException e)
+        catch (ClickHouseServerException e) when (!TransientErrors.Contains(ServerErrorCode(e)))
         {
             // Blamed on the operator's settings when ClickHouse names one (or its value: a profile); otherwise it may be
             // one of the store's own a constrained user can't change, which only shows now that a read is checked.

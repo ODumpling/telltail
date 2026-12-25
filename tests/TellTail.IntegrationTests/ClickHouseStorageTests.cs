@@ -527,12 +527,19 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var options = new ClickHouseOptions
         {
             ConnectionString = "Host=localhost",
-            QuerySettings = { ["max_threads"] = "4", ["timeout_overflow_mode"] = "Break", ["read_overflow_mode"] = "throw", ["max threads"] = "4" },
+            QuerySettings =
+            {
+                ["max_threads"] = "4", ["timeout_overflow_mode"] = "Break", ["group_by_overflow_mode"] = "any", ["read_overflow_mode"] = "throw",
+                ["LIMIT"] = "100", ["max threads"] = "4",
+            },
         };
 
         var problems = options.Validate().ToList();
 
-        Assert.Contains(problems, p => p.Contains("timeout_overflow_mode=break", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains("timeout_overflow_mode=Break", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains("group_by_overflow_mode=any", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains(": limit would cut", StringComparison.Ordinal));
+        Assert.DoesNotContain(problems, p => p.Contains("read_overflow_mode", StringComparison.Ordinal) || p.Contains("max_threads", StringComparison.Ordinal));
         Assert.Contains(problems, p => p.Contains("'max threads'", StringComparison.Ordinal));
     }
 
