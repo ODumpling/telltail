@@ -22,7 +22,7 @@ public enum DataAccess
     /// </summary>
     Scoped,
 
-    /// <summary>Reads what a row filter can't narrow (error groups, profiles, storage totals): refused (403) to a caller whose policy filters rows.</summary>
+    /// <summary>Reads what a row filter can't narrow (error groups, the service map, profiles, storage totals): refused (403) to a caller whose policy filters rows.</summary>
     Unfiltered,
 
     /// <summary>Reads what no access policy applies to (metrics): refused to any caller a policy restricts.</summary>
@@ -47,16 +47,28 @@ public sealed record DataAccessMetadata(DataAccess Access, IReadOnlyList<string>
 public static class AccessControl
 {
     /// <summary>
-    /// The reads refused to a caller whose policies hide an attribute they are made from (besides any row filter, as
-    /// <see cref="DataAccess.Unfiltered"/> reads), by the name the web app gates its pages on, with those attributes:
-    /// error groups, the service map, HTTP checks (their results are events).
+    /// The reads an access policy may refuse, by the name the web app gates its pages on (<c>UserAccessDto.Refused</c>),
+    /// with what each needs of the caller's scope and the attributes it is made from (refused too when the scope hides
+    /// one): error groups, the service map, service performance, profiles, HTTP checks (their results are events), the
+    /// storage overview and metrics. As their endpoints declare (<see cref="DataAccessMetadata"/>).
     /// </summary>
-    public static readonly IReadOnlyList<(string Name, IReadOnlyList<string> Sources)> SourcedReads =
+    public static readonly IReadOnlyList<(string Name, AccessNeed Need, IReadOnlyList<string> Sources)> NamedReads =
     [
-        ("errors", AccessScope.ErrorGroupSources),
-        ("serviceMap", ScopedTraceQuery.ServiceMapAttributes),
-        ("httpChecks", HttpCheckRunner.EventAttributes),
+        ("errors", AccessNeed.Unfiltered, AccessScope.ErrorGroupSources),
+        ("serviceMap", AccessNeed.Unfiltered, ScopedTraceQuery.ServiceMapAttributes),
+        ("servicePerformance", AccessNeed.Scoped, []),
+        ("profiles", AccessNeed.Unfiltered, []),
+        ("httpChecks", AccessNeed.Unfiltered, HttpCheckRunner.EventAttributes),
+        ("storage", AccessNeed.Unfiltered, []),
+        ("metrics", AccessNeed.Unrestricted, []),
     ];
+
+    /// <summary>The <see cref="NamedReads"/> <paramref name="scope"/> refuses, by name.</summary>
+    public static IReadOnlyList<string> Refused(AccessScope scope)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        return [.. NamedReads.Where(r => !scope.Permits(r.Need, r.Sources)).Select(r => r.Name)];
+    }
 
     /// <summary>
     /// Declares how the endpoint (or every endpoint of the group) reads stored telemetry, and for

@@ -43,6 +43,9 @@ public sealed partial class TenantOptions
     /// </summary>
     public long MemoryBytes { get; set; } = 1024L * 1024 * 1024;
 
+    /// <summary>The super-admins' console's own settings: no tenant's reach it (<c>Tenants</c> is the operator's alone).</summary>
+    public ConsoleOptions Console { get; set; } = new();
+
     /// <summary>A database user of its own for each tenant whose stores are on a database server (scaled mode).</summary>
     public TenantDatabaseUserOptions DatabaseUsers { get; set; } = new();
 
@@ -113,6 +116,11 @@ public sealed partial class TenantOptions
             yield return $"Tenants:MemoryBytes must be at least {StorageOptions.MinMemoryBytes} (640 MiB): sealing a tenant's events needs about that much.";
         }
 
+        foreach (var problem in Console.Oidc.Problems())
+        {
+            yield return problem;
+        }
+
         if (DatabaseUsers.Enabled && (DatabaseUsers.Secret?.Length ?? 0) < TenantDatabaseUserOptions.MinSecretLength)
         {
             yield return $"Tenants:DatabaseUsers:Secret must be set, at least {TenantDatabaseUserOptions.MinSecretLength} characters, while Tenants:DatabaseUsers:Enabled is: "
@@ -134,6 +142,85 @@ public sealed partial class TenantOptions
 
     [GeneratedRegex(@"\A([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\z", RegexOptions.CultureInvariant)]
     private static partial Regex DomainPattern();
+}
+
+/// <summary><c>Tenants:Console:*</c>: the super-admins' console's own settings.</summary>
+public sealed class ConsoleOptions
+{
+    public ConsoleOidcOptions Oidc { get; set; } = new();
+}
+
+/// <summary>
+/// <c>Tenants:Console:Oidc:*</c>: single sign-on for super-admins (<see cref="ConsoleOidc"/>), on by setting
+/// <see cref="Authority"/>. The console's own, apart from <c>Auth:Oidc</c> (a tenant's, the default one's included): a
+/// tenant's identity provider never signs anyone in here.
+/// </summary>
+public sealed class ConsoleOidcOptions
+{
+    // Not SectionName: bound as part of TenantOptions, not on its own.
+    internal const string Section = "Tenants:Console:Oidc";
+
+    /// <summary>Issuer URL of the identity provider (its discovery document lives below it).</summary>
+    public string? Authority { get; set; }
+
+    public string? ClientId { get; set; }
+
+    /// <summary>Optional: public clients rely on PKCE alone.</summary>
+    public string? ClientSecret { get; set; }
+
+    /// <summary>Space-separated scopes requested.</summary>
+    public string Scope { get; set; } = "openid profile email";
+
+    /// <summary>Redirect URI path registered at the provider, on the console's host.</summary>
+    public string CallbackPath { get; set; } = "/api/console/oidc/callback";
+
+    /// <summary>Shown on the console's sign-in page as "Sign in with ...".</summary>
+    public string DisplayName { get; set; } = "single sign-on";
+
+    /// <summary>Only for a provider on plain HTTP in local testing.</summary>
+    public bool RequireHttpsMetadata { get; set; } = true;
+
+    /// <summary>Claim holding the groups matched against <see cref="SuperAdminGroups"/>.</summary>
+    public string GroupClaim { get; set; } = "groups";
+
+    /// <summary>Values of <see cref="GroupClaim"/> that make someone a super-admin, checked at every sign-in. Required: never everyone at the provider.</summary>
+    public string[]? SuperAdminGroups { get; set; }
+
+    public bool Enabled => !string.IsNullOrWhiteSpace(Authority);
+
+    /// <summary>What is wrong with the settings, if anything.</summary>
+    internal IEnumerable<string> Problems()
+    {
+        if (!Enabled)
+        {
+            yield break;
+        }
+
+        if (string.IsNullOrWhiteSpace(ClientId))
+        {
+            yield return $"{Section}:ClientId is required when {Section}:Authority is set.";
+        }
+
+        if (Groups.Count == 0)
+        {
+            yield return $"{Section}:SuperAdminGroups must name at least one group ({Section}:SuperAdminGroups:0): "
+                + "without, everyone the identity provider knows would be a super-admin.";
+        }
+
+        if (string.IsNullOrWhiteSpace(GroupClaim))
+        {
+            yield return $"{Section}:GroupClaim must name the claim that holds a user's groups.";
+        }
+
+        if (!CallbackPath.StartsWith('/'))
+        {
+            yield return $"{Section}:CallbackPath must be a path, starting with /.";
+        }
+    }
+
+    /// <summary><see cref="SuperAdminGroups"/> without blanks.</summary>
+    internal IReadOnlySet<string> Groups =>
+        (SuperAdminGroups ?? []).Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()).ToHashSet(StringComparer.Ordinal);
 }
 
 /// <summary>

@@ -8,6 +8,9 @@ public sealed class SuperAdmin
 {
     public const int MaxNameLength = 100;
 
+    /// <summary>Longest <see cref="ExternalIssuer"/> and <see cref="ExternalSubject"/>.</summary>
+    public const int MaxExternalLength = 256;
+
     public int Id { get; set; }
 
     public required string UserName { get; set; }
@@ -15,8 +18,19 @@ public sealed class SuperAdmin
     /// <summary><see cref="UserName"/> in upper case, unique.</summary>
     public required string NormalizedName { get; set; }
 
-    /// <summary>The password hash (ASP.NET Core Identity's format).</summary>
+    /// <summary>The password hash (ASP.NET Core Identity's format); empty for one who signs in with single sign-on: no password matches it.</summary>
     public required string PasswordHash { get; set; }
+
+    /// <summary>
+    /// The identity provider (its issuer) of one made by single sign-on, with <see cref="ExternalSubject"/> (its <c>sub</c>);
+    /// null for one with a password. The pair is unique.
+    /// </summary>
+    public string? ExternalIssuer { get; set; }
+
+    public string? ExternalSubject { get; set; }
+
+    /// <summary>Signs in with single sign-on, and has no password.</summary>
+    public bool External => ExternalSubject is not null;
 
     public DateTimeOffset CreatedAt { get; set; }
 

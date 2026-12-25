@@ -105,7 +105,14 @@ public static class TenantCommand
         else
         {
             var id = (await registry.ListSuperAdminsAsync(cancellationToken)).FirstOrDefault(a => a.NormalizedName == SuperAdmin.Normalize(command.Name))?.Id;
-            admin = id is null ? null : await registry.SetPasswordAsync(id.Value, password!, cancellationToken);
+            var (changed, external) = id is null ? (null, false) : await registry.SetPasswordAsync(id.Value, password!, cancellationToken);
+            if (external)
+            {
+                await error.WriteLineAsync($"{command.Name} signs in with single sign-on, and has no password here. For a password, add another super-admin.");
+                return false;
+            }
+
+            admin = changed;
             if (admin is null)
             {
                 await error.WriteLineAsync($"There is no super-admin {command.Name}.");

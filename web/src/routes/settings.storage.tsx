@@ -12,7 +12,7 @@ export const Route = createFileRoute('/settings/storage')({
     sort: search.sort === 'events' ? 'events' : undefined,
   }),
   component: () => (
-    <AccessGate need="unfiltered">
+    <AccessGate need="storage">
       <StoragePage />
     </AccessGate>
   ),

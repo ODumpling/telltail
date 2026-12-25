@@ -209,6 +209,63 @@ public abstract partial class StorageConformanceTests<TBackend>
         }
     }
 
+    /// <summary>
+    /// Service performance counts only the requests a scope allows, by an attribute too (the embedded store then reads
+    /// every column), and of a request stored twice the first copy the scope allows.
+    /// </summary>
+    [Fact]
+    public async Task Scoped_service_performance_counts_only_allowed_requests()
+    {
+        static Span Request(string trace, DateTimeOffset start, int ms, string route, string service = "api", string status = SpanStatuses.Unset) =>
+            Span(trace, "00000000000000a1", start, ms, service: service, status: status, route: route);
+
+        // The range is [T0, T0 + 1 h), the previous period [T0 - 1 h, T0).
+        var data = await Backend.DatasetAsync("access-performance",
+            new[]
+            {
+                Request("d0000000000000000000000000000001", T0.AddMinutes(1), 10, "/a"),
+                Request("d0000000000000000000000000000002", T0.AddMinutes(2), 20, "/b", status: SpanStatuses.Error),
+                Request("d0000000000000000000000000000003", T0.AddMinutes(3), 30, "/b"),
+                Request("d0000000000000000000000000000004", T0.AddMinutes(4), 40, "/a", service: "web"),
+                Request("d0000000000000000000000000000005", T0.AddMinutes(-30), 50, "/a"),
+            },
+            new[]
+            {
+                // A later copy of the 30 ms request, which the scope allows where it doesn't the first.
+                Request("d0000000000000000000000000000003", T0.AddMinutes(3), 35, "/a") with { IngestedAt = T0.AddDays(1) },
+            });
+        var range = new ServicePerformanceQuery { From = T0, To = T0.AddHours(1) };
+        var scope = AccessScope.Of([new AccessRule(1, "Route a", "`http.route` = '/a'", [])]);
+        var performance = new ScopedServicePerformanceQuery(data.ServicePerformance, new FixedAccessScope(scope));
+        static string Rows(IEnumerable<RequestStatsRow> rows) =>
+            string.Join(", ", rows.Select(r => $"{r.Name} {r.Current.Requests}/{r.Current.Errors} ({r.Previous.Requests}/{r.Previous.Errors})"));
+
+        Assert.Equal("api 3/1 (1/0), web 1/0 (0/0)", Rows(await data.ServicePerformance.GetServicesAsync(range, Ct)));
+        var services = await performance.GetServicesAsync(range, Ct);
+        Assert.Equal("api 2/0 (1/0), web 1/0 (0/0)", Rows(services));
+        // 10 ms and the allowed copy's 35 ms.
+        Assert.Equal(22.5e6, services[0].Current.P50Ns!.Value, 1e3);
+
+        var api = range with { Service = "api" };
+        var operations = await performance.GetOperationsAsync(api with { Operation = "GET /orders" }, Ct);
+        Assert.Equal("GET /orders 2/0 (1/0)", Rows(operations.Operations));
+        Assert.Equal("api 2/0 (1/0), GET /orders 2/0 (1/0)", Rows([operations.Total, operations.Selected!]));
+        Assert.Equal(
+            ["10000000-20000000 1/0", "20000000-50000000 1/0", "50000000-100000000 0/1"],
+            (await performance.GetLatencyHistogramAsync(api, Ct)).Select(b => $"{b.MinNs}-{b.MaxNs} {b.Current}/{b.Previous}"));
+        Assert.Equal(
+            [(T0.AddMinutes(1), 1L), (T0.AddMinutes(3), 1L)],
+            (await performance.GetRequestSeriesAsync(api, TimeSpan.FromMinutes(1), Ct)).Select(p => (p.Start, p.Stats.Requests)));
+
+        // A scope nothing matches: no services, and a service's numbers are all none.
+        var none = new ScopedServicePerformanceQuery(
+            data.ServicePerformance, new FixedAccessScope(AccessScope.Of([new AccessRule(2, "Nobody", "@Service = 'nobody'", [])])));
+        Assert.Empty(await none.GetServicesAsync(range, Ct));
+        Assert.Equal("api 0/0 (0/0)", Rows([(await none.GetOperationsAsync(api, Ct)).Total]));
+        Assert.Empty(await none.GetLatencyHistogramAsync(api, Ct));
+        Assert.Empty(await none.GetRequestSeriesAsync(api, TimeSpan.FromMinutes(1), Ct));
+    }
+
     // A trace with an api span over a db span (an error), and one of a db span alone.
     private Task<Dataset> AccessTracesAsync() => Backend.DatasetAsync("access-traces",
         new[] { Span(TraceA, "0000000000000001", T0, 400, service: "api"), Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, service: "db") },

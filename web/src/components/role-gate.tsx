@@ -30,7 +30,7 @@ export function AccessGate({ need, children }: { need: AccessNeed; children: Rea
   if (accessAllows(data, need)) return children
   return (
     <p role="alert" className="p-6 text-sm text-muted-foreground">
-      {need === 'unrestricted'
+      {need === 'metrics'
         ? 'An access policy limits what you can read, so this page isn’t available to you.'
         : data?.user?.access?.filtersRows || data?.user?.access?.problem
           ? 'An access policy limits which events and spans you can read, so this page isn’t available to you.'

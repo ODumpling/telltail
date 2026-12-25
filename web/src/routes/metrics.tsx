@@ -15,7 +15,7 @@ export const Route = createFileRoute('/metrics')({
     return { query: typeof query === 'string' && query.trim() ? query : undefined, range: range ?? (from || to ? undefined : '1h'), from, to }
   },
   component: () => (
-    <AccessGate need="unrestricted">
+    <AccessGate need="metrics">
       <MetricsPage />
     </AccessGate>
   ),

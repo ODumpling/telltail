@@ -116,6 +116,18 @@ public abstract partial class StorageConformanceTests<TBackend>
         await AssertRollupResultAsync(data, query, "2026-11-02T12:07:00Z", "2026-11-02T17:53:00Z", fromRollup: true);
     }
 
+    // Each rollup lists its size: a row per bucket and group the events give (wherever the store keeps them), and the
+    // bytes they take; none of these is large.
+    [Fact]
+    public async Task Rollups_list_their_size()
+    {
+        var data = await RollupDatasetAsync();
+        var rollups = (await data.Client.GetFromJsonAsync<JsonElement>("/api/rollups", Ct)).EnumerateArray().ToDictionary(r => r.GetProperty("name").GetString()!);
+        Assert.All(rollups.Values, r => Assert.True(r.GetProperty("rows").GetInt64() > 0 && r.GetProperty("bytes").GetInt64() > 0 && !r.GetProperty("large").GetBoolean(), r.GetRawText()));
+        var groups = await RollupQueryAsync(data, new { query = "select count(*) group by time(5m), @Service, @Level", limit = 10000, rollups = false });
+        Assert.Equal(groups.GetProperty("rows").GetArrayLength(), rollups["levels"].GetProperty("rows").GetInt64());
+    }
+
     // Of the rollups that match, the one covering the most of the range, then the longest interval.
     [Fact]
     public async Task A_query_reads_the_rollup_covering_the_most()
@@ -143,7 +155,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         if (await RollupCountAsync(data) == 0)
         {
             await CreateRollupAsync(data, "partial", "select count(*), sum(Bytes), avg(Bytes), min(Bytes), max(Bytes) group by @Service", "5m");
-            var pass = await data.Server.Services.GetRequiredService<RollupRunner>().RunAsync(DateTimeOffset.Parse("2026-11-02T03:07:00Z", CultureInfo.InvariantCulture), Ct);
+            var pass = await RunRollupsAsync(data, DateTimeOffset.Parse("2026-11-02T03:07:00Z", CultureInfo.InvariantCulture));
             Assert.Null(pass.Error);
         }
 
@@ -162,10 +174,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         var data = Backend.New(new Dictionary<string, string> { ["Rollups:Enabled"] = "true", ["Rollups:Interval"] = "1.00:00:00" });
         await Backend.SeedAsync(data, RollupData);
         await CreateRollupAsync(data, "late", "select count(*), sum(Bytes) group by @Service, @Level", "10m");
-        var runner = data.Server.Services.GetRequiredService<RollupRunner>();
         var late = data.Server.Services.GetRequiredService<RollupLateEvents>();
         await late.FlushAsync(Ct);
-        Assert.Null((await runner.RunAsync(RollupsBuiltAt, Ct)).Error);
+        Assert.Null((await RunRollupsAsync(data, RollupsBuiltAt)).Error);
 
         const string Query = "select count(*), sum(Bytes) group by @Service, @Level";
         await AssertRollupResultAsync(data, Query, null, null, fromRollup: true);
@@ -185,7 +196,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.NotEqual(raw.GetProperty("rows").GetRawText(), stale.GetProperty("rows").GetRawText());
 
         await late.FlushAsync(Ct);
-        var pass = await runner.RunAsync(RollupsBuiltAt.AddMinutes(1), Ct);
+        var pass = await RunRollupsAsync(data, RollupsBuiltAt.AddMinutes(1));
         Assert.Null(pass.Error);
         Assert.True(pass.LateHours >= 3, $"{pass.LateHours} late hours");
         foreach (var (from, to) in RollupRanges)
@@ -196,9 +207,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         // A pass that writes the same hours again (a leader that failed over part-way) changes nothing.
         await data.PostAsync("""[{ "timestamp": "2026-11-02T01:04:00Z", "service": "api", "level": "Error", "message": "late", "Bytes": 1 }]""");
         await late.FlushAsync(Ct);
-        await runner.RunAsync(RollupsBuiltAt.AddMinutes(2), Ct);
+        await RunRollupsAsync(data, RollupsBuiltAt.AddMinutes(2));
         await late.FlushAsync(Ct);
-        await runner.RunAsync(RollupsBuiltAt.AddMinutes(3), Ct);
+        await RunRollupsAsync(data, RollupsBuiltAt.AddMinutes(3));
         await AssertRollupResultAsync(data, Query, null, null, fromRollup: true);
     }
 
@@ -212,11 +223,10 @@ public abstract partial class StorageConformanceTests<TBackend>
         var created = await data.Client.PostAsJsonAsync("/api/rollups", new { name = "expiring", query = "select count(*), sum(Bytes) group by @Service", interval = "10m", retainDays = 1 }, Ct);
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
         var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
-        var runner = data.Server.Services.GetRequiredService<RollupRunner>();
-        Assert.Null((await runner.RunAsync(RollupsBuiltAt, Ct)).Error);
+        Assert.Null((await RunRollupsAsync(data, RollupsBuiltAt)).Error);
 
         // A day and 4 hours on (and the hour's margin): the buckets before 03:00 expire.
-        Assert.Null((await runner.RunAsync(RollupsBuiltAt.AddHours(4), Ct)).Error);
+        Assert.Null((await RunRollupsAsync(data, RollupsBuiltAt.AddHours(4))).Error);
         var store = data.Server.Services.GetRequiredService<IRollupStore>();
         var (key, progress) = Assert.Single(await store.ListRollupsAsync(Ct));
         Assert.Equal(DateTimeOffset.Parse("2026-11-02T03:00:00Z", CultureInfo.InvariantCulture), progress.Floor);
@@ -265,12 +275,11 @@ public abstract partial class StorageConformanceTests<TBackend>
             var created = await seeded.Client.PostAsJsonAsync("/api/rollups", new { name = "expiring", query = Expiring, interval = "15m", retainDays = 1 }, Ct);
             Assert.Equal(HttpStatusCode.Created, created.StatusCode);
             var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
-            var runner = seeded.Server.Services.GetRequiredService<RollupRunner>();
-            Assert.Null((await runner.RunAsync(RollupsBuiltAt, Ct)).Error);
+            Assert.Null((await RunRollupsAsync(seeded, RollupsBuiltAt)).Error);
 
             // A day and 4 hours on (and the hour's margin): the expiring one's buckets before 03:00 expire. Then kept for
             // years (the same buckets), so queries now read it, from 03:00.
-            Assert.Null((await runner.RunAsync(RollupsBuiltAt.AddHours(4), Ct)).Error);
+            Assert.Null((await RunRollupsAsync(seeded, RollupsBuiltAt.AddHours(4))).Error);
             (await seeded.Client.PutAsJsonAsync($"/api/rollups/{id}", new { name = "expiring", query = Expiring, interval = "15m", retainDays = 3650 }, Ct))
                 .EnsureSuccessStatusCode();
 
@@ -311,7 +320,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var expiring = await RollupQueryAsync(data, new { query = Expiring, from = "2026-11-02T00:00:00Z", to = "2026-11-02T06:00:00Z" });
         Assert.Equal(DateTimeOffset.Parse("2026-11-02T03:00:00Z", CultureInfo.InvariantCulture), expiring.GetProperty("rollup").GetProperty("from").GetDateTimeOffset());
 
-        var after = await data.Server.Services.GetRequiredService<RollupRunner>().RunAsync(RollupsBuiltAt.AddHours(4).AddMinutes(1), Ct);
+        var after = await RunRollupsAsync(data, RollupsBuiltAt.AddHours(4).AddMinutes(1));
         Assert.Null(after.Error);
         Assert.Equal(0, after.Started);
         Assert.True(after.LateHours >= 2, $"{after.LateHours} late hours");
@@ -335,12 +344,20 @@ public abstract partial class StorageConformanceTests<TBackend>
                 await CreateRollupAsync(data, name, query, interval);
             }
 
-            var pass = await data.Server.Services.GetRequiredService<RollupRunner>().RunAsync(RollupsBuiltAt, Ct);
+            var pass = await RunRollupsAsync(data, RollupsBuiltAt);
             Assert.Null(pass.Error);
             Assert.Equal(RollupDefinitions.Length, pass.Started);
         }
 
         return data;
+    }
+
+    // A rollup pass at `now`, then whatever the backend does once rollups are built (the sealed embedded ones seal them).
+    private async Task<RollupPass> RunRollupsAsync(Dataset data, DateTimeOffset now)
+    {
+        var pass = await data.Server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct);
+        await Backend.RollupsBuiltAsync(data.Server);
+        return pass;
     }
 
     // The query from the events and as a rollup may answer it: the same columns and rows; whether a rollup did.

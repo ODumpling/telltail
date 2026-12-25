@@ -22,7 +22,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Storage:MaxBytes` | — | Most the event store holds, on disk and in object storage: events, spans, metrics and profiles. Past it, ingest is refused (`507`; gRPC `RESOURCE_EXHAUSTED`) until [retention](/operations/retention) makes room; syslog and GELF messages are dropped and counted, Kafka and object storage inputs wait. Measured every 30 seconds, so it can be passed by what comes in meanwhile. Unset: no limit |
 | `Storage:MemoryBytes` | — | Most memory the embedded store's database takes, at least `671088640` (640 MiB), which sealing needs. Unset: 80% of the machine's (or container's), or 40% with [tenants](/operations/tenants#limits) on |
 | `Storage:Threads` | — | Threads of the embedded store's database. Unset: one per core |
-| `Storage:Seal:Interval` | `00:15:00` | Seal the hot table into a Parquet segment once its oldest unsealed row has waited this long (embedded store) |
+| `Storage:Seal:Interval` | `00:15:00` | Seal the hot table into a Parquet segment once its oldest unsealed row has waited this long (embedded store); also how often old rollup buckets are sealed into files ([Rollups](/features/rollups#in-the-embedded-store)) |
 | `Storage:Seal:MaxRows` | `1000000` | ... or once the hot table holds this many rows |
 | `Storage:Seal:MaxProfileStackBytes` | `1073741824` | ... and profile samples also once their stacks' sizes (names' UTF-8 bytes plus 32 a frame) add up to this many bytes (1 GiB): a seal sorts the whole hot table, so sealing 1 GiB of stacks can take a few GB of memory; lower it on hosts with little RAM. Values of 0 or less count as 1 (a seal at every check, about each second, while there are hot profile samples), as `MaxRows` does |
 | `Storage:Retention:Interval` | `01:00:00` | Time between [retention](/operations/retention) passes (one also runs at startup) |
@@ -337,6 +337,15 @@ See [Tenants](/operations/tenants). Read at startup.
 | `Tenants:RefreshInterval` | `00:00:05` | How often a node reads which tenants there are, for changes made on another one (`00:00:01` to `00:00:30`) |
 | `Tenants:MaxTenants` | — | Most tenants there can be. Unset, with the embedded store: as many as `MemoryBytes` each fit in 40% of the machine's memory, at least one; with ClickHouse, no limit |
 | `Tenants:MemoryBytes` | `1073741824` | Most memory each tenant's embedded store takes (its `Storage:MemoryBytes`), at least `671088640` (640 MiB) |
+| `Tenants:Console:Oidc:Authority` | — | OIDC issuer URL of the super-admins' [single sign-on](/operations/tenants#single-sign-on). Setting it turns it on; the console's own, apart from `Auth:Oidc` |
+| `Tenants:Console:Oidc:ClientId` | — | Client id at the provider. Required with `Authority` |
+| `Tenants:Console:Oidc:ClientSecret` | — | Client secret (optional for public clients, which rely on PKCE) |
+| `Tenants:Console:Oidc:Scope` | `openid profile email` | Space-separated scopes requested |
+| `Tenants:Console:Oidc:CallbackPath` | `/api/console/oidc/callback` | Redirect URI path registered at the provider, on the console's host (`https://admin.logs.example.com/api/console/oidc/callback`) |
+| `Tenants:Console:Oidc:DisplayName` | `single sign-on` | Sign-in button text: "Sign in with …" |
+| `Tenants:Console:Oidc:RequireHttpsMetadata` | `true` | `false` only for a provider on plain HTTP in local testing |
+| `Tenants:Console:Oidc:GroupClaim` | `groups` | ID token claim holding the user's groups |
+| `Tenants:Console:Oidc:SuperAdminGroups` | — | List of `GroupClaim` values that make someone a super-admin (`Tenants:Console:Oidc:SuperAdminGroups:0=telltail-super-admins`), checked at every sign-in. Required with `Authority`: the server doesn't start without one |
 | `Tenants:DatabaseUsers:Enabled` | `false` | In scaled mode, each tenant opens its PostgreSQL and ClickHouse databases as a [user of its own](/operations/tenants#database-users) that can use only them. Needs the right to make users. The embedded store and SQLite ignore it |
 | `Tenants:DatabaseUsers:Secret` | — | What the tenants' database passwords are derived from (they aren't stored). Required while `DatabaseUsers:Enabled`, at least 32 characters, the same on every node. A new one gives every tenant new passwords: [stop all nodes first](/operations/tenants#database-users) |
 
