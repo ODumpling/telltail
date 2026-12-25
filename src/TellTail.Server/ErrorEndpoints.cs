@@ -95,6 +95,7 @@ public static class ErrorEndpoints
         // A caller whose policies filter rows is shown a group named by a sample they may read (the stored title, type and
         // culprit are of whichever occurrence came first), and searches that name: the stored one would be a probe.
         var filtered = (await access.GetAsync(cancellationToken)).FiltersRows;
+        // Searching derives the title of every candidate (one search of their samples, at most ErrorGroupSearch.DefaultLimit, on submit).
         // Span groups are named by a trace read each, at most MaxSpanStandIns: spent first on the groups the page would show
         // (of the status asked for, in the order asked for), as without q.
         Dictionary<string, ErrorGroup>? named = null;
@@ -331,7 +332,11 @@ public static class ErrorEndpoints
         return TypedResults.Ok(StatusDto(group, now));
     }
 
-    /// <summary>A group's occurrences in storage (over <c>Query:MaxRange</c>, else all time) the caller may read; null without any.</summary>
+    /// <summary>
+    /// A group's occurrences in storage (over <c>Query:MaxRange</c>, else all time) the caller may read; null without any.
+    /// Without a <c>Query:MaxRange</c> this reads the group's whole history: for each status change by an Editor whose rows
+    /// are filtered, as for any change of a group without a row (rare, and one fingerprint: indexed on ClickHouse).
+    /// </summary>
     private static async Task<ErrorGroupStats?> RecentAsync(
         string fingerprint, IErrorGroupQuery store, QueryLimitOptions limits, DateTimeOffset now, CancellationToken cancellationToken)
     {

@@ -125,6 +125,7 @@ export function describeTimeRange(range: TimeRange) {
 export function errorGroupRange(timestamp: string, now = Date.now()): TimeRange {
   const at = Date.parse(timestamp)
   const halfDay = 12 * 3_600_000
-  if (!Number.isFinite(at) || now - at < 2 * halfDay - 3_600_000) return {}
-  return { from: new Date(at - halfDay).toISOString(), to: new Date(Math.min(at + halfDay, now)).toISOString() }
+  // An event stamped ahead of this clock opens on the day around it too: the default range ends now.
+  if (!Number.isFinite(at) || (at <= now && now - at < 2 * halfDay - 3_600_000)) return {}
+  return { from: new Date(at - halfDay).toISOString(), to: new Date(at > now ? at + halfDay : Math.min(at + halfDay, now)).toISOString() }
 }

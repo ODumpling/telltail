@@ -26,7 +26,7 @@ Open a group for its trend in detail, its counts, the latest event with its stac
 
 The list reads at most the 1000 most recently seen groups in the range; when there were more it says so, and a shorter range shows the rest.
 
-A user whose [access policies](/operations/access-policies) filter rows sees only the groups with occurrences they may read, counted from those, and each titled from the newest of them (search matches that title and the fingerprint; a list reads at most 10 traces for the titles of groups of spans, spent on the groups it would show first, and the rest read `Error group <fingerprint>`). A group's status is shared: they see it as everyone does, and an Editor among them changes it only for a group with an occurrence they may read within `Query:MaxRange`. An event's link to its group opens on the day around it.
+A user whose [access policies](/operations/access-policies) filter rows sees only the groups with occurrences they may read, counted from those in the range (first seen too), and each titled from the newest of them (search matches that title and the fingerprint; a list reads at most 10 traces for the titles of groups of spans, spent on the groups it would show first, and the rest read `Error group <fingerprint>`). A group's status is shared: they see it as everyone does, and an Editor among them changes it only for a group with an occurrence they may read within `Query:MaxRange`. An event's link to its group opens on the day around it.
 
 ## Resolve and ignore
 
