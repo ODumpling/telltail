@@ -262,6 +262,8 @@ public static class StorageAdminEndpoints
             {
                 SidecarBytes = usage.ProfileSidecarBytes,
                 MissingFramesFiles = usage.ProfileFramesMissing,
+                CutSegmentCount = usage.CutProfileSegmentCount,
+                CutSegmentBytes = usage.CutProfileSegmentBytes,
             },
         });
     }
@@ -346,6 +348,16 @@ public static class StorageAdminEndpoints
         /// segments that are missing, deleted by hand: those segments' frames read as unknown until each is restored.
         /// </summary>
         public IReadOnlyList<string> MissingFramesFiles { get; init; } = [];
+
+        /// <summary>
+        /// Embedded: the profile segments written in row groups cut below DuckDB's default for their deep stacks
+        /// (<see cref="SegmentInfo.RowGroupRows"/>), which can make them larger; segments cataloged before this was recorded
+        /// don't count.
+        /// </summary>
+        public int CutSegmentCount { get; init; }
+
+        /// <summary>Embedded: those segments' files, in bytes, without their frames files (part of <c>SegmentBytes</c>).</summary>
+        public long CutSegmentBytes { get; init; }
     }
 
     /// <summary>A usage breakdown (<c>GET /api/admin/storage/usage</c>).</summary>

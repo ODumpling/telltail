@@ -1604,7 +1604,11 @@ export async function previewReport(report: ReportInput): Promise<ReportPreview>
   return (await (await send('POST', '/api/reports/preview', report)).json()) as ReportPreview
 }
 
-/** A sealed Parquet segment from the catalog. `path` is relative to the data folder. */
+/**
+ * A sealed Parquet segment from the catalog. `path` is relative to the data folder. `rowGroupRows`: an embedded profile
+ * segment written in row groups cut below the default for its deep stacks (absent otherwise, and for one cataloged
+ * before this was recorded).
+ */
 export type Segment = {
   id: string
   path: string
@@ -1615,6 +1619,7 @@ export type Segment = {
   services: string[]
   levels: string[]
   sealedAt: string
+  rowGroupRows?: number
 }
 
 /**
@@ -1656,8 +1661,10 @@ export type StorageUsage = {
   /**
    * Profile samples, like `spans` (always sent; zero without any). `missingFramesFiles`: embedded profile segments whose
    * frames file is missing (deleted by hand), their frames read as unknown until it is restored.
+   * `cutSegmentCount`, `cutSegmentBytes`: embedded profile segments written in row groups cut below the default for
+   * their deep stacks (which can make them larger), and their files' bytes, part of `segmentBytes`.
    */
-  profiles: SpanStorage & { missingFramesFiles: string[] }
+  profiles: SpanStorage & { missingFramesFiles: string[]; cutSegmentCount: number; cutSegmentBytes: number }
   /** Since the server started; `null` until the first pass. */
   lastRetentionRun: RetentionRun | null
 }

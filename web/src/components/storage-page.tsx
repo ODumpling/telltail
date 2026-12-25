@@ -177,7 +177,7 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
     {
       label: 'Profile segments',
       value: formatCount(profiles.segmentCount),
-      detail: `${formatCount(profiles.segmentRows)} samples · ${formatBytes(profiles.segmentBytes)}${beside(profiles.sidecarBytes, 'frames files')}`,
+      detail: `${formatCount(profiles.segmentRows)} samples · ${formatBytes(profiles.segmentBytes)}${beside(profiles.sidecarBytes, 'frames files')}${cut(profiles)}`,
     },
   ]
 
@@ -196,6 +196,21 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
 
 // The files beside a kind of segment (token filters, frames files), in its card's detail when there are any.
 const beside = (bytes: number, what: string) => (bytes > 0 ? ` + ${formatBytes(bytes)} ${what}` : '')
+
+// Profile segments cut into smaller row groups for their deep stacks (which can make them larger), in the card's detail
+// when there are any: how many, their bytes and their share of the profile segments' bytes, rounded down to a tenth of
+// a percent so that a share just under a threshold (the docs' 20%) never reads as reaching it.
+const cut = ({ cutSegmentCount, cutSegmentBytes, segmentBytes }: StorageUsage['profiles']) =>
+  cutSegmentCount > 0
+    ? ` · ${formatCount(cutSegmentCount)} in smaller row groups for deep stacks: ${formatBytes(cutSegmentBytes)} (${share(cutSegmentBytes, segmentBytes)}%)`
+    : ''
+
+// A share above 0 that rounds down to 0.0 reads "<0.1".
+const share = (part: number, whole: number) => {
+  const tenths = Math.floor((part * 1000) / Math.max(1, whole))
+  const format = (value: number) => value.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+  return tenths === 0 && part > 0 ? `<${format(0.1)}` : format(tenths / 10)
+}
 
 function SegmentsTable({ segments, rowsLabel, label }: { segments: Segment[]; rowsLabel: string; label: string }) {
   return (

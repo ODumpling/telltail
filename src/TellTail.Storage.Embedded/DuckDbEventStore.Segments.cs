@@ -100,6 +100,7 @@ public sealed partial class DuckDbEventStore
         ALTER TABLE metric_segments ADD COLUMN IF NOT EXISTS shredded_paths MAP(VARCHAR, VARCHAR);
         ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS shredded_paths MAP(VARCHAR, VARCHAR);
         ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS frames VARCHAR;
+        ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS row_group_rows INTEGER;
         """;
 
     /// <summary>
@@ -355,7 +356,7 @@ public sealed partial class DuckDbEventStore
     {
         await using var command = connection.CreateCommand();
         command.CommandText = $"SELECT {SegmentColumns}, archive_key, expiry_checked_at, expiry_policy, {(signal.StackBytes is null ? "NULL::BIGINT" : "stack_bytes")}, "
-            + $"{(signal.FramesTable is null ? "NULL::VARCHAR" : "frames")} FROM {signal.Catalog}"
+            + $"{(signal.FramesTable is null ? "NULL::VARCHAR, NULL::INTEGER" : "frames, row_group_rows")} FROM {signal.Catalog}"
             + (id is null ? "" : " WHERE id = $id")
             + " ORDER BY max_ts DESC, id DESC";
         if (id is not null)
@@ -386,6 +387,7 @@ public sealed partial class DuckDbEventStore
                 ExpiryPolicy = GetNullableString(reader, 15),
                 StackBytes = reader.IsDBNull(16) ? null : reader.GetInt64(16),
                 Frames = GetNullableString(reader, 17),
+                RowGroupRows = reader.IsDBNull(18) ? null : reader.GetInt32(18),
             });
         }
 
