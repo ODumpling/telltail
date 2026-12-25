@@ -29,14 +29,28 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
 
     // A caller's scope (AccessScope.ResourceFilter) reads only these, which profile samples have as events do: translated
     // for events, it reads them by the same names.
-    private static readonly string[] ProfileScopeColumns = ["timestamp", "service", "environment", "resource"];
-
     private static SqlFilter? ProfileScope(Predicate? scope) =>
         scope is null ? null : SqlTranslator.Translate(scope, DuckDbDialect.Instance, "scope");
 
-    // The columns a read takes, with those its scope reads.
-    private static IReadOnlyList<string> ProfileColumnsRead(IReadOnlyList<string> columns, SqlFilter? scope) =>
-        scope is null ? columns : [.. columns.Union(ProfileScopeColumns)];
+    // The columns a read takes, with those its scope reads (a ResourceFilter: the timestamp, which every read takes, the
+    // service, the environment and the resource map), so a scope on the service doesn't read every sample's resource map.
+    private static IReadOnlyList<string> ProfileColumnsRead(IReadOnlyList<string> columns, Predicate? scope)
+    {
+        if (scope is null)
+        {
+            return columns;
+        }
+
+        var reads = scope.Properties().Select(r => r.Property).ToList();
+        return
+        [
+            .. columns
+                .Union(["timestamp"])
+                .Union(reads.Any(p => p is BuiltInProperty { Field: BuiltIn.Service }) ? ["service"] : [])
+                .Union(reads.Any(p => p is BuiltInProperty { Field: BuiltIn.Environment }) ? ["environment"] : [])
+                .Union(reads.Any(p => p is ResourceProperty) ? ["resource"] : []),
+        ];
+    }
 
     // conditions (joined by AND), then the scope's; its parameters added to command.
     private static string ProfileWhere(DuckDBCommand command, string conditions, SqlFilter? scope)
@@ -196,7 +210,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var scope = ProfileScope(query.Scope);
         var source = await ProfileSourceAsync(
-            connection, ProfileColumnsRead(["timestamp", "service", "profile_type", "unit", "value", "profile_id"], scope), query.From, query.To, cancellationToken);
+            connection, ProfileColumnsRead(["timestamp", "service", "profile_type", "unit", "value", "profile_id"], query.Scope), query.From, query.To, cancellationToken);
 
         await using var command = connection.CreateCommand();
         var where = ProfileWhere(command, string.Join(" AND ", TimeConditions(query.From, query.To)), scope);
@@ -238,7 +252,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var scope = ProfileScope(filter.Scope);
-        var source = await ProfileSourceAsync(connection, ProfileColumnsRead(ProfileStackColumns, scope), filter.ReadFrom, filter.To, cancellationToken);
+        var source = await ProfileSourceAsync(connection, ProfileColumnsRead(ProfileStackColumns, filter.Scope), filter.ReadFrom, filter.To, cancellationToken);
 
         // One pass over the light columns sums (stack_id, value) by stack, with each stack's stored size, the total and
         // the stack count over every group; p_read is the size read up to and including each top stack. Only the stacks
@@ -355,7 +369,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var scope = ProfileScope(filter.Scope);
         var source = await ProfileSourceAsync(
-            connection, ProfileColumnsRead(["timestamp", "end_time", "service", "profile_type", "unit", "value", "trace_id", "span_id"], scope), filter.From, filter.To,
+            connection, ProfileColumnsRead(["timestamp", "end_time", "service", "profile_type", "unit", "value", "trace_id", "span_id"], filter.Scope), filter.From, filter.To,
             cancellationToken);
 
         await using var command = connection.CreateCommand();

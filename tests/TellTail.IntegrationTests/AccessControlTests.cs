@@ -25,6 +25,7 @@ using TellTail.Core.Traces;
 using TellTail.Data;
 using TellTail.Data.Access;
 using TellTail.Data.Users;
+using TellTail.Query;
 using TellTail.Server;
 using TellTail.Storage.Embedded;
 
@@ -1318,6 +1319,40 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         (await ed.PostAsJsonAsync("/api/pins", new { eventId = placed }, Ct)).EnsureSuccessStatusCode();
         Assert.DoesNotContain("@example.com", await ed.GetStringAsync($"/api/events/{placed}", Ct), StringComparison.Ordinal);
         Assert.Contains("a1@example.com", await _admin.GetStringAsync($"/api/events/{placed}", Ct), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Profiles are read through a row filter only when it reads nothing samples lack (<see cref="AccessScope.ResourceFilter"/>):
+    /// of the built-in properties, only the service, environment and timestamp; resource attributes; every policy's filter.
+    /// </summary>
+    [Fact]
+    public void Only_a_filter_on_where_data_was_sent_from_can_be_applied_to_profiles()
+    {
+        AccessScope Of(params string[] filters) => AccessScope.Of([.. filters.Select((f, i) => new AccessRule(i + 1, $"P{i}", f, []))]);
+        var allowed = new[] { BuiltIn.Service, BuiltIn.Environment, BuiltIn.Timestamp };
+        var applied = 0;
+        foreach (var field in Enum.GetValues<BuiltIn>())
+        {
+            var scope = Of($"has(@{field})");
+            if (scope.Problem is not null)
+            {
+                continue;
+            }
+
+            applied++;
+            Assert.True((scope.ResourceFilter is not null) == allowed.Contains(field), $"@{field}");
+            Assert.Equal(scope.ResourceFilter is null, !scope.Permits(AccessNeed.Resources, []));
+        }
+
+        Assert.True(applied >= 6, $"{applied} built-ins could be filtered on");
+        Assert.NotNull(Of("@Resource.cloud.region = 'eu' and @Service in ['a', 'b']", "hour_of_day(@Timestamp) < 12 or @Environment = 'prod'").ResourceFilter);
+        Assert.Null(Of("@Service = 'a'", "Tenant = 'a'").ResourceFilter);
+        Assert.Null(Of("@Service = 'a' or @Message like 'x%'").ResourceFilter);
+        Assert.False(Of("@Service = 'a'", "Tenant = 'a'").Permits(AccessNeed.Resources, []));
+        // Only hiding attributes: profiles are read as they are.
+        var hiding = AccessScope.Of([new AccessRule(1, "No emails", null, ["Email"])]);
+        Assert.Null(hiding.ResourceFilter);
+        Assert.True(hiding.Permits(AccessNeed.Resources, []));
     }
 
     [Fact]

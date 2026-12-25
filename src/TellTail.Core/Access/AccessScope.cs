@@ -46,6 +46,9 @@ public sealed class AccessScope
         HiddenResources = resources;
         Problem = problem;
         Key = KeyOf(rules);
+        ResourceFilter = events is not null && events.Properties().All(r => r.Property
+            is ResourceProperty
+            or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment or BuiltIn.Timestamp }) ? events : null;
     }
 
     /// <summary>Length of a restricted scope's <see cref="Key"/>: 32 hex digits.</summary>
@@ -117,9 +120,12 @@ public sealed class AccessScope
     /// <c>@Resource.&lt;key&gt;</c> and <c>@Timestamp</c>, which profile samples have as events do (so profiles can be read
     /// through it); null when a filter reads anything else, or there is none.
     /// </summary>
-    public Predicate? ResourceFilter => EventFilter is { } filter && filter.Properties().All(r => r.Property
-        is ResourceProperty
-        or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment or BuiltIn.Timestamp }) ? filter : null;
+    /// <remarks>
+    /// Decided by the properties the filter names (<see cref="TqlTree.Properties"/>): a function that reads a column
+    /// without naming it would get past this, as <c>hour_of_day</c> and <c>day_of_week</c> read the timestamp (allowed).
+    /// A new one reading anything else must be refused here.
+    /// </remarks>
+    public Predicate? ResourceFilter { get; }
 
     /// <summary>Top-level attribute keys never returned (ordinal: attribute names are case-sensitive).</summary>
     public IReadOnlySet<string> HiddenAttributes { get; }

@@ -508,6 +508,10 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(27, (await later.ReadStacksAsync(cpu, 100, FlameGraph.MaxStackSize, Ct)).Total);
         Assert.Equal([(Pr0.AddMinutes(1), 27L)], (await later.ReadSeriesAsync(cpu with { From = Pr0, To = Pr0.AddMinutes(3) }, TimeSpan.FromMinutes(1), Ct)).Select(p => (p.Time, p.Value)));
 
+        // A function of the timestamp (it reads the column without naming it otherwise).
+        Assert.Empty(await Scoped("hour_of_day(@Timestamp) = 11").ListProfileTypesAsync(types, Ct));
+        Assert.Equal(4, (await Scoped("hour_of_day(@Timestamp) = 12 and day_of_week(@Timestamp) = 4").ListProfileTypesAsync(types, Ct)).Count);
+
         // Nothing allowed: nothing. Hidden attributes alone take nothing from profiles.
         Assert.Empty(await Scoped("@Service = 'nobody'").ListProfileTypesAsync(types, Ct));
         Assert.Equal(4, (await Scoped("", "Email").ListProfileTypesAsync(types, Ct)).Count);
