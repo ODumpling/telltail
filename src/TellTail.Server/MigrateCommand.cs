@@ -232,20 +232,38 @@ public static class MigrateCommand
                 await (named ? error : output).WriteLineAsync("  What its move left (its state file) is deleted now.");
             }
 
-            // Checked on every run, as on every start: said, not audited (a start doesn't either), as it seldom changes anything.
+            // Checked on every run, as on every start: said, and audited only where the audit log has it left to do (a start
+            // doesn't audit it either; it seldom changes anything).
             if (handedOver)
             {
                 await (named ? error : output).WriteLineAsync("  Its databases are checked to be its users' (Tenants:DatabaseUsers).");
             }
 
+            var usersLeft = false;
+            if (handedOver)
+            {
+                try
+                {
+                    usersLeft = (await registry.LastAuditAsync(TenantAuditActions.TenantMigrate, tenant, CancellationToken.None))?.Details is { } last
+                        && last.Contains($"left to do: {UsersNotMade}", StringComparison.Ordinal);
+                }
+                catch (Exception e)
+                {
+                    await error.WriteLineAsync($"  The console's audit log couldn't be read: {e.GetBaseException().Message}");
+                }
+            }
+
             // In the console's audit log, where the move said what it left.
-            if (deleted || left is not null)
+            if (deleted || usersLeft || left is not null)
             {
                 try
                 {
                     await TenantCommand.AuditAsync(
                         registry, TenantAuditActions.TenantMigrate, TenantConsole.TargetOf(tenant),
-                        $"{what} → {to}: there already" + (deleted ? "; its state file deleted" : "") + (left is null ? "" : $"; left to do: {left}"),
+                        $"{what} → {to}: there already"
+                            + (deleted ? "; its state file deleted" : "")
+                            + (usersLeft ? "; its databases handed to its users" : "")
+                            + (left is null ? "" : $"; left to do: {left}"),
                         CancellationToken.None, left is null ? AuditOutcome.Success : AuditOutcome.Failure);
                 }
                 catch (Exception e)
@@ -390,6 +408,9 @@ public static class MigrateCommand
         return (now, (await FollowUpAsync(now, storage, handOver: true)).Left);
     }
 
+    /// <summary>How what is left says its database users weren't made; the audit log is searched for it.</summary>
+    private const string UsersNotMade = "its database users couldn't be made";
+
     /// <summary>
     /// What a recorded move leaves to do, each tried whatever the other did: deleting its state file
     /// (<see cref="DeleteState"/>), and, with <paramref name="handOver"/> and all its data where the server keeps it, handing
@@ -412,7 +433,7 @@ public static class MigrateCommand
             }
             catch (Exception e)
             {
-                var users = "its database users couldn't be made: "
+                var users = $"{UsersNotMade}: "
                     + (e is TenantStorageException ? e.Message : e.GetBaseException().Message)
                     + (tenant.State == TenantState.Active
                         ? " The server makes them as it starts it, once that is solved; until then the console says why it doesn't start."

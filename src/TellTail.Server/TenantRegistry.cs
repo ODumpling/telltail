@@ -604,4 +604,13 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             .Where(e => before == null || e.Id < before)
             .OrderByDescending(e => e.Id).Take(limit).ToListAsync(cancellationToken);
     }
+
+    /// <summary>The newest audit entry of the action about the tenant, or null.</summary>
+    public async Task<AuditEntry?> LastAuditAsync(string action, Tenant tenant, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        return await db.AuditEntries.AsNoTracking()
+            .Where(e => e.Action == action && e.TargetType == AuditTargets.Tenant && e.TargetId == tenant.Slug)
+            .OrderByDescending(e => e.Id).FirstOrDefaultAsync(cancellationToken);
+    }
 }
