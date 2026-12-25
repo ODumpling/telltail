@@ -177,9 +177,10 @@ public static partial class QueryLimits
 /// <summary>
 /// <c>Query:MaxConcurrent</c>: turns for the read endpoints' queries (<see cref="QueryLimits.WithQueryLimits"/>), on this
 /// node and, in a tenant, for its own (each tenant's container has its own gate). Those that wait are let in as turns come
-/// free.
+/// free. Not disposable: a request still running as its container is disposed (a slow export past the shutdown timeout)
+/// ends its turn on a semaphore that never made a wait handle, so has nothing to dispose.
 /// </summary>
-public sealed class QueryGate : IDisposable
+public sealed class QueryGate
 {
     private readonly SemaphoreSlim? _turns;
 
@@ -217,8 +218,6 @@ public sealed class QueryGate : IDisposable
 
         return new Turn(_turns);
     }
-
-    public void Dispose() => _turns?.Dispose();
 
     /// <summary>No turn came free before the query's time ran out.</summary>
     internal sealed class NoTurnException() : Exception("No query turn came free in time.");

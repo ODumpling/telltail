@@ -624,12 +624,15 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         {
             throw new QueryTimeoutException(_http.Timeout, e);
         }
-        catch (ClickHouseServerException e) when (ServerErrorCode(e) == TimeoutExceeded && !cancellationToken.IsCancellationRequested)
+        catch (ClickHouseServerException e) when (ServerErrorCode(e) == TimeoutExceeded && e.Message.Contains("Timeout exceeded: elapsed", StringComparison.Ordinal)
+            && !cancellationToken.IsCancellationRequested)
         {
             throw new QueryTimeoutException(QueryExecutionTimeLimit ?? OperatorExecutionTimeLimit() ?? _http.Timeout, e);
         }
     }
 
+    // TIMEOUT_EXCEEDED, which ClickHouse also uses for some other waits (locks, connections); the one for
+    // max_execution_time says "Timeout exceeded: elapsed".
     private const int TimeoutExceeded = 159;
 
     /// <summary>

@@ -49,7 +49,7 @@ public sealed class ClickHouseOptions
     public long SpilledSortBlockBytes { get; set; } = DefaultSpilledSortBlockBytes;
 
     /// <summary>
-    /// ClickHouse settings sent with every read (searches, aggregates, traces, metrics, profiles, usage), by name: such as
+    /// ClickHouse settings sent with every read (searches, aggregates, traces, metrics, profiles, event usage; not its reads of system tables), by name: such as
     /// <c>max_threads</c>, <c>priority</c>, <c>max_execution_time</c>, <c>max_memory_usage</c>, <c>workload</c> or
     /// <c>profile</c>, to keep one tenant's queries from crowding out the others'. Not sent with writes. Where TellTail sets
     /// the same setting for a read, its own wins. Names are sent in lower case. Checked when the store opens: a setting the

@@ -43,7 +43,9 @@ public sealed class IngestRateLimitTests
         // gRPC: as for a full queue, UNAVAILABLE, which exporters retry.
         var grpc = await Assert.ThrowsAsync<RpcException>(() => ExportAsync(server, OtlpIngestTests.Request("grpc")));
         Assert.Equal((StatusCode.Unavailable, IngestRateLimit.Title), (grpc.StatusCode, grpc.Status.Detail));
-        Assert.Equal(3, throttled.Records);
+        // Refused before it is read: a body that wouldn't parse gets the 429, not a 400.
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await client.PostAsync("/ingest/clef", new StringContent("{not clef"), Ct)).StatusCode);
+        Assert.Equal(4, throttled.Records);
 
         // Refusals take nothing: a second later 5 are missing, half a second's worth.
         clock.Advance(TimeSpan.FromSeconds(1));

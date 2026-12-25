@@ -85,7 +85,7 @@ public sealed partial class IngestQueue
     /// <summary><see cref="IngestOptions.MaxRecordsPerSecond"/>, checked and taken from by <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/>; null when off.</summary>
     public IngestRateLimit? Records { get; }
 
-    /// <summary><see cref="IngestOptions.MaxBytesPerSecond"/>, checked and taken from on the HTTP and gRPC ingest endpoints (<see cref="IngestByteRate"/>); null when off.</summary>
+    /// <summary><see cref="IngestOptions.MaxBytesPerSecond"/>, checked and taken from on the HTTP and gRPC ingest endpoints (<see cref="IngestRateLimits"/>); null when off.</summary>
     public IngestRateLimit? Bytes { get; }
 
     /// <summary>

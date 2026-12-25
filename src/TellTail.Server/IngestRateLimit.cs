@@ -91,16 +91,33 @@ public sealed class IngestRateLimit
 /// <summary>
 /// <see cref="IngestOptions.MaxBytesPerSecond"/> on the HTTP and gRPC ingest endpoints: a request is refused before its
 /// body is read while the allowance is used up, and what is read of its body (as sent: compressed, and for gRPC with its
-/// framing) is taken from the allowance as it is read, so before the response is sent.
+/// framing) is taken from the allowance as it is read, so before the response is sent. While the
+/// <see cref="IngestOptions.MaxRecordsPerSecond"/> allowance is used up, a request is refused here too, before it is read
+/// and parsed (a client that ignores <c>Retry-After</c> costs no parsing); records are still counted, and checked again,
+/// as the queue takes them (<see cref="EnqueueResult.Throttled"/>).
 /// </summary>
-internal static class IngestByteRate
+internal static class IngestRateLimits
 {
     /// <summary>After authorization (only accepted keys use the allowance, and the endpoint is known) and before the endpoint reads the body.</summary>
-    public static WebApplication UseIngestByteRate(this WebApplication app)
+    public static WebApplication UseIngestRateLimits(this WebApplication app)
     {
         app.Use(async (http, next) =>
         {
-            if (http.RequestServices.GetRequiredService<IngestQueue>().Bytes is not { } bytes || !ApiKeyAuthentication.IsIngestEndpoint(http))
+            var queue = http.RequestServices.GetRequiredService<IngestQueue>();
+            if ((queue.Bytes is null && queue.Records is null) || !ApiKeyAuthentication.IsIngestEndpoint(http))
+            {
+                await next(http);
+                return;
+            }
+
+            if (queue.Records is { } records && !records.TryAdmit())
+            {
+                http.RequestServices.GetRequiredService<IngestMetrics>().Throttled("records");
+                await RefuseAsync(http, records);
+                return;
+            }
+
+            if (queue.Bytes is not { } bytes)
             {
                 await next(http);
                 return;
@@ -129,10 +146,10 @@ internal static class IngestByteRate
 
     // In the form each kind of client reads: gRPC's status (UNAVAILABLE, as for a full queue: exporters retry it), an OTLP
     // Status body, or problem details.
-    private static Task RefuseAsync(HttpContext http, IngestRateLimit bytes)
+    private static Task RefuseAsync(HttpContext http, IngestRateLimit limit)
     {
         var response = http.Response;
-        response.Headers.RetryAfter = bytes.RetryAfterHeader();
+        response.Headers.RetryAfter = limit.RetryAfterHeader();
         if (http.Request.ContentType is { } type && type.StartsWith("application/grpc", StringComparison.OrdinalIgnoreCase))
         {
             // Trailers-only: the status in the headers, and no message.
