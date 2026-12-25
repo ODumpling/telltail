@@ -437,8 +437,8 @@ See [Assistant](/features/assistant). The endpoint itself is set in **Settings â
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Templates:Directory` | â€” | The directory of template files (`*.json`, any depth: the layout `telltail templates export --dir` writes, bundles, or both), relative to the content root |
-| `Templates:ApplyOnStartup` | `false` | Import `Templates:Directory` as the server starts, before it takes requests, as the system (audit actor `templates`). Every node does; imports run one at a time and change nothing the second time |
-| `Templates:CreateOnly` | `false` | Only create what is missing: objects that exist (by name) are left as they are, so changes made in the UI stay |
+| `Templates:ApplyOnStartup` | `false` | Import `Templates:Directory` as the server starts, before it takes requests, as the system (audit actor `templates`). Every node does; imports run one at a time and change nothing the second time. Unless `Templates:CreateOnly`, the rollups the directory declares are [managed](/features/templates#rollups-managed-by-the-startup-apply): those it no longer declares are deleted |
+| `Templates:CreateOnly` | `false` | Only create what is missing: objects that exist (by name) are left as they are, so changes made in the UI stay; no rollup is marked as managed or deleted |
 | `Templates:Strict` | `false` | A startup apply that fails (a file that isn't valid templates, an invalid object) stops the server. Off: it is logged (and audited) and the server starts without it |
 
 ## Backup

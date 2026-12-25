@@ -138,8 +138,15 @@ gelf:
 # Config as code: templates applied as the server starts (Templates:ApplyOnStartup), on every pod.
 templates:
   # A ConfigMap whose keys are template files (`*.json`: bundles or single objects), mounted at
-  # /etc/telltail/templates. Empty: no templates are applied.
+  # /etc/telltail/templates. Empty: no templates are applied (unless `files` holds some).
   configMap: ""
+  # The template files inline instead (not with `configMap`): file name (`*.json`) → the document, as JSON text or as
+  # YAML. The chart renders them into a ConfigMap, and pods restart when they change. For example:
+  #   files:
+  #     rollups.json: |
+  #       {"kind": "Bundle", "version": 1, "rollups": [{"name": "Requests by level", "query": "select count(*) group by @Level", "interval": "5m"}]}
+  # Unless createOnly, the rollups these declare are managed: those no longer declared are deleted at the next start.
+  files: {}
   # Only create what is missing: objects that exist keep changes made in the UI (Templates:CreateOnly).
   createOnly: false
   # Invalid templates stop the server from starting instead of being logged and skipped (Templates:Strict).
