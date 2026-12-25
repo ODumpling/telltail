@@ -90,7 +90,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     }
 
     /// <summary>
-    /// The operator's settings for reads (<see cref="ClickHouseOptions.QuerySettings"/>), names in lower case; the store's
+    /// The operator's settings for reads (<see cref="ClickHouseOptions.QuerySettings"/>), a name in capitals in lower case
+    /// and others as written, a profile first; the store's
     /// own settings for a read win over them (<see cref="ReadSettings"/>). Set as the store opens; settable so tests set
     /// them on a store they connect.
     /// </summary>
@@ -141,7 +142,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             // A read under them, which also says whether they (a profile among them) make reads stop short without an
             // error, as ClickHouseOptions.Validate refuses for the ones named outright.
             cutting = await ReadAsync(
-                "SELECT name, value FROM system.settings WHERE (endsWith(name, '_overflow_mode') AND value != 'throw') OR (name IN ('limit', 'offset') AND value != '0') ORDER BY name",
+                "SELECT name, value FROM system.settings WHERE ((endsWith(name, '_overflow_mode') OR endsWith(name, '_overflow_mode_leaf')) AND value != 'throw') "
+                + "OR (name IN ('limit', 'offset') AND value != '0') OR (name IN ('additional_table_filters', 'additional_result_filter') AND changed) ORDER BY name",
                 null,
                 async reader =>
                 {
@@ -177,7 +179,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         if (cutting.Count > 0)
         {
             throw new InvalidOperationException(
-                $"Reads under {settings} would stop short without an error ({string.Join(", ", cutting)}, from a profile or the user's settings): leave overflow modes at throw and limit and offset at 0.");
+                $"Reads under {settings} would stop short without an error ({string.Join(", ", cutting)}, from a profile or the user's settings): leave overflow modes at throw, limit and offset at 0, and additional_table_filters and additional_result_filter unset.");
         }
     }
 

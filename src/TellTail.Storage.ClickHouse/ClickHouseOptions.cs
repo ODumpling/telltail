@@ -52,8 +52,9 @@ public sealed class ClickHouseOptions
     /// ClickHouse settings sent with every read (searches, aggregates, traces, metrics, profiles, event usage; not its reads of system tables), by name: such as
     /// <c>max_threads</c>, <c>priority</c>, <c>max_execution_time</c>, <c>max_memory_usage</c>, <c>workload</c> or
     /// <c>profile</c>, to keep one tenant's queries from crowding out the others'. Not sent with writes. Where TellTail sets
-    /// the same setting for a read, its own wins. Names are sent in lower case. Checked when the store opens: a setting the
-    /// server or the user's profile refuses fails the store with ClickHouse's message.
+    /// the same setting for a read, its own wins. A name written all in capitals is sent in lower case, others as written.
+    /// Checked when the store opens: a setting the server or the user's profile refuses fails the store with ClickHouse's
+    /// message, as does one that would cut reads short without an error.
     /// </summary>
     public Dictionary<string, string> QuerySettings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -86,7 +87,8 @@ public sealed class ClickHouseOptions
         // A limit that breaks off (break: returns what it has read so far; any: aggregates only the keys it has) instead
         // of failing, or a cap on every read's rows, would cut results short without a word: searches, aggregates and
         // alert rules alike.
-        foreach (var (name, value) in QuerySettings.Where(s => s.Key.EndsWith("_overflow_mode", StringComparison.OrdinalIgnoreCase)
+        foreach (var (name, value) in QuerySettings.Where(s => (s.Key.EndsWith("_overflow_mode", StringComparison.OrdinalIgnoreCase)
+                || s.Key.EndsWith("_overflow_mode_leaf", StringComparison.OrdinalIgnoreCase))
             && !s.Value.Trim().Equals("throw", StringComparison.OrdinalIgnoreCase)))
         {
             yield return $"{SectionName}:{nameof(QuerySettings)}: {name.ToLowerInvariant()}={value.Trim()} would cut results (and alert rules' counts) short without saying so; leave it at throw.";
@@ -96,5 +98,14 @@ public sealed class ClickHouseOptions
         {
             yield return $"{SectionName}:{nameof(QuerySettings)}: {name.ToLowerInvariant()} would cut every read's rows short without saying so; use Query:MaxRows.";
         }
+
+        foreach (var name in QuerySettings.Where(s => RowFilters.Contains(s.Key, StringComparer.OrdinalIgnoreCase) && s.Value.Trim() is not ("" or "{}" or "[]"))
+            .Select(s => s.Key))
+        {
+            yield return $"{SectionName}:{nameof(QuerySettings)}: {name.ToLowerInvariant()} would leave rows out of every read without saying so; use a signal or an API key's filter.";
+        }
     }
+
+    /// <summary>Settings that filter every read's rows (refused: results would be short without a word).</summary>
+    internal static readonly string[] RowFilters = ["additional_table_filters", "additional_result_filter"];
 }

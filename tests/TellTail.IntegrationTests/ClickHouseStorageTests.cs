@@ -528,12 +528,13 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var cutting = "p370_" + Guid.NewGuid().ToString("N")[..8];
         using (var admin = new ClickHouseClient(fixture.ConnectionString("default")))
         {
-            await admin.ExecuteNonQueryAsync($"CREATE SETTINGS PROFILE {cutting} SETTINGS group_by_overflow_mode = 'any'", null, null, Ct);
+            await admin.ExecuteNonQueryAsync($"CREATE SETTINGS PROFILE {cutting} SETTINGS group_by_overflow_mode = 'any', additional_result_filter = '1 = 1'", null, null, Ct);
         }
 
         var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => ClickHouseEventStore.OpenAsync(
             new ClickHouseOptions { ConnectionString = fixture.ConnectionString(database), QuerySettings = { ["profile"] = cutting } }, Ct));
         Assert.Contains("group_by_overflow_mode=any", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("additional_result_filter=", refused.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -561,7 +562,8 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
             QuerySettings =
             {
                 ["max_threads"] = "4", ["timeout_overflow_mode"] = "Break", ["group_by_overflow_mode"] = "any", ["read_overflow_mode"] = "throw",
-                ["LIMIT"] = "100", ["max threads"] = "4",
+                ["LIMIT"] = "100", ["max threads"] = "4", ["timeout_overflow_mode_leaf"] = "break", ["additional_result_filter"] = "level != 'Debug'",
+                ["additional_table_filters"] = "{}",
             },
         };
 
@@ -570,6 +572,9 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.Contains(problems, p => p.Contains("timeout_overflow_mode=Break", StringComparison.Ordinal));
         Assert.Contains(problems, p => p.Contains("group_by_overflow_mode=any", StringComparison.Ordinal));
         Assert.Contains(problems, p => p.Contains(": limit would cut", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains("timeout_overflow_mode_leaf=break", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains("additional_result_filter would leave rows out", StringComparison.Ordinal));
+        Assert.DoesNotContain(problems, p => p.Contains("additional_table_filters", StringComparison.Ordinal));
         Assert.DoesNotContain(problems, p => p.Contains("read_overflow_mode", StringComparison.Ordinal) || p.Contains("max_threads", StringComparison.Ordinal));
         Assert.Contains(problems, p => p.Contains("'max threads'", StringComparison.Ordinal));
     }
