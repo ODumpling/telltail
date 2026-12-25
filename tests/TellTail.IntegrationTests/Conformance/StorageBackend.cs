@@ -504,22 +504,23 @@ public sealed class ClickHouse269Backend : ClickHouseBackend
 /// <see cref="TenantStorage"/> as for a tenant: what it is granted is all the store needs (TTL merges, system tables,
 /// cancelling its own queries, snapshots).
 /// </summary>
-public sealed class TenantUserClickHouseBackend : ClickHouseBackend
+public class TenantUserClickHouseBackend : ClickHouseBackend
 {
-    // System tables only with a grant, as the docs recommend: what the store reads is granted to tenants' users.
-    private const string RequireGrants = """
-        <clickhouse>
-            <access_control_improvements>
-                <select_from_system_db_requires_grant>true</select_from_system_db_requires_grant>
-                <select_from_information_schema_requires_grant>true</select_from_information_schema_requires_grant>
-            </access_control_improvements>
-        </clickhouse>
-        """;
-
     private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-tenant-users-").FullName;
 
+    /// <summary>
+    /// Settings of the server's: system tables only with a grant, as the docs recommend (what the store reads is granted to
+    /// tenants' users).
+    /// </summary>
+    protected virtual string AccessControl => """
+        <select_from_system_db_requires_grant>true</select_from_system_db_requires_grant>
+        <select_from_information_schema_requires_grant>true</select_from_information_schema_requires_grant>
+        """;
+
     protected override ClickHouseBuilder Configure(ClickHouseBuilder builder) =>
-        builder.WithResourceMapping(Encoding.UTF8.GetBytes(RequireGrants), FilePath.Of("/etc/clickhouse-server/config.d/require-grants.xml"));
+        builder.WithResourceMapping(
+            Encoding.UTF8.GetBytes($"<clickhouse><access_control_improvements>{AccessControl}</access_control_improvements></clickhouse>"),
+            FilePath.Of("/etc/clickhouse-server/config.d/access-control.xml"));
 
     /// <summary>A new database and its tenant user's connection string, for tests of the store's own.</summary>
     public (string Database, string ConnectionString) NewTenantStore() => NewStore();
@@ -555,4 +556,14 @@ public sealed class TenantUserClickHouseBackend : ClickHouseBackend
         await base.DisposeAsync();
         Directory.Delete(_dataPath, recursive: true);
     }
+}
+
+/// <summary>
+/// <see cref="TenantUserClickHouseBackend"/> on a server whose users without a row policy read no rows of a table that has
+/// one (<c>users_without_row_policies_can_read_rows</c> off, as older configurations have it): tenants' users' row
+/// policies must leave every other user as it was.
+/// </summary>
+public sealed class StrictTenantUserClickHouseBackend : TenantUserClickHouseBackend
+{
+    protected override string AccessControl => base.AccessControl + "<users_without_row_policies_can_read_rows>false</users_without_row_policies_can_read_rows>";
 }

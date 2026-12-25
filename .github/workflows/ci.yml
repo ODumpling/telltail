@@ -65,7 +65,7 @@ jobs:
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClusterTenantIsolationTests TenantClusterTests ClickHouseSpillMemoryTests AccessControlClickHouseTests
         clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests CurrentClickHouseSpillMemoryTests
-        clickhouse-tenant-users: TenantUserClickHouseConformanceTests TenantUserClickHouseTests TenantDatabaseUserTests
+        clickhouse-tenant-users: TenantUserClickHouseConformanceTests TenantUserClickHouseTests StrictTenantUserClickHouseTests TenantDatabaseUserTests
         migrated: MigratedConformanceTests EventMigrationTests ReplicatedEventMigrationTests StorageMigrationTests RollupMigrationTests
         migrated-current: CurrentMigratedConformanceTests CurrentClickHouseEventMigrationTests
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests

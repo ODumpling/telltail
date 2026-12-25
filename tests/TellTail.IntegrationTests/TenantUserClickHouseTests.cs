@@ -17,13 +17,7 @@ public sealed class TenantUserClickHouseTests(TenantUserClickHouseBackend backen
     [Fact]
     public async Task A_cancelled_query_of_a_tenants_user_is_stopped_on_the_server()
     {
-        var (database, connectionString) = backend.NewTenantStore();
-        using (var admin = backend.Client(database))
-        {
-            await admin.ExecuteNonQueryAsync("CREATE TABLE slow (x UInt64) ENGINE = MergeTree ORDER BY x SETTINGS index_granularity = 1", null, null, Ct);
-            await admin.ExecuteNonQueryAsync("INSERT INTO slow SELECT number FROM numbers(120)", null, null, Ct);
-        }
-
+        var (_, connectionString, slow) = await TenantQueries.SlowTableAsync(backend);
         using var client = new ClickHouseClient(connectionString);
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         var queryId = Guid.NewGuid().ToString();
@@ -31,11 +25,11 @@ public sealed class TenantUserClickHouseTests(TenantUserClickHouseBackend backen
 
         // A minute of work, half a second a row; dropping the HTTP request alone leaves it running.
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ClickHouseEventStore.ReadAsync(
-            client, client, "SELECT sleepEachRow(0.5) FROM slow SETTINGS max_block_size = 1, max_threads = 1", null, r => r.ReadAsync(cancel.Token), cancel.Token, queryId));
+            client, client, slow, null, r => r.ReadAsync(cancel.Token), cancel.Token, queryId));
 
         using var server = backend.Client("default");
         var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (Convert.ToInt64(await server.ExecuteScalarAsync($"SELECT count() FROM system.processes WHERE query_id = '{queryId}'", null, null, Ct), CultureInfo.InvariantCulture) > 0)
+        while (await TenantQueries.RunningAsync(server, queryId))
         {
             Assert.True(DateTime.UtcNow < deadline, "The tenant's query is still running on the server.");
             await Task.Delay(50, Ct);
@@ -54,15 +48,97 @@ public sealed class TenantUserClickHouseTests(TenantUserClickHouseBackend backen
             "SELECT count() FROM system.numbers WHERE sipHash64(number) = 0", null, new QueryOptions { QueryId = others }, stop.Token);
         try
         {
-            await Tenancy.EventuallyAsync(
-                async () => Convert.ToInt64(await server.ExecuteScalarAsync($"SELECT count() FROM system.processes WHERE query_id = '{others}'", null, null, Ct), CultureInfo.InvariantCulture) > 0,
-                "the server's query to run");
+            await Tenancy.EventuallyAsync(() => TenantQueries.RunningAsync(server, others), "the server's query to run");
             var users = (string[])(await tenant.ExecuteScalarAsync("SELECT groupUniqArray(user) FROM system.processes", null, null, Ct))!;
             Assert.Equal([new ClickHouseClientSettings(connectionString).Username], users);
         }
         finally
         {
-            await server.ExecuteNonQueryAsync($"KILL QUERY WHERE query_id = '{others}' SYNC", null, new QueryOptions { UseSession = false }, Ct);
+            await TenantQueries.KillAsync(server, others);
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<Exception>(() => running);
+        }
+    }
+
+    [Fact]
+    public Task Other_users_still_see_a_tenants_queries_running() => TenantQueries.OthersSeeAsync(backend);
+}
+
+/// <summary>
+/// The tenant's user's row policy on <c>system.processes</c> on a server with <c>users_without_row_policies_can_read_rows</c>
+/// off, where any policy on a table hides its rows from users without one: the tenant's user gets none, and other users
+/// see every query still.
+/// </summary>
+public sealed class StrictTenantUserClickHouseTests(StrictTenantUserClickHouseBackend backend) : IClassFixture<StrictTenantUserClickHouseBackend>
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public Task Other_users_still_see_a_tenants_queries_running() => TenantQueries.OthersSeeAsync(backend);
+
+    [Fact]
+    public async Task A_tenants_user_gets_no_row_policy_nor_running_queries_and_its_cancelled_reads_still_end()
+    {
+        var (database, connectionString, slow) = await TenantQueries.SlowTableAsync(backend);
+        using var tenant = new ClickHouseClient(connectionString);
+        using var server = backend.Client("default");
+        var user = new ClickHouseClientSettings(connectionString).Username;
+
+        Assert.Equal(0L, await TenantQueries.CountAsync(server, $"SELECT count() FROM system.row_policies WHERE short_name = '{user}'"));
+        var denied = await Assert.ThrowsAsync<ClickHouseServerException>(() => tenant.ExecuteScalarAsync("SELECT count() FROM system.processes", null, null, Ct));
+        Assert.Equal(497, denied.ErrorCode);
+
+        // Its KILL QUERY is refused, which isn't an error of the read's; the query runs on.
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var read = Guid.NewGuid().ToString();
+        cancel.CancelAfter(TimeSpan.FromMilliseconds(500));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ClickHouseEventStore.ReadAsync(
+            tenant, tenant, slow, null, r => r.ReadAsync(cancel.Token), cancel.Token, read));
+        await TenantQueries.KillAsync(server, read);
+        Assert.Equal(0L, await TenantQueries.CountAsync(server, $"SELECT count() FROM system.tables WHERE database = '{database}' AND name LIKE 'telltail_row_policy_probe%'"));
+    }
+}
+
+internal static class TenantQueries
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    /// <summary>A tenant's store with a table to read slowly from: a minute of work, half a second a row.</summary>
+    public static async Task<(string Database, string ConnectionString, string Slow)> SlowTableAsync(TenantUserClickHouseBackend backend)
+    {
+        var (database, connectionString) = backend.NewTenantStore();
+        using var admin = backend.Client(database);
+        await admin.ExecuteNonQueryAsync("CREATE TABLE slow (x UInt64) ENGINE = MergeTree ORDER BY x SETTINGS index_granularity = 1", null, null, Ct);
+        await admin.ExecuteNonQueryAsync("INSERT INTO slow SELECT number FROM numbers(120)", null, null, Ct);
+        return (database, connectionString, "SELECT sleepEachRow(0.5) FROM slow SETTINGS max_block_size = 1, max_threads = 1");
+    }
+
+    public static async Task<bool> RunningAsync(ClickHouseClient client, string queryId) =>
+        Convert.ToInt64(await client.ExecuteScalarAsync($"SELECT count() FROM system.processes WHERE query_id = '{queryId}'", null, null, Ct), CultureInfo.InvariantCulture) > 0;
+
+    public static async Task<long> CountAsync(ClickHouseClient client, string sql) =>
+        Convert.ToInt64(await client.ExecuteScalarAsync(sql, null, null, Ct), CultureInfo.InvariantCulture);
+
+    public static Task KillAsync(ClickHouseClient server, string queryId) =>
+        server.ExecuteNonQueryAsync($"KILL QUERY WHERE query_id = '{queryId}' SYNC", null, new QueryOptions { UseSession = false }, Ct);
+
+    /// <summary>A tenant's user's row policy leaves other users (the server's, without one) seeing its queries.</summary>
+    public static async Task OthersSeeAsync(TenantUserClickHouseBackend backend)
+    {
+        var (_, connectionString, slow) = await SlowTableAsync(backend);
+        using var tenant = new ClickHouseClient(connectionString);
+        using var server = backend.Client("default");
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var queryId = Guid.NewGuid().ToString();
+        var running = tenant.ExecuteScalarAsync(slow, null, new QueryOptions { QueryId = queryId }, stop.Token);
+        try
+        {
+            await Tenancy.EventuallyAsync(() => RunningAsync(server, queryId), "the tenant's query to show for the server's user");
+            Assert.Equal(0L, await CountAsync(server, "SELECT count() FROM system.tables WHERE name LIKE 'telltail_row_policy_probe%'"));
+        }
+        finally
+        {
+            await KillAsync(server, queryId);
             await stop.CancelAsync();
             await Assert.ThrowsAnyAsync<Exception>(() => running);
         }

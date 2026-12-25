@@ -276,11 +276,39 @@ internal sealed partial class TenantStorage
                 await server.ExecuteNonQueryAsync($"GRANT SELECT ON system.{table} TO {user.Name}", null, null, cancellationToken);
             }
 
-            // KILL QUERY, with which the store stops a cancelled query, reads these; the row policy keeps it to the user's own
-            // queries, as everyone's are listed there.
-            await server.ExecuteNonQueryAsync(
-                $"CREATE ROW POLICY IF NOT EXISTS {user.Name} ON system.processes FOR SELECT USING user = currentUser() TO {user.Name}", null, null, cancellationToken);
-            await server.ExecuteNonQueryAsync($"GRANT SELECT(query_id, user, query) ON system.processes TO {user.Name}", null, null, cancellationToken);
+            // KILL QUERY, with which the store stops a cancelled query, reads these. Everyone's queries are listed there: the row
+            // policy keeps the user to its own (restrictive, so the user's other rights can't widen it). But with the server's
+            // users_without_row_policies_can_read_rows off, any policy on a table hides its rows from users without one, the
+            // server's own: then the tenant's user gets neither, and its cancelled queries run to their end.
+            if (await RowPoliciesLeaveOthersAsync())
+            {
+                await server.ExecuteNonQueryAsync(
+                    $"CREATE ROW POLICY IF NOT EXISTS {user.Name} ON system.processes AS RESTRICTIVE FOR SELECT USING user = currentUser() TO {user.Name}", null, null, cancellationToken);
+                await server.ExecuteNonQueryAsync($"GRANT SELECT(query_id, user, query) ON system.processes TO {user.Name}", null, null, cancellationToken);
+            }
+            else
+            {
+                await server.ExecuteNonQueryAsync($"DROP ROW POLICY IF EXISTS {user.Name} ON system.processes", null, null, cancellationToken);
+                await server.ExecuteNonQueryAsync($"REVOKE SELECT ON system.processes FROM {user.Name}", null, null, cancellationToken);
+            }
+        }
+
+        // The server doesn't show the setting: a policy for the tenant's user on a one-row table of the tenant's tells, by whether
+        // the server's user still reads the row. A table of its own for each call, as nodes may race.
+        async Task<bool> RowPoliciesLeaveOthersAsync()
+        {
+            var probe = $"{database}.telltail_row_policy_probe_{Guid.NewGuid():N}";
+            try
+            {
+                await server.ExecuteNonQueryAsync($"CREATE TABLE {probe} (x UInt8) ENGINE = Memory AS SELECT 1", null, null, cancellationToken);
+                await server.ExecuteNonQueryAsync($"CREATE ROW POLICY {user.Name} ON {probe} AS RESTRICTIVE FOR SELECT USING 1 TO {user.Name}", null, null, cancellationToken);
+                return await CountAsync(server, $"SELECT count() FROM {probe}", new(), cancellationToken) > 0;
+            }
+            finally
+            {
+                await server.ExecuteNonQueryAsync($"DROP ROW POLICY IF EXISTS {user.Name} ON {probe}", null, null, CancellationToken.None);
+                await server.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {probe}", null, null, CancellationToken.None);
+            }
         }
 
         TenantStorageException NotSignedIn(ClickHouseServerException ex) => new(
@@ -298,7 +326,7 @@ internal sealed partial class TenantStorage
             {
                 throw new TenantStorageException(
                     $"The server's ClickHouse user can't make the tenant's own user {user.Name} (Tenants:DatabaseUsers:Enabled): it needs access_management, "
-                    + $"and WITH GRANT OPTION its rights on databases and SELECT on the system tables it grants ({string.Join(", ", ClickHouseSystemTables)}, processes) "
+                    + $"and WITH GRANT OPTION its rights on databases and SELECT on the system tables it grants ({string.Join(", ", ClickHouseSystemTables)}, processes), and to make row policies on system.processes "
                     + $"({FirstLine(ex.Message)}). Grant them, or turn Tenants:DatabaseUsers:Enabled off.",
                     ex);
             }
@@ -323,30 +351,45 @@ internal sealed partial class TenantStorage
     {
         using var server = ClickHouseServer();
 
-        // A server's user that may not see users can't have made any (nor drop one): then there is none of its making.
+        // The policy first, and also without its user (dropped by hand, say). A server's user that may not see users or
+        // policies can't have made any (nor drop one): then there are none of its making.
+        if (await ClickHouseHasAsync(server, "SELECT count() FROM system.row_policies WHERE short_name = {name:String} AND table = 'processes'", tenant, cancellationToken))
+        {
+            await DropAsync($"DROP ROW POLICY IF EXISTS {tenant.DatabaseName} ON system.processes");
+        }
+
+        if (await ClickHouseHasAsync(server, "SELECT count() FROM system.users WHERE name = {name:String}", tenant, cancellationToken))
+        {
+            await DropAsync($"DROP USER IF EXISTS {tenant.DatabaseName}");
+        }
+
+        async Task DropAsync(string sql)
+        {
+            try
+            {
+                await server.ExecuteNonQueryAsync(sql, null, null, cancellationToken);
+            }
+            catch (ClickHouseServerException ex) when (ex.ErrorCode == AccessDenied)
+            {
+                throw new TenantStorageException(
+                    $"The server's ClickHouse user can't drop the tenant's user {tenant.DatabaseName} and its row policy: it needs access_management ({FirstLine(ex.Message)}).",
+                    ex);
+            }
+        }
+    }
+
+    /// <summary>Whether the query, given the tenant's user's name, counts any; false when the server's user may not look.</summary>
+    private static async Task<bool> ClickHouseHasAsync(ClickHouseClient server, string sql, Tenant tenant, CancellationToken cancellationToken)
+    {
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("name", tenant.DatabaseName);
         try
         {
-            if (await CountAsync(server, "SELECT count() FROM system.users WHERE name = {name:String}", parameters, cancellationToken) == 0)
-            {
-                return;
-            }
+            return await CountAsync(server, sql, parameters, cancellationToken) > 0;
         }
         catch (ClickHouseServerException ex) when (ex.ErrorCode == AccessDenied)
         {
-            return;
-        }
-
-        try
-        {
-            await server.ExecuteNonQueryAsync($"DROP ROW POLICY IF EXISTS {tenant.DatabaseName} ON system.processes", null, null, cancellationToken);
-            await server.ExecuteNonQueryAsync($"DROP USER IF EXISTS {tenant.DatabaseName}", null, null, cancellationToken);
-        }
-        catch (ClickHouseServerException ex) when (ex.ErrorCode == AccessDenied)
-        {
-            throw new TenantStorageException(
-                $"The server's ClickHouse user can't drop the tenant's user {tenant.DatabaseName}: it needs access_management ({FirstLine(ex.Message)}).", ex);
+            return false;
         }
     }
 
