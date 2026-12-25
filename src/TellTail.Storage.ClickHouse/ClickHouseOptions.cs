@@ -52,9 +52,10 @@ public sealed class ClickHouseOptions
     /// The most threads (<c>max_threads</c>) trace search, the waterfall, the service map and the ranked service
     /// performance lists run on, where the server would run them on more. 0 (the default): enough that each thread's
     /// share of the read's spill limit is at least 64 MiB, but no fewer than 4 (8 at 512 MiB). A positive number: that
-    /// many, whatever the limit (the user's <c>max_threads</c>, the server's cores by default, or more turns the cap off). A sort's limit is shared among the
-    /// query's threads, and merging its spilled files back holds a block and a read buffer per file, so without a cap
-    /// the peak grows with the cores. Nothing is sent for a read without a limit (its option at 0).
+    /// many, whatever the limit (the user's <c>max_threads</c>, the server's cores by default, or more turns the cap
+    /// off). A sort's limit is shared among the query's threads, and merging its spilled files back holds a block and a
+    /// read buffer per file, so without a cap the peak grows with the cores. Nothing is sent for a read without a limit
+    /// (its option at 0).
     /// </summary>
     public int SpillThreads { get; set; }
 
