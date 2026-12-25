@@ -95,10 +95,13 @@ public static partial class AssistantPrompts
         parse <text> '<regex>' as <name>, ... (one field per capturing group, as extract() picks it out);
         lookup <table> on <key column> = <value> [ci] (an uploaded lookup table's other columns become fields; a value that
         isn't text is looked up by its to_text; ci ignores case);
-        stats <aggregate> [as <name>], ... [by <key> [as <name>], ...] (one per query; keys and aggregates as in select);
+        stats <aggregate> [as <name>], ... [by <key> [as <name>], ...] (keys and aggregates as in select; up to 4 per query, each later
+        one grouping the rows of the one before: its aggregates of their columns, not first/last, its keys columns or time(w) re-bucketing
+        the time column before);
         sort <value> [asc|desc], ...; limit <n>; fields <value> [as <name>], ... (the result's columns).
         Fields are named in later stages. After stats only its columns can be named (`count(*)` or its as name).
-        stats can't follow sort or limit; where and sort can't follow limit; lookup goes before stats.
+        The first stats can't follow sort or limit; where and sort can't follow limit (until the next stats); lookup goes before
+        stats. A limit before a later stats keeps the first rows in that part's sort order.
 
         ## Examples
         @Level >= 'Warning' and @Service = 'checkout'

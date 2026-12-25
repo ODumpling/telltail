@@ -278,6 +278,8 @@ public static partial class SqlTranslator
 
         public SqlFragment GroupKey(GroupKey key) => _rollup is not null ? RollupGroupKey(key) : key switch
         {
+            // A piped query's later stats: the time column of the stats before, bucketed again.
+            TimeBucket { Column: { } column } bucket => dialect.TimeBucket(StatsAlias(column), Bind((long)bucket.Width.TotalMilliseconds, SqlType.Integer)),
             TimeBucket bucket => dialect.TimeBucket(Column(BuiltIn.Timestamp).Column, Bind((long)bucket.Width.TotalMilliseconds, SqlType.Integer)),
             PropertyGroup group => Value(group.Property),
             ExpressionGroup group => KeyValue(group.Expression),
@@ -344,6 +346,13 @@ public static partial class SqlTranslator
         // distinct by. A non-finite number is NULL, as results hold no infinity.
         private SqlFragment KeyValue(Operand operand)
         {
+            if (operand is StatsColumn column)
+            {
+                // A column of the rows of a piped query's stats (grouped or counted by a later one): as it is, a number as
+                // one, finite or NULL, with -0 as 0, as any number key.
+                return column.Type == ColumnType.Number ? $"({StatsValue(column, SqlType.Number)} + 0)" : StatsAlias(column);
+            }
+
             if (operand is Property property)
             {
                 return Value(property);

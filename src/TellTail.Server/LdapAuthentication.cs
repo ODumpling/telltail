@@ -337,6 +337,7 @@ public static class LdapAuthentication
         IServiceScopeFactory scopes,
         IOptions<LdapOptions> options,
         AccessPolicyService policies,
+        TimeProvider time,
         ILogger<LdapSignIn> logger)
     {
         /// <summary>Actor of changes the directory drives (provisioning, linking, role mapping) rather than an Admin.</summary>
@@ -567,6 +568,10 @@ public static class LdapAuthentication
                     return (null, new Refusal(user, "couldn't apply the mapped role", NoAccess()));
                 }
             }
+
+            // A user Windows sign-in (with LdapGroups) shares keeps the SIDs it recorded: the directory doesn't list them.
+            await ExternalSignIn.ApplyGroupsAsync(
+                db, audit, logger, time, Mapping, "LDAP", user, entry.Groups, Options.Roles.Values.SelectMany(v => v), cancellationToken, keep: PolicyGroups.IsSid);
 
             if (user.AccessFailedCount > 0
                 && !ExternalSignIn.Succeeded(logger, "LDAP", await users.ResetAccessFailedCountAsync(user), "reset the failed attempts of"))

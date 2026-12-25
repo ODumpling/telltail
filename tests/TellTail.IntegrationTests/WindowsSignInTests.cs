@@ -296,6 +296,28 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Stores_the_tokens_sids_as_groups_and_with_a_directory_its_group_dns_too()
+    {
+        // No role mapping: groups are recorded for access policies all the same.
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        await SignInAsync(server, new FakeWindowsAccount(
+            @"CORP\jill", $"{Domain}-1111", [EditorsGroup, "S-1-5-64-10", "S-1-18-1", "S-1-5-2", "S-1-16-8192", "S-1-5-21-0-0-0-497", $"{Domain}-513", "S-1-5-11"]));
+        var jill = (await Users(admin)).Single(u => u.UserName == "jill");
+
+        // Not those that say how they logged on (NTLM, asserted identity, network, integrity): who they are only.
+        Assert.Equal([EditorsGroup, $"{Domain}-513", "S-1-5-11"], jill.Groups);
+        Assert.Equal("Windows", jill.GroupsProvider);
+
+        _directory.Add("alice", "unused", groups: [DirectoryAdmins], dn: AliceDn);
+        var directory = Server([("AutoProvision", "true"), ("LdapGroups", "true")], ldap: true);
+        var directoryAdmin = directory.CreateAuthenticatedClient();
+        await SignInAsync(directory, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+        Assert.Equal([DirectoryAdmins], (await Users(directoryAdmin)).Single(u => u.UserName == "alice").Groups);
+    }
+
+    [Fact]
     public async Task Group_names_are_looked_up_only_when_a_role_is_mapped_by_name_and_a_failed_lookup_decides_nothing()
     {
         var bySid = Server(("AutoProvision", "true"), ("Roles:Admin:0", AdminsGroup));
@@ -643,6 +665,24 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         (response, _) = await SignInAsync(server, new FakeWindowsAccount(@"CORP\bob", $"{Domain}-1105"));
         Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
         Assert.Equal("Windows: the directory entry found has no objectSid to match the account's SID against", (await Audit(admin, "outcome=failure"))[0].Item4);
+    }
+
+    [Fact]
+    public async Task A_directory_password_sign_in_keeps_the_sids_windows_sign_in_recorded_for_the_same_user()
+    {
+        _directory.Add("alice", "alice-secret", groups: [DirectoryAdmins], dn: AliceDn, sid: AliceSid);
+        var server = Server([("AutoProvision", "true"), ("LdapGroups", "true"), ("Realms:0", "CORP")], ldap: true);
+        var admin = server.CreateAuthenticatedClient();
+
+        await SignInAsync(server, new FakeWindowsAccount(@"CORP\alice", AliceSid, [EditorsGroup]));
+        Assert.Equal([EditorsGroup, DirectoryAdmins], (await Users(admin)).Single(u => u.UserName == "alice").Groups);
+
+        // The directory lists no SIDs: a policy listing a SID still applies after a password sign-in.
+        _directory.SetGroups("alice");
+        Assert.Equal(HttpStatusCode.OK, await PasswordLoginAsync(server, "alice", "alice-secret"));
+        var alice = (await Users(admin)).Single(u => u.UserName == "alice");
+        Assert.Equal([EditorsGroup], alice.Groups);
+        Assert.Equal("LDAP", alice.GroupsProvider);
     }
 
     [Fact]

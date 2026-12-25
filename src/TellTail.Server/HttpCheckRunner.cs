@@ -362,7 +362,9 @@ public sealed partial class HttpCheckRunner(
                 case EnqueueResult.Accepted:
                     await committed.WaitAsync(cancellationToken);
                     return;
-                case EnqueueResult.Full when attempt < 5:
+                case EnqueueResult.Full or EnqueueResult.Throttled when attempt < 5:
+                    // Polling, not the rate limit's Retry-After (up to a minute): a scheduled check holds its slot, and a
+                    // manual run its request, while it waits. The allowance only has to be above zero to take it.
                     await Task.Delay(retryAfter, time, cancellationToken);
                     break;
                 default:
@@ -620,7 +622,7 @@ public sealed partial class HttpCheckRunner(
         public SslPolicyErrors? Errors { get; set; }
     }
 
-    [LoggerMessage(LogLevel.Warning, "HTTP check {Check}: its event was not stored (the ingest queue is full or closed, or the storage limit is reached)")]
+    [LoggerMessage(LogLevel.Warning, "HTTP check {Check}: its event was not stored (the ingest queue is full or closed, the ingest rate limit is used up, or the storage limit is reached)")]
     private partial void LogNotStored(string check);
 
     [LoggerMessage(LogLevel.Error, "HTTP check {Check}: its event could not be stored")]

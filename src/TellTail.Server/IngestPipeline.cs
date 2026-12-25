@@ -22,8 +22,9 @@ public static class IngestPipeline
             .BindConfiguration(IngestOptions.SectionName)
             .Validate(
                 o => o.QueueCapacity > 0 && o.BatchSize > 0 && o.BatchDelay >= TimeSpan.Zero
-                    && o.BatchDelay <= TimeSpan.FromMinutes(1) && o.RetryAfter >= TimeSpan.Zero && o.OtlpMaxExpansion >= 0,
-                "Ingest: QueueCapacity and BatchSize must be positive, BatchDelay within 0..1 minute, RetryAfter and OtlpMaxExpansion not negative.")
+                    && o.BatchDelay <= TimeSpan.FromMinutes(1) && o.RetryAfter >= TimeSpan.Zero && o.OtlpMaxExpansion >= 0
+                    && o.MaxRecordsPerSecond >= 0 && o.MaxBytesPerSecond >= 0,
+                "Ingest: QueueCapacity and BatchSize must be positive, BatchDelay within 0..1 minute, RetryAfter, OtlpMaxExpansion, MaxRecordsPerSecond and MaxBytesPerSecond not negative.")
             .ValidateOnStart();
         builder.Services.AddMetrics();
         builder.Services.AddSingleton<IngestMetrics>();
@@ -87,7 +88,8 @@ public static class IngestPipeline
 
     /// <summary>
     /// Queues <paramref name="events"/> and waits until they are durably stored. Returns <c>null</c> once stored
-    /// (or when there is nothing to store), else the error response: 429 + <c>Retry-After</c> when the queue is full,
+    /// (or when there is nothing to store), else the error response: 429 + <c>Retry-After</c> when the queue is full or
+    /// <c>Ingest:MaxRecordsPerSecond</c> is used up,
     /// 413 when the request alone exceeds the queue, 503 when shutting down, 507 past <c>Storage:MaxBytes</c>, 500 when
     /// storing failed.
     /// </summary>
@@ -208,6 +210,10 @@ public static class IngestPipeline
                 services.GetRequiredService<IngestMetrics>().Rejected();
                 SetRetryAfter(http);
                 return new(StatusCodes.Status429TooManyRequests, "Ingest queue is full; retry later.");
+            case EnqueueResult.Throttled:
+                services.GetRequiredService<IngestMetrics>().Throttled("records");
+                http.Response.Headers.RetryAfter = queue.RateRetryAfterHeader();
+                return new(StatusCodes.Status429TooManyRequests, IngestRateLimit.Title);
             case EnqueueResult.OverLimit:
                 return new(StatusCodes.Status507InsufficientStorage, StorageQuota.Message);
             case EnqueueResult.TooLarge:

@@ -40,6 +40,32 @@ describe('toTimeSeries', () => {
     })
   })
 
+  // #343: a later stats' time(1d) re-buckets the hours before it; its max isn't a count, so its empty days aren't 0.
+  it('charts a later stats by its own buckets', () => {
+    const day = 24 * 60 * minute
+    const result: AggregateQueryResult = {
+      columns: [
+        { name: 'time(1d)', type: 'time', kind: 'group' },
+        { name: 'peak', type: 'number', kind: 'aggregate', of: 'max(n)' },
+        { name: 'hours', type: 'number', kind: 'aggregate', of: 'count(*)' },
+      ],
+      rows: [[iso(Date.parse('2026-12-04T00:00:00Z')), 5, 3]],
+      truncated: false,
+      from: '2026-12-03T00:00:00Z',
+      to: '2026-12-05T00:00:00Z',
+    }
+
+    const midnight = Date.parse('2026-12-03T00:00:00Z')
+    expect(toTimeSeries(result)).toEqual({
+      times: [midnight, midnight + day],
+      hidden: 0,
+      series: [
+        { label: 'peak', aggregate: 1, values: [null, 5] },
+        { label: 'hours', aggregate: 2, values: [0, 3], filled: [true, false] },
+      ],
+    })
+  })
+
   // Sol r3: a piped query's `count(*) as n by time(5m) as t` was neither filled nor read as 5-minute buckets.
   it('reads columns named with as by what they hold', () => {
     const result: AggregateQueryResult = {
@@ -164,6 +190,10 @@ describe('hasOrderBy', () => {
     ["| stats count(*) by a | where a = '| sort x'", false],
     ['| stats count(*) by sort | where sort = 1', false],
     ['@Level = 1 | stats count(*) group by order by', false],
+    ['| stats count(*) as n by a | sort n desc | limit 3 | stats sum(n)', false],
+    ['| stats count(*) as n by a | sort n | stats sum(n) as s by n | sort s desc', true],
+    ['| stats count(*) as n by a | stats sum(n) as s by n | STATS count(*) | sort count(*)', true],
+    ['| eval b = a | sort b', true],
   ])('%s', (query, expected) => expect(hasOrderBy(query)).toBe(expected))
 })
 
@@ -196,6 +226,9 @@ describe('dropsGroups', () => {
     ['| stats count(*) by time(5m) | where count(*) > 1', true],
     ['@Level = 1 | where a = 1 | stats count(*) by time(5m)', false],
     ["| stats count(*) by time(5m), a | eval b = 'having x limit 5'", false],
+    ['| stats count(*) as n by a, time(1h) | stats max(n) by time(1d)', false],
+    ['| stats count(*) as n by a, time(1h) | where n > 1 | stats max(n) by time(1d)', true],
+    ['| stats count(*) as n by a, time(1h) | sort n | limit 3 | stats max(n) by time(1d)', true],
   ])('%s', (query, expected) => expect(dropsGroups(query)).toBe(expected))
 })
 

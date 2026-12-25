@@ -579,9 +579,20 @@ public static partial class PanelData
     [GeneratedRegex(@"^\s*([\p{L}_]+)")]
     private static partial Regex StagePattern();
 
-    /// <summary>Whether the query has <c>order by</c> (a piped one, a <c>sort</c> stage).</summary>
-    public static bool HasOrderBy(string query) =>
-        IsPiped(query) ? Stages(query).Contains("sort") : OrderByPattern().IsMatch(Unquoted(query));
+    /// <summary>
+    /// Whether the query has <c>order by</c> (a piped one, a <c>sort</c> stage after its last <c>stats</c>: a sort before a
+    /// later <c>stats</c> orders only the rows that one reads).
+    /// </summary>
+    public static bool HasOrderBy(string query)
+    {
+        if (IsPiped(query))
+        {
+            var stages = Stages(query);
+            return stages.Skip(stages.LastIndexOf("stats") + 1).Contains("sort");
+        }
+
+        return OrderByPattern().IsMatch(Unquoted(query));
+    }
 
     [GeneratedRegex(@"(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])", RegexOptions.IgnoreCase)]
     private static partial Regex OrderByPattern();

@@ -111,7 +111,7 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/users` | Admin | List users: `[{ id, userName, role, disabled, sso, ldap, windows }]` (`sso`: signs in with OIDC or SAML; `ldap`: with a directory account; `windows`: with Windows integrated sign-in) |
+| `GET` | `/api/users` | Admin | List users: `[{ id, userName, role, disabled, sso, ldap, windows, groups, groupsUpdatedAt, groupsProvider }]` (`sso`: signs in with OIDC or SAML; `ldap`: with a directory account; `windows`: with Windows integrated sign-in; `groups`: the groups their last such sign-in recorded, `groupsProvider` (`OIDC`, `SAML`, `LDAP`, `Windows`) at `groupsUpdatedAt`, null if none has since TellTail recorded groups; see [access policies](/operations/access-policies#groups)) |
 | `POST` | `/api/users` | Admin | `{ userName, password, role }`; user names up to 256 characters; `403` with an access token |
 | `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }`; disabling also revokes the user's access tokens; `403` with an access token for enabling a user or raising a role (demoting and disabling work) |
 | `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens; `403` with an access token; `409` for a user linked to the directory while LDAP is on |
@@ -130,9 +130,9 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/access-policies` | Admin | List policies: `[{ id, name, description, filter, hiddenAttributes, roles, userIds, apiKeyIds, createdAt, updatedAt, version, problem }]` (`problem`: why it can't be applied, its callers then reading nothing; null when it can) |
+| `GET` | `/api/access-policies` | Admin | List policies: `[{ id, name, description, filter, hiddenAttributes, roles, groups, userIds, apiKeyIds, createdAt, updatedAt, version, problem }]` (`problem`: why it can't be applied, its callers then reading nothing; null when it can) |
 | `GET` | `/api/access-policies/{id}` | Admin | One policy |
-| `POST` | `/api/access-policies` | Admin | `{ name, description?, filter?, hiddenAttributes?, roles?, userIds?, apiKeyIds? }` → `201` with the policy. `filter` is a TQL filter that must suit events and spans; `hiddenAttributes` are names as TQL writes them (`Email`, `` `user.email` ``, `@Resource.host.name`); `roles` are `Viewer` and `Editor`; `apiKeyIds` are keys that aren't public |
+| `POST` | `/api/access-policies` | Admin | `{ name, description?, filter?, hiddenAttributes?, roles?, groups?, userIds?, apiKeyIds? }` → `201` with the policy. `filter` is a TQL filter that must suit events and spans; `hiddenAttributes` are names as TQL writes them (`Email`, `` `user.email` ``, `@Resource.host.name`); `roles` are `Viewer` and `Editor`; `groups` are up to 100 [single sign-on and directory groups](/operations/access-policies#groups) of 1–512 characters (trimmed, each once; a SID, DN, group name or claim value, not a `DOMAIN\Group` name), not checked to exist; `apiKeyIds` are keys that aren't public |
 | `PUT` | `/api/access-policies/{id}` | Admin | The same fields, replacing what it had, and `version?` (the one read): `409` when it changed since (or another policy has the name) |
 | `DELETE` | `/api/access-policies/{id}` | Admin | Delete a policy: its callers read without it at once |
 

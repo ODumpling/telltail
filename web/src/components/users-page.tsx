@@ -22,6 +22,7 @@ import {
   type Role,
   type User,
 } from '@/lib/api'
+import { formatDateTime } from '@/lib/format'
 import { useMounted } from '@/lib/use-mounted'
 
 const selectClass =
@@ -547,6 +548,7 @@ function UserRow({
             LDAP
           </Badge>
         )}
+        <UserGroups user={user} />
       </TableCell>
       <TableCell>
         {self ? (
@@ -616,5 +618,36 @@ function UserRow({
         )}
       </TableCell>
     </TableRow>
+  )
+}
+
+/**
+ * The groups a user's last single sign-on or directory sign-in recorded (access policies listing groups match them), and
+ * as of when; for a user with such a sign-in whose groups weren't recorded yet, that they will be at the next one.
+ */
+function UserGroups({ user }: { user: User }) {
+  const groups = user.groups ?? []
+  if (!user.groupsUpdatedAt) {
+    return user.sso || user.ldap || user.windows ? (
+      <p className="mt-1 text-xs font-normal text-muted-foreground">Groups: recorded at their next sign-in</p>
+    ) : null
+  }
+
+  const asOf = `as of ${formatDateTime(user.groupsUpdatedAt)}${user.groupsProvider ? ` (${user.groupsProvider})` : ''}`
+  if (groups.length === 0) {
+    return <p className="mt-1 text-xs font-normal text-muted-foreground">No groups, {asOf}</p>
+  }
+
+  return (
+    <details className="mt-1 text-xs font-normal text-muted-foreground">
+      <summary className="cursor-pointer">
+        {groups.length === 1 ? '1 group' : `${groups.length} groups`}, {asOf}
+      </summary>
+      <ul aria-label={`Groups of ${user.userName}`} className="mt-1 flex max-h-40 max-w-md flex-col gap-0.5 overflow-y-auto font-mono break-all">
+        {groups.map((group) => (
+          <li key={group}>{group}</li>
+        ))}
+      </ul>
+    </details>
   )
 }
