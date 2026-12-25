@@ -188,7 +188,7 @@ show tokens.
 
 ## Templates
 
-[Config as code](/features/templates): export signals, dashboards, notification channels, alert rules and rollups as JSON
+[Config as code](/features/templates): export signals, dashboards, notification channels, alert rules, rollups and scheduled reports as JSON
 templates (no secrets, references by name), keep them in git, and import them into any server. Both need the Editor
 role.
 
@@ -200,13 +200,13 @@ telltail templates import templates                  # create or update each obj
 ```
 
 - `export` writes a bundle to standard output, to a file (`--file`, `-f`) or, with `--dir` (`-d`), one file per object
-  under `signals/`, `dashboards/`, `channels/`, `alerts/` and `rollups/`. `--dir` also removes `*.json` files left in those folders
+  under `signals/`, `dashboards/`, `channels/`, `alerts/`, `rollups/` and `reports/`. `--dir` also removes `*.json` files left in those folders
   by an earlier export (objects since deleted or renamed), so the directory mirrors the server. `--kind` (repeatable)
-  exports only `signals`, `dashboards`, `channels`, `alerts` or `rollups`.
+  exports only `signals`, `dashboards`, `channels`, `alerts`, `rollups` or `reports`.
 - `import` takes files, directories (every `*.json` under them) and `-` for standard input, checks them before sending
   anything (errors name the file and path), and imports them all at once. It prints a table of what it did or would do
   (`create`, `update`, `unchanged`, `skip` or `invalid`, with the changed fields), then the warnings (a channel that
-  needs its secret entered) and errors, and a line with the counts; `--output json` prints the server's result.
+  needs its secret entered, a report's `owner` that was ignored) and errors, and a line with the counts; `--output json` prints the server's result.
   `--dry-run` saves nothing; `--create-only` leaves objects that exist alone. If any object is invalid, nothing is
   saved and the exit code is 5.
 

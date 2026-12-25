@@ -5,8 +5,8 @@ namespace TellTail.Server;
 
 /// <summary>
 /// Config as code: <c>/api/templates</c>. Editors export signals, dashboards, notification channels, alert rules and
-/// rollups as a template bundle (no secrets, references by name), and import templates: create or update by name,
-/// all or nothing, with a dry run that shows the plan. Startup apply: <see cref="TemplateStartup"/>.
+/// rollups and scheduled reports as a template bundle (no secrets, references by name), and import templates: create
+/// or update by name, all or nothing, with a dry run that shows the plan. Startup apply: <see cref="TemplateStartup"/>.
 /// </summary>
 public static class TemplateEndpoints
 {
@@ -36,15 +36,15 @@ public static class TemplateEndpoints
 
     /// <summary>
     /// A bundle of <c>kinds</c> (comma-separated <c>signals</c>, <c>dashboards</c>, <c>channels</c>, <c>alerts</c>,
-    /// <c>rollups</c>; default all), sorted by name. 409 if two objects of a kind share a name (an import
-    /// couldn't tell them apart).
+    /// <c>rollups</c>, <c>reports</c>; default all), sorted by name. 409 if two objects of a kind share a name (an
+    /// import couldn't tell them apart).
     /// </summary>
     private static async Task<IResult> Export(string? kinds, TemplateService templates, AlertAccess alerts, CancellationToken cancellationToken)
     {
         if (ParseKinds(kinds) is not { } parsed)
         {
             return TypedResults.ValidationProblem(
-                new Dictionary<string, string[]> { ["kinds"] = ["List signals, dashboards, channels, alerts or rollups, comma-separated."] },
+                new Dictionary<string, string[]> { ["kinds"] = ["List signals, dashboards, channels, alerts, rollups or reports, comma-separated."] },
                 title: "Invalid export");
         }
 
@@ -63,7 +63,8 @@ public static class TemplateEndpoints
     /// <summary>
     /// Imports the body: one template document (a bundle or a single object) or a JSON array of them. 400 if the body
     /// isn't valid templates (errors by document and path); else the plan (<c>dryRun=true</c>) or the outcome (200), or
-    /// 422 with it if any object is invalid (nothing is saved). <c>createOnly=true</c> skips objects that exist.
+    /// 422 with it if any object is invalid (nothing is saved). <c>createOnly=true</c> skips objects that exist. The
+    /// reports it creates or updates read as the caller, as a save makes them.
     /// </summary>
     private static async Task<IResult> Import(
         HttpRequest request, bool? dryRun, bool? createOnly, TemplateService templates, AlertAccess alerts, CancellationToken cancellationToken)
@@ -92,7 +93,9 @@ public static class TemplateEndpoints
         }
 
         var result = await templates.ImportAsync(
-            bundle, new TemplateImportOptions(DryRun: dryRun ?? false, CreateOnly: createOnly ?? false, Alerts: alerts), cancellationToken);
+            bundle,
+            new TemplateImportOptions(DryRun: dryRun ?? false, CreateOnly: createOnly ?? false, Alerts: alerts, Owner: ReportEndpoints.Owner(request.HttpContext.User)),
+            cancellationToken);
         return result.Valid ? TypedResults.Ok(result) : TypedResults.UnprocessableEntity(result);
     }
 
@@ -147,6 +150,9 @@ public static class TemplateEndpoints
                     break;
                 case "rollups":
                     kinds |= TemplateKinds.Rollups;
+                    break;
+                case "reports":
+                    kinds |= TemplateKinds.Reports;
                     break;
                 default:
                     return null;

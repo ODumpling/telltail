@@ -133,7 +133,7 @@ public sealed partial class ReportRunner(
         if (report.OwnerId is null)
         {
             return auth.Value.Enabled
-                ? (null, "It was saved while sign-in was off, so it has no owner to read as: save it to make yourself its owner.")
+                ? (null, "It has no owner to read as (it was saved while sign-in was off, or applied from a template without one): save it to make yourself its owner.")
                 : (new ReportReader(null, null, AccessScope.Unrestricted), null);
         }
 

@@ -38,7 +38,7 @@ The cluster's leader looks for reports that are due every 15 seconds (`Reports:T
 
 ## Who a report reads as
 
-A report's queries read as its **owner**: the Editor or Admin who last saved it (the server itself while sign-in is off; once it is turned on, such a report fails until an Editor saves it). If the owner is deleted, disabled or no longer an Editor (also while a run is being made), the report fails (*It reads as …, who is disabled*) until an Editor saves it, which makes them its owner. A preview reads as whoever asks for it.
+A report's queries read as its **owner**: the Editor or Admin who last saved it (the server itself while sign-in is off; once it is turned on, such a report fails until an Editor saves it). A report a [startup apply](/features/templates#scheduled-reports) creates without an owner it can find has none either: it fails until an Editor saves it, and the **Reports** page marks it **Needs owner**. If the owner is deleted, disabled or no longer an Editor (also while a run is being made), the report fails (*It reads as …, who is disabled*) until an Editor saves it, which makes them its owner. A preview reads as whoever asks for it.
 
 It reads through its owner's [access policies](/operations/access-policies#scheduled-reports) as they are at each run: the attachment holds only the events, and the attributes of them, that its owner may read then. A panel that reads what they may not is left out, saying why; a query that does fails the report. Everyone the report goes to gets what its owner may read, whatever they may read themselves.
 
@@ -68,7 +68,7 @@ Aggregate queries, of dashboards too, read [rollups](/features/rollups) where on
 
 ## API and CLI
 
-Reports are under [`/api/reports`](/reference/api#scheduled-reports). The [CLI](/guide/cli) has `telltail reports` (`list`, `get`, `create`, `update`, `delete`, `send`). Reports aren't part of [config as code](/features/templates) yet.
+Reports are under [`/api/reports`](/reference/api#scheduled-reports). The [CLI](/guide/cli) has `telltail reports` (`list`, `get`, `create`, `update`, `delete`, `send`). Reports are part of [config as code](/features/templates#scheduled-reports): exported and imported as templates, with their dashboard, signals and channels by name.
 
 ## Configuration
 
