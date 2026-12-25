@@ -95,6 +95,14 @@ public sealed class ClickHouseOptions
             yield return $"{SectionName}:{nameof(QuerySettings)}: '{name}' isn't a ClickHouse setting name (letters, digits and _).";
         }
 
+        // The HTTP interface reads these as the request's own parameters, not settings: a database here could point every
+        // read (a tenant's too) somewhere other than the connection string's, a param_ one collide with a bound value.
+        foreach (var name in QuerySettings.Keys.Where(n => RequestParameters.Contains(n, StringComparer.OrdinalIgnoreCase)
+            || n.StartsWith("param_", StringComparison.OrdinalIgnoreCase)))
+        {
+            yield return $"{SectionName}:{nameof(QuerySettings)}: {name.ToLowerInvariant()} is a parameter of ClickHouse's HTTP interface, not a setting; the connection string has the database and the user.";
+        }
+
         // A limit that breaks off (break: returns what it has read so far; any: aggregates only the keys it has) instead
         // of failing, or a cap on every read's rows, would cut results short without a word: searches, aggregates and
         // alert rules alike.
@@ -124,4 +132,14 @@ public sealed class ClickHouseOptions
 
     /// <summary>Settings that filter every read's rows (refused: results would be short without a word).</summary>
     internal static readonly string[] RowFilters = ["additional_table_filters", "additional_result_filter"];
+
+    /// <summary>
+    /// The HTTP interface's own request parameters (refused: they aren't settings; <c>param_*</c> too). <c>quota_key</c>
+    /// is left: keying a quota is what an operator would send it for.
+    /// </summary>
+    internal static readonly string[] RequestParameters =
+    [
+        "database", "user", "password", "role", "query", "query_id", "session_id", "session_timeout", "session_check",
+        "default_format", "compress", "decompress", "buffer_size", "wait_end_of_query",
+    ];
 }

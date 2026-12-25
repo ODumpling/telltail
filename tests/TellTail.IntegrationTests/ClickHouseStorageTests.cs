@@ -388,6 +388,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
             {
                 ["MAX_THREADS"] = "3", ["max_execution_time"] = "120", ["max_query_size"] = "1000", ["max_memory_usage"] = "3000000000",
                 ["SQL_TenantId"] = "acme", // a user-defined setting (this server's prefix), case kept
+                ["additional_table_filters"] = "{}", // empty: filters nothing, so the startup check lets it be
             },
         };
         using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
@@ -572,7 +573,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
             {
                 ["max_threads"] = "4", ["timeout_overflow_mode"] = "Break", ["group_by_overflow_mode"] = "any", ["read_overflow_mode"] = "throw",
                 ["LIMIT"] = "100", ["max threads"] = "4", ["timeout_overflow_mode_leaf"] = "break", ["additional_result_filter"] = "level != 'Debug'",
-                ["additional_table_filters"] = "{}",
+                ["additional_table_filters"] = "{}", ["DATABASE"] = "other", ["param_from"] = "1", ["quota_key"] = "acme",
             },
         };
 
@@ -586,6 +587,9 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.DoesNotContain(problems, p => p.Contains("additional_table_filters", StringComparison.Ordinal));
         Assert.DoesNotContain(problems, p => p.Contains("read_overflow_mode", StringComparison.Ordinal) || p.Contains("max_threads", StringComparison.Ordinal));
         Assert.Contains(problems, p => p.Contains("'max threads'", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains(": database is a parameter of ClickHouse's HTTP interface", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains(": param_from is a parameter", StringComparison.Ordinal));
+        Assert.DoesNotContain(problems, p => p.Contains("quota_key", StringComparison.Ordinal));
     }
 
     [Theory]

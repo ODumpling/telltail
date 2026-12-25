@@ -144,7 +144,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             // error, as ClickHouseOptions.Validate refuses for the ones named outright.
             cutting = await ReadAsync(
                 "SELECT name, value FROM system.settings WHERE ((endsWith(name, '_overflow_mode') OR endsWith(name, '_overflow_mode_leaf')) AND value != 'throw') "
-                + "OR (name IN ('limit', 'offset') AND value != '0') OR (name IN ('additional_table_filters', 'additional_result_filter') AND changed) ORDER BY name",
+                + "OR (name IN ('limit', 'offset') AND value != '0') OR (name IN ('additional_table_filters', 'additional_result_filter') AND trim(value) NOT IN ('', '{}', '[]')) ORDER BY name",
                 null,
                 async reader =>
                 {
@@ -180,7 +180,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         if (cutting.Count > 0)
         {
             throw new InvalidOperationException(
-                $"Reads under {settings} would stop short without an error ({string.Join(", ", cutting)}, from a profile or the user's settings): leave overflow modes at throw, limit and offset at 0, and additional_table_filters and additional_result_filter unset.");
+                $"Reads under {settings} would stop short without an error ({string.Join(", ", cutting)}, from a profile or the user's settings): leave overflow modes at throw, limit and offset at 0, and additional_table_filters and additional_result_filter unset or empty.");
         }
     }
 
