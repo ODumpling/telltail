@@ -164,6 +164,28 @@ describe('Reports', () => {
     expect(within(other).getByRole('link', { name: 'Open what Hourly errors sends' })).toHaveAttribute('href', expect.stringContaining('/events?'))
   })
 
+  it('marks a report without an owner as needing one while sign-in is on', async () => {
+    stub({ reports: [{ ...daily, ownerName: null }, errorsCsv] })
+
+    renderApp('/reports')
+
+    const row = (await screen.findByRole('cell', { name: /^Daily ops/ })).closest('tr')!
+    expect(within(row).getByText('Needs owner')).toBeInTheDocument()
+    expect(row).not.toHaveTextContent('Reads as')
+    const other = screen.getByRole('cell', { name: /^Hourly errors/ }).closest('tr')!
+    expect(within(other).queryByText('Needs owner')).not.toBeInTheDocument()
+    expect(other).toHaveTextContent('Reads as admin')
+  })
+
+  it('doesn’t mark reports without an owner while sign-in is off: they read as the server', async () => {
+    stub({ reports: [{ ...daily, ownerName: null }], auth: () => Response.json({ enabled: false, setupRequired: false, user: null }) })
+
+    renderApp('/reports')
+
+    const row = (await screen.findByRole('cell', { name: /^Daily ops/ })).closest('tr')!
+    expect(within(row).queryByText('Needs owner')).not.toBeInTheDocument()
+  })
+
   it('opens a metric query’s report on Metrics', async () => {
     const query = 'metric rate(http.server.requests) group by time(1m)'
     stub({ reports: [{ ...errorsCsv, query, signals: [] }] })

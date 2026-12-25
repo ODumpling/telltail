@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using TellTail.Core;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Data;
@@ -357,11 +358,18 @@ internal sealed partial class TenantSupervisor(
         }
     }
 
+    /// <summary>
+    /// What super-admins are told of a failure: a <see cref="TenantStorageException"/>'s own words (it names what is missing;
+    /// its inner exception is for the log), else the cause's.
+    /// </summary>
+    private string Shown(Exception exception) =>
+        services.GetRequiredService<FailureText>().Of(exception is TenantStorageException ? exception : exception.GetBaseException());
+
     private void Failed(Slot slot, Exception exception)
     {
         var wait = TimeSpan.FromTicks(Math.Min(LastRetry.Ticks, FirstRetry.Ticks << Math.Min(slot.Failures, 10)));
         slot.Failures++;
-        slot.Error = exception.GetBaseException().Message;
+        slot.Error = Shown(exception);
         slot.NextAttemptAt = time.GetUtcNow() + wait;
         slot.Status = TenantStatus.Failed;
         LogStartFailed(exception, slot.Tenant.Slug, wait);
@@ -375,6 +383,7 @@ internal sealed partial class TenantSupervisor(
         {
             var stores = storage.Of(slot.Tenant);
             await storage.CheckAsync(stores, cancellationToken);
+            await storage.EnsureUsersAsync(stores, cancellationToken);
             TenantApp app;
             try
             {
@@ -553,7 +562,7 @@ internal sealed partial class TenantSupervisor(
                 return (slot.Tenant, null, null);
             }
 
-            return (null, new(StatusCodes.Status500InternalServerError, $"The tenant {slug} couldn't be created", ex.GetBaseException().Message), null);
+            return (null, new(StatusCodes.Status500InternalServerError, $"The tenant {slug} couldn't be created", Shown(ex)), null);
         }
 
         await UndoAsync(slot, stores);
@@ -825,7 +834,7 @@ internal sealed partial class TenantSupervisor(
             LogDeleteFailed(ex, tenant.Slug);
             return new(
                 StatusCodes.Status500InternalServerError, $"The data of {tenant.Slug} couldn't all be removed",
-                $"{ex.GetBaseException().Message} The tenant is no longer served; delete it again to finish.");
+                $"{Shown(ex)} The tenant is no longer served; delete it again to finish.");
         }
 
         await registry.RemoveAsync(tenant.Id, CancellationToken.None);

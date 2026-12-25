@@ -236,7 +236,7 @@ public static class MigrateCommand
             // One tenant's unreadable folder doesn't stop the others (--all-tenants).
             try
             {
-                stores = storage.Of(tenant);
+                stores = storage.AsServer(tenant);
                 if (TenantStorage.OwnerOfFolder(stores.DataPath) != tenant.Id.ToString("N", System.Globalization.CultureInfo.InvariantCulture))
                 {
                     failed = new($"Its folder {stores.DataPath} isn't there, or isn't marked as its own ({TenantStorage.OwnerFileName}).", Final: true);

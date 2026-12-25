@@ -132,6 +132,30 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
     }
 
     [Fact]
+    public async Task With_database_users_a_moved_tenant_opens_its_databases_as_its_own_user()
+    {
+        await MakeAsync("acme");
+        var after = After();
+        after["Tenants:DatabaseUsers:Enabled"] = "true";
+        after["Tenants:DatabaseUsers:Secret"] = "the tenants' database users' secret, for the moves' tests";
+        Assert.Equal(0, (await Migrate(after, "registry", "--to", "postgres")).ExitCode);
+
+        // Copied in as the server's user; handed to its own users when it starts.
+        foreach (var (what, to) in new[] { ("events", "clickhouse"), ("metadata", "postgres") })
+        {
+            var (exitCode, output) = await Migrate(after, what, "--to", to, "--tenant", "acme");
+            Assert.True(exitCode == 0, output);
+        }
+
+        await using var server = TellTailFactory.WithDataPath(_data, after);
+        await server.SuperAdminAsync();
+        await AssertServedAsync(server, "acme");
+        var stores = server.Services.GetRequiredService<TenantStorage>().Of((await server.Services.GetRequiredService<TenantRegistry>().FindAsync("acme", Ct))!);
+        Assert.Equal(stores.Tenant.DatabaseName, new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(stores.ClickHouse!).Username);
+        Assert.Equal(stores.Tenant.DatabaseName, new NpgsqlConnectionStringBuilder(stores.Postgres).Username);
+    }
+
+    [Fact]
     public async Task A_run_cut_off_before_the_registry_recorded_it_is_done_again()
     {
         await MakeAsync("acme");

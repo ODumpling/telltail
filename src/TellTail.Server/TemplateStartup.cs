@@ -10,9 +10,9 @@ namespace TellTail.Server;
 
 /// <summary>
 /// <c>Templates:*</c>: applying a template directory (the layout <c>telltail templates export --dir</c> writes, bundles,
-/// or both) when the server starts, so an environment's signals, dashboards, channels, alert rules and rollups come from
-/// files. Unless <see cref="CreateOnly"/>, the directory manages the rollups it declares: those it no longer declares are
-/// deleted (<see cref="TemplateImportOptions.Manage"/>).
+/// or both) when the server starts, so an environment's signals, dashboards, channels, alert rules, rollups and reports
+/// come from files. Unless <see cref="CreateOnly"/>, the directory manages the rollups it declares: those it no longer
+/// declares are deleted (<see cref="TemplateImportOptions.Manage"/>).
 /// </summary>
 public sealed class TemplateOptions
 {
@@ -169,7 +169,9 @@ public sealed partial class TemplateStartup(
 
         var service = scope.ServiceProvider.GetRequiredService<TemplateService>();
         var result = await service.ImportAsync(
-            bundle, new TemplateImportOptions(CreateOnly: settings.CreateOnly, Actor: Actor, Source: directory, Manage: manage), cancellationToken);
+            bundle,
+            new TemplateImportOptions(CreateOnly: settings.CreateOnly, Actor: Actor, Source: directory, Manage: manage, OwnersFromTemplate: true),
+            cancellationToken);
         if (!result.Valid)
         {
             foreach (var item in result.Items.Where(i => i.Errors.Count > 0))

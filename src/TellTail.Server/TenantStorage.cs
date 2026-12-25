@@ -30,7 +30,7 @@ internal sealed class TenantStorageException(string message, Exception? inner = 
 /// with it; a store that is missing, or marked as another's, is never opened, created again or removed. One that isn't
 /// marked is removed only if there is nothing in it: a creation or removal was cut off before, or after, its marker.
 /// </summary>
-internal sealed class TenantStorage
+internal sealed partial class TenantStorage
 {
     public const string FolderName = "tenants";
     public const string OwnerFileName = "tenant.json";
@@ -52,6 +52,7 @@ internal sealed class TenantStorage
 
     private readonly string? _clickHouse;
     private readonly string? _postgres;
+    private readonly TenantDatabaseUserOptions _users;
 
     /// <param name="configuration">The process's: tenants' stores are where its own are configured to be.</param>
     /// <param name="dataPath">The process's data folder.</param>
@@ -73,6 +74,7 @@ internal sealed class TenantStorage
         var metadata = configuration.GetSection(MetadataOptions.SectionName).Get<MetadataOptions>() ?? new();
         _postgres = metadata.IsPostgres ? metadata.ConnectionString : null;
         MetadataProvider = metadata.IsPostgres ? PostgresProvider : SqliteProvider;
+        _users = TenantOptions.From(configuration).DatabaseUsers;
     }
 
     /// <summary>The process's data folder.</summary>
@@ -95,19 +97,37 @@ internal sealed class TenantStorage
     /// <summary>The default tenant's ClickHouse database; null with embedded storage.</summary>
     public string? ClickHouse => _clickHouse;
 
+    /// <summary>Where the tenant's stores are; its databases opened as its own users, with <see cref="TenantDatabaseUserOptions.Enabled"/>.</summary>
     public TenantStores Of(Tenant tenant) => new(
         tenant,
         Path.Combine(Root, tenant.StorageName),
-        _clickHouse is null ? null : ClickHouseDatabase(tenant.DatabaseName),
-        _postgres is null ? null : PostgresDatabase(tenant.DatabaseName));
+        _clickHouse is null ? null : ClickHouseDatabase(tenant.DatabaseName, _users.Enabled ? UserOf(tenant, ClickHousePurpose) : null),
+        _postgres is null ? null : PostgresDatabase(tenant.DatabaseName, _users.Enabled ? UserOf(tenant, PostgresPurpose) : null));
 
-    private string ClickHouseDatabase(string database) => new ClickHouseConnectionStringBuilder(_clickHouse) { Database = database }.ConnectionString;
+    private string ClickHouseDatabase(string database, DatabaseUser? user = null)
+    {
+        var builder = new ClickHouseConnectionStringBuilder(_clickHouse) { Database = database };
+        if (user is not null)
+        {
+            builder.Username = user.Name;
+            builder.Password = user.Password;
+        }
 
-    private string PostgresDatabase(string database)
+        return builder.ConnectionString;
+    }
+
+    private string PostgresDatabase(string database, DatabaseUser? user = null)
     {
         var builder = new NpgsqlConnectionStringBuilder(_postgres) { Database = database };
         builder.MaxPoolSize = Math.Min(builder.MaxPoolSize, MaxPoolSize);
         builder.MinPoolSize = Math.Min(builder.MinPoolSize, builder.MaxPoolSize);
+        if (user is not null)
+        {
+            builder.Username = user.Name;
+            builder.Password = user.Password;
+            builder.Passfile = null;
+        }
+
         return builder.ConnectionString;
     }
 
@@ -130,6 +150,8 @@ internal sealed class TenantStorage
         {
             await CreateClickHouseAsync(stores.Tenant, cancellationToken);
         }
+
+        await EnsureUsersAsync(stores, cancellationToken);
     }
 
     /// <summary>
@@ -274,6 +296,12 @@ internal sealed class TenantStorage
             await client.ExecuteNonQueryAsync($"DROP DATABASE IF EXISTS {tenant.DatabaseName} SYNC", null, settings, cancellationToken);
         }
 
+        // Also of one that is gone already (a removal cut off before), and with the setting off now.
+        if (stores.ClickHouse is not null)
+        {
+            await DropClickHouseUserAsync(tenant, cancellationToken);
+        }
+
         if (stores.Postgres is not null && await OwnerOfPostgresAsync(tenant.DatabaseName, cancellationToken) is { Exists: true } metadata)
         {
             if (metadata.Owner is not null || await HasTablesAsync(tenant.DatabaseName, cancellationToken))
@@ -283,6 +311,11 @@ internal sealed class TenantStorage
 
             // Another node may still be closing its connections.
             await ExecutePostgresAsync($"DROP DATABASE IF EXISTS {tenant.DatabaseName} WITH (FORCE)", cancellationToken);
+        }
+
+        if (stores.Postgres is not null)
+        {
+            await DropPostgresUserAsync(tenant, cancellationToken);
         }
 
         DropFolder(stores);
@@ -457,6 +490,18 @@ internal sealed class TenantStorage
 
     // Moving a tenant's data to where the server keeps it now (MigrateCommand): its database there is made and marked, or,
     // made by a run that was cut off, taken up again. Each returns whether it was there already, as this tenant's.
+
+    /// <summary>
+    /// The tenant's stores opened as the server's own user, whatever <see cref="TenantDatabaseUserOptions.Enabled"/> says: what
+    /// moves its data in (MigrateCommand) needs more than its user may (the copy's checks read <c>system.processes</c>), and
+    /// what that makes is handed to its user when it starts (<see cref="EnsureUsersAsync"/>), as for a tenant made before
+    /// the setting was on.
+    /// </summary>
+    public TenantStores AsServer(Tenant tenant) => new(
+        tenant,
+        Path.Combine(Root, tenant.StorageName),
+        _clickHouse is null ? null : ClickHouseDatabase(tenant.DatabaseName),
+        _postgres is null ? null : PostgresDatabase(tenant.DatabaseName));
 
     public async Task<bool> PreparePostgresAsync(Tenant tenant, CancellationToken cancellationToken)
     {
