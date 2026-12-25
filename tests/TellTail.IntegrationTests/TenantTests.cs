@@ -672,7 +672,8 @@ public sealed class TenantTests : IDisposable
         var storage = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(settings!).Build(), _data);
         var registry = new TenantRegistry(storage, TimeProvider.System);
         var refused = await Assert.ThrowsAsync<TenantStorageException>(() => registry.InitializeAsync(Ct));
-        Assert.Contains("There is 1 tenant with metadata in SQLite", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("There is 1 tenant in the registry in SQLite", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("TellTail.Server migrate registry --to postgres", refused.Message, StringComparison.Ordinal);
         Assert.Contains("set Metadata:Provider back to Sqlite", refused.Message, StringComparison.Ordinal);
 
         // Told to go on without them, it does.

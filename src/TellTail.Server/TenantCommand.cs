@@ -535,14 +535,25 @@ public static class TenantCommand
     /// one, to be the only one, can't share. On Windows the folder couldn't be moved then; on Linux it could, with the server
     /// still writing to it.
     /// </summary>
-    private static bool InUse(string database)
+    internal static bool InUse(string database)
     {
-        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ToString());
-        connection.Open();
-        using var command = connection.CreateCommand();
-        command.CommandTimeout = 2;
+        using var connection = OpenExclusive(database);
+        return connection is null;
+    }
+
+    /// <summary>
+    /// A connection to the SQLite database that is the only one until it is closed (unpooled): in exclusive locking mode it
+    /// never lets go of the lock its first write takes, so nothing else writes meanwhile. Null when something has it open.
+    /// </summary>
+    internal static SqliteConnection? OpenExclusive(string database)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ToString());
         try
         {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandTimeout = 2;
+
             // One by one: of several at once, only the first one with a result is sure to run.
             foreach (var sql in new[] { "PRAGMA locking_mode = EXCLUSIVE", "BEGIN IMMEDIATE", "ROLLBACK" })
             {
@@ -550,11 +561,17 @@ public static class TenantCommand
                 command.ExecuteNonQuery();
             }
 
-            return false;
+            return connection;
         }
         catch (SqliteException e) when (e.SqliteErrorCode is 5 or 6) // BUSY, LOCKED
         {
-            return true;
+            connection.Dispose();
+            return null;
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
         }
     }
 
@@ -564,7 +581,8 @@ public static class TenantCommand
         return path.Equals(folder, comparison) || path.StartsWith(folder + Path.DirectorySeparatorChar, comparison);
     }
 
-    private static Task AuditAsync(TenantRegistry registry, string action, AuditTarget target, string? details, CancellationToken cancellationToken) =>
+    internal static Task AuditAsync(
+        TenantRegistry registry, string action, AuditTarget target, string? details, CancellationToken cancellationToken, AuditOutcome outcome = AuditOutcome.Success) =>
         registry.AppendAsync(
             new AuditEntry
             {
@@ -575,7 +593,7 @@ public static class TenantCommand
                 TargetType = target.Type,
                 TargetId = target.Id,
                 TargetName = target.Name,
-                Outcome = AuditOutcome.Success,
+                Outcome = outcome,
                 Details = details,
             },
             cancellationToken);
