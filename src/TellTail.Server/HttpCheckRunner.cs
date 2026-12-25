@@ -362,8 +362,12 @@ public sealed partial class HttpCheckRunner(
                 case EnqueueResult.Accepted:
                     await committed.WaitAsync(cancellationToken);
                     return;
-                case EnqueueResult.Full or EnqueueResult.Throttled when attempt < 5:
+                case EnqueueResult.Full when attempt < 5:
                     await Task.Delay(retryAfter, time, cancellationToken);
+                    break;
+                case EnqueueResult.Throttled when attempt < 5:
+                    // As long as the allowance takes to come back (up to a minute after a large batch), not the queue's poll.
+                    await Task.Delay(queue.Records?.RetryAfter() ?? retryAfter, time, cancellationToken);
                     break;
                 default:
                     LogNotStored(check.Name);

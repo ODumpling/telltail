@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ClickHouse.Driver;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
@@ -50,6 +51,7 @@ public static partial class QueryLimits
             var http = context.HttpContext;
             var timeout = http.RequestServices.GetRequiredService<IOptions<QueryLimitOptions>>().Value.Timeout;
             var gate = http.RequestServices.GetRequiredService<QueryGate>();
+            http.Items[StartedKey] = Stopwatch.GetTimestamp();
             try
             {
                 return await QueryTimeout.RunAsync(timeout, async token =>
@@ -107,6 +109,15 @@ public static partial class QueryLimits
 
     private const int MemoryLimitExceeded = 241;
 
+    private static readonly object StartedKey = new();
+
+    /// <summary>
+    /// When the request's <c>Query:Timeout</c> started (a <see cref="Stopwatch"/> timestamp): before any wait for a
+    /// <see cref="QueryGate"/> turn, so an endpoint that splits the timeout (<see cref="RateChangeGate"/>) counts that
+    /// wait too. Now, outside <see cref="WithQueryLimits"/>.
+    /// </summary>
+    public static long Started(HttpContext http) => http.Items.TryGetValue(StartedKey, out var started) && started is long at ? at : Stopwatch.GetTimestamp();
+
     private static IResult TooLarge(HttpContext http, string reason)
     {
         LogTooLarge(http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(QueryLimits)), http.Request.Path.Value, reason);
@@ -159,7 +170,7 @@ public static partial class QueryLimits
     [LoggerMessage(LogLevel.Information, "Query on {Path} refused: {Reason}")]
     private static partial void LogTooLarge(ILogger logger, string? path, string reason);
 
-    [LoggerMessage(LogLevel.Warning, "Query on {Path} refused: no turn came free in time ({MaxConcurrent} at once, Query:MaxConcurrent)")]
+    [LoggerMessage(LogLevel.Information, "Query on {Path} refused: no turn came free in time ({MaxConcurrent} at once, Query:MaxConcurrent)")]
     private static partial void LogBusy(ILogger logger, string? path, int maxConcurrent);
 }
 

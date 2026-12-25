@@ -409,7 +409,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
                 return traces;
             }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent, sortByBytes: TraceSpillBytes > 0);
         }
-        catch (ClickHouseServerException e) when (heavy && e.ErrorCode == MemoryLimitExceeded)
+        catch (ClickHouseServerException e) when (heavy && ServerErrorCode(e) == MemoryLimitExceeded)
         {
             // Analysing the filter alone can take most of a GiB (HeavyTraceFilterSql), and the candidates are every trace
             // with a span in range, whose ids ClickHouse holds in memory: a server with less to give a query refuses it,

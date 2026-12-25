@@ -451,6 +451,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         {
             var timedOut = await Assert.ThrowsAsync<QueryTimeoutException>(() => store.ReadAsync(sql, null, Drain, Ct));
             Assert.Equal(TimeSpan.FromSeconds(1), timedOut.Timeout);
+            Assert.Equal(TimeSpan.FromSeconds(1), store.QueryExecutionTimeLimit);
             Assert.Equal(159, ClickHouseEventStore.ServerErrorCode(Assert.IsType<ClickHouseServerException>(timedOut.InnerException)));
         }
 

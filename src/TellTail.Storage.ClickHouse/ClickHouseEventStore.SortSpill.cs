@@ -232,6 +232,7 @@ public sealed partial class ClickHouseEventStore
         var on = new HashSet<string>(StringComparer.Ordinal);
         long memory = 0;
         long serverMemory = 0;
+        TimeSpan? executionTime = null;
         string? unread = null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(ServerSpillingTimeout);
@@ -244,8 +245,9 @@ public sealed partial class ClickHouseEventStore
             parameters.AddParameter("tracker", AggregationMemoryTrackerSetting);
             parameters.AddParameter("memory", QueryMemorySetting);
             parameters.AddParameter("user_memory", UserMemorySetting);
+            parameters.AddParameter("execution_time", ExecutionTimeSetting);
             using var reader = await _client.ExecuteReaderAsync(
-                "SELECT name, value FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}, {memory:String}, {user_memory:String})",
+                "SELECT name, value FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}, {memory:String}, {user_memory:String}, {execution_time:String})",
                 parameters, new QueryOptions { CustomSettings = OperatorSettings() }, deadline.Token);
             while (await reader.ReadAsync(deadline.Token))
             {
@@ -253,6 +255,10 @@ public sealed partial class ClickHouseEventStore
                 if (name is QueryMemorySetting or UserMemorySetting)
                 {
                     memory = Lowest(memory, Bytes(value));
+                }
+                else if (name is ExecutionTimeSetting)
+                {
+                    executionTime = Seconds(value);
                 }
                 else if (value is "1" or "true")
                 {
@@ -285,7 +291,7 @@ public sealed partial class ClickHouseEventStore
             // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
             cancellationToken.ThrowIfCancellationRequested();
             on.Clear();
-            (memory, serverMemory) = (0, 0);
+            (memory, serverMemory, executionTime) = (0, 0, null);
             unread = deadline.IsCancellationRequested
                 ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
                 : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
@@ -294,8 +300,24 @@ public sealed partial class ClickHouseEventStore
         LimitByInOrder = on.Contains(LimitByInOrderSetting);
         SpillAggregationsByKeys = !on.Contains(AggregationMemoryTrackerSetting);
         (QueryMemoryLimit, ServerMemoryLimit) = (memory, serverMemory);
+        QueryExecutionTimeLimit = executionTime;
         ServerSpillingUnread = unread;
     }
+
+    internal const string ExecutionTimeSetting = "max_execution_time";
+
+    /// <summary>
+    /// The <c>max_execution_time</c> reads run under, as found when the store opened (from the user's profile, the
+    /// connection string or <see cref="ClickHouseOptions.QuerySettings"/>); null for none or unknown. For the message of
+    /// a read ClickHouse stops at it.
+    /// </summary>
+    internal TimeSpan? QueryExecutionTimeLimit { get; private set; }
+
+    // A seconds setting's value (a number, maybe with a fraction) as a limit: null for 0 (none) or not a number.
+    private static TimeSpan? Seconds(string value) =>
+        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) && seconds is > 0 and < 1e9
+            ? TimeSpan.FromSeconds(seconds)
+            : null;
 
     // A memory setting's value (bytes, a UInt64) as a cap: 0 (none) for 0, more than a long holds, or not a number of bytes.
     private static long Bytes(string value) =>

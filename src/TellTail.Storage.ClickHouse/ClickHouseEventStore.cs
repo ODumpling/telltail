@@ -117,8 +117,14 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         }
         catch (ClickHouseServerException e)
         {
+            // Blamed on the operator's settings when ClickHouse names one (or its value: a profile); otherwise it may be
+            // one of the store's own a constrained user can't change, which only shows now that a read is checked.
+            var message = e.Message.Split('\n')[0].Trim();
+            var named = _querySettings.Any(s => message.Contains(s.Key, StringComparison.OrdinalIgnoreCase)
+                || (s.Key == "profile" && message.Contains(s.Value, StringComparison.OrdinalIgnoreCase)));
+            var settings = $"{ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.QuerySettings)} ({string.Join(", ", _querySettings.Keys)})";
             throw new InvalidOperationException(
-                $"ClickHouse refused {ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.QuerySettings)} ({string.Join(", ", _querySettings.Keys)}): {e.Message.Split('\n')[0].Trim()}", e);
+                named ? $"ClickHouse refused {settings}: {message}" : $"ClickHouse refused a read under {settings} and the store's own settings: {message}", e);
         }
     }
 
@@ -620,7 +626,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         }
         catch (ClickHouseServerException e) when (ServerErrorCode(e) == TimeoutExceeded && !cancellationToken.IsCancellationRequested)
         {
-            throw new QueryTimeoutException(ExecutionTimeLimit() ?? _http.Timeout, e);
+            throw new QueryTimeoutException(QueryExecutionTimeLimit ?? OperatorExecutionTimeLimit() ?? _http.Timeout, e);
         }
     }
 
@@ -639,12 +645,9 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     [GeneratedRegex(@"Code: (\d+)\. DB::Exception")]
     private static partial Regex ErrorCodeInMessage();
 
-    /// <summary>The operator's <c>max_execution_time</c> (seconds), for the message of a read ClickHouse stopped at it.</summary>
-    private TimeSpan? ExecutionTimeLimit() =>
-        _querySettings.TryGetValue("max_execution_time", out var value)
-        && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) && seconds > 0
-            ? TimeSpan.FromSeconds(seconds)
-            : null;
+    /// <summary>The operator's <c>max_execution_time</c>, when the store's settings couldn't be read as it opened.</summary>
+    private TimeSpan? OperatorExecutionTimeLimit() =>
+        _querySettings.TryGetValue(ExecutionTimeSetting, out var value) ? Seconds(value) : null;
 
     // A filter at the length limit can name attributes hundreds of times (a = b or a = b or ..., a + a + ...), and
     // each one is a long JSON walk in SQL: about 1.8 MB of SQL at worst (a % a % ... = b), twice
