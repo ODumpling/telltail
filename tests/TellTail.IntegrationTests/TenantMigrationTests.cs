@@ -192,6 +192,33 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
     }
 
     [Fact]
+    public async Task A_move_whose_database_users_cant_be_made_is_recorded_and_says_whats_left()
+    {
+        await MakeAsync("acme");
+        var after = After(metadata: false);
+        after["Tenants:DatabaseUsers:Enabled"] = "true";
+        after["Tenants:DatabaseUsers:Secret"] = "too short";
+
+        var (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
+        Assert.True(exitCode == 1, output);
+        Assert.Contains("Moved, but its database users couldn't be made: Tenants:DatabaseUsers:Secret must be set", output, StringComparison.Ordinal);
+        Assert.Contains("Moved or there, with something left to do: acme.", output, StringComparison.Ordinal);
+
+        var storage = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), _data);
+        var registry = new TenantRegistry(storage, TimeProvider.System);
+        var tenant = (await registry.FindAsync("acme", Ct))!;
+        Assert.Equal("ClickHouse", tenant.StorageProvider);
+        Assert.False(File.Exists(EventMigrationState.PathIn(storage.AsServer(tenant).DataPath)));
+        var entry = Assert.Single(await registry.AuditAsync(null, 100, Ct), e => e.Action == TenantAuditActions.TenantMigrate);
+        Assert.Equal(AuditOutcome.Success, entry.Outcome);
+        Assert.Contains("; left to do: its database users couldn't be made", entry.Details, StringComparison.Ordinal);
+
+        // The server makes them as it starts it: a later run has nothing to do for it.
+        (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
+        Assert.True(exitCode == 0 && output.Contains("There already: acme.", StringComparison.Ordinal), output);
+    }
+
+    [Fact]
     public async Task A_run_cut_off_before_the_registry_recorded_it_is_done_again()
     {
         await MakeAsync("acme");

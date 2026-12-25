@@ -224,10 +224,16 @@ public static class MigrateCommand
 
             // What a run cut off after recording its move left. Only that: its database users are the server's to make, as it
             // starts it.
-            if (DeleteState(tenant, storage) is { } left)
+            var (deleted, left) = DeleteState(tenant, storage);
+            if (left is not null)
             {
                 await error.WriteLineAsync($"  But {left}");
                 return Moved.Unfinished;
+            }
+
+            if (deleted)
+            {
+                await (named ? error : output).WriteLineAsync("  What its move left (its state file) is deleted now.");
             }
 
             return Moved.AlreadyThere;
@@ -298,10 +304,13 @@ public static class MigrateCommand
                 : $"  Not moved: {failed.Why} Run the same command again once that is solved: it goes on from there.");
         }
 
+        // Recorded: what follows, before the audit entry, which says what is left of it.
+        var (moved, unfinished) = failure is null ? await FinishAsync(tenant, storage, registry) : (null, null);
         try
         {
             await TenantCommand.AuditAsync(
-                registry, TenantAuditActions.TenantMigrate, TenantConsole.TargetOf(tenant), $"{what} → {to}" + (failure is null ? "" : $": {failure}"), CancellationToken.None,
+                registry, TenantAuditActions.TenantMigrate, TenantConsole.TargetOf(tenant),
+                $"{what} → {to}" + (failure is null ? "" : $": {failure}") + (unfinished is null ? "" : $"; left to do: {unfinished}"), CancellationToken.None,
                 failure is null ? AuditOutcome.Success : AuditOutcome.Failure);
         }
         catch (Exception e)
@@ -314,7 +323,6 @@ public static class MigrateCommand
             return Moved.Failed;
         }
 
-        var (moved, unfinished) = await FinishAsync(tenant, storage, registry);
         if (unfinished is not null)
         {
             await error.WriteLineAsync($"  Moved, but {unfinished}");
@@ -355,7 +363,7 @@ public static class MigrateCommand
             return (null, null);
         }
 
-        if (DeleteState(now, storage) is { } left)
+        if (DeleteState(now, storage).Left is { } left)
         {
             return (now, left);
         }
@@ -379,13 +387,13 @@ public static class MigrateCommand
 
     /// <summary>
     /// Deletes what a recorded move of the tenant's events left in its folder: the move's state file, no longer read, which
-    /// holds the server's ClickHouse credentials. Returns what to do when that can't be done, or null.
+    /// holds the server's ClickHouse credentials. Returns whether it deleted one, and what to do when that can't be done.
     /// </summary>
-    private static string? DeleteState(Tenant tenant, TenantStorage storage)
+    private static (bool Deleted, string? Left) DeleteState(Tenant tenant, TenantStorage storage)
     {
         if (tenant.StorageProvider != StorageOptions.ClickHouseProvider)
         {
-            return null;
+            return (false, null);
         }
 
         var state = "migration/clickhouse.json";
@@ -395,20 +403,20 @@ public static class MigrateCommand
             state = EventMigrationState.PathIn(folder);
             if (!File.Exists(state))
             {
-                return null;
+                return (false, null);
             }
 
             if (TenantStorage.OwnerOfFolder(folder) != tenant.Id.ToString("N", System.Globalization.CultureInfo.InvariantCulture))
             {
-                return $"{state} is left in a folder that isn't marked as its own ({TenantStorage.OwnerFileName}). Delete it yourself: it holds the server's ClickHouse credentials.";
+                return (false, $"{state} is left in a folder that isn't marked as its own ({TenantStorage.OwnerFileName}). Delete it yourself: it holds the server's ClickHouse credentials.");
             }
 
             File.Delete(state);
-            return null;
+            return (true, null);
         }
         catch (Exception e)
         {
-            return $"{state} couldn't be deleted ({e.Message}). Delete it yourself, or run the same command again: it is no longer read, and holds the server's ClickHouse credentials.";
+            return (false, $"{state} couldn't be deleted ({e.Message}). Delete it yourself, or run the same command again: it is no longer read, and holds the server's ClickHouse credentials.");
         }
     }
 
