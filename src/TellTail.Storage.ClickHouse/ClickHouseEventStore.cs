@@ -112,8 +112,18 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     private static readonly int[] TransientErrors = [159, 160, 202, 203, 209, 210, 241, 394];
 
     /// <summary>
-    /// Runs <c>SELECT 1</c> under <see cref="QuerySettings"/>, so a setting the server doesn't know, or that the user's
-    /// profile doesn't let it change, fails the store as it opens, with ClickHouse's message, rather than every read.
+    /// MEMORY_LIMIT_EXCEEDED for the user's or the server's memory ("Memory limit (for user) exceeded", "(total)", "User
+    /// memory limit", the overcommit tracker), not the query's own cap ("(for query)", "Query memory limit").
+    /// </summary>
+    public static bool OthersMemory(string message) =>
+        message.Contains("(total)", StringComparison.OrdinalIgnoreCase) || message.Contains("for user", StringComparison.OrdinalIgnoreCase)
+        || message.Contains("user memory", StringComparison.OrdinalIgnoreCase) || message.Contains("overcommit", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Reads, under <see cref="QuerySettings"/>, the overflow modes and <c>limit</c>/<c>offset</c> in force (a profile's
+    /// among them), so a setting the server doesn't know, or that the user's profile doesn't let it change, or one that
+    /// would make reads stop short without an error, fails the store as it opens rather than every read. Skipped without
+    /// <see cref="QuerySettings"/>: the user's own settings are then the operator's to answer for, as before.
     /// </summary>
     internal async Task CheckQuerySettingsAsync(CancellationToken cancellationToken)
     {
@@ -143,10 +153,10 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
                 },
                 cancellationToken);
         }
-        catch (ClickHouseServerException e) when (TransientErrors.Contains(ServerErrorCode(e)) && OwnLimits().ToList() is [_, ..] limits)
+        catch (ClickHouseServerException e) when (OwnCapsFor(e).ToList() is [_, ..] limits)
         {
             // Of the moment, unless the operator's own cap is why: a max_memory_usage or max_execution_time a read can't
-            // run under at all.
+            // run under at all (or a profile's).
             throw new InvalidOperationException(
                 $"ClickHouse stopped a read under {settings}, which may be too low ({string.Join(", ", limits)}): {e.Message.Split('\n')[0].Trim()}", e);
         }
@@ -168,10 +178,18 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         }
     }
 
-    // The operator's caps a read may fail under: memory and time.
-    private IEnumerable<string> OwnLimits() =>
-        _querySettings.Keys.Where(k => k.Contains("memory", StringComparison.Ordinal) || k.Contains("execution_time", StringComparison.Ordinal)
-            || k == ProfileSetting);
+    // The operator's settings that may be why a read failed with e: the query's own memory cap (not the user's or the
+    // server's memory) or its execution time, set outright or by a profile. None for any other error.
+    private IEnumerable<string> OwnCapsFor(ClickHouseServerException e)
+    {
+        var code = ServerErrorCode(e);
+        string[] caps = code == MemoryLimitExceeded && !OthersMemory(e.Message) ? [QueryMemorySetting]
+            : (code == TimeoutExceeded && e.Message.Contains("Timeout exceeded: elapsed", StringComparison.Ordinal)) || code == TooSlow ? [ExecutionTimeSetting]
+            : [];
+        return caps.Length == 0 ? [] : _querySettings.Keys.Where(k => caps.Contains(k) || k == ProfileSetting);
+    }
+
+    private const int TooSlow = 160;
 
     /// <summary>A store on <paramref name="connectionString"/> without touching the server (tests).</summary>
     internal static ClickHouseEventStore Connect(string connectionString) => new(connectionString);

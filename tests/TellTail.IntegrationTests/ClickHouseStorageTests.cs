@@ -533,6 +533,22 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     }
 
     [Fact]
+    public async Task A_memory_cap_too_low_for_any_read_names_itself_as_the_store_opens()
+    {
+        var options = new ClickHouseOptions
+        {
+            ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")),
+            // Every allocation tracked, so the tiny read the check makes reaches the cap.
+            QuerySettings = { ["max_memory_usage"] = "1", ["max_untracked_memory"] = "0", ["max_threads"] = "2" },
+        };
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ClickHouseEventStore.OpenAsync(options, Ct));
+
+        Assert.Contains("may be too low (max_memory_usage)", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(241, ClickHouseEventStore.ServerErrorCode(Assert.IsType<ClickHouseServerException>(failure.InnerException)));
+    }
+
+    [Fact]
     public void Query_settings_that_cut_results_short_or_are_not_names_are_refused()
     {
         var options = new ClickHouseOptions

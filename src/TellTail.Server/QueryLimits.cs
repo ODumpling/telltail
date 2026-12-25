@@ -100,7 +100,7 @@ public static partial class QueryLimits
                 // E.g. more archived data than one query may download: refused before reading it, like a range too wide.
                 return TooLarge(http, ex.Message);
             }
-            catch (ClickHouseServerException ex) when (ClickHouseEventStore.ServerErrorCode(ex) == MemoryLimitExceeded && OthersMemory(ex.Message))
+            catch (ClickHouseServerException ex) when (ClickHouseEventStore.ServerErrorCode(ex) == MemoryLimitExceeded && ClickHouseEventStore.OthersMemory(ex.Message))
             {
                 // The user's or the server's memory, used up by other queries too (or the overcommit tracker picked this
                 // one): the query may run in a moment, so busy, not too large.
@@ -125,12 +125,6 @@ public static partial class QueryLimits
                 return TooLarge(http, "ClickHouse stopped the query: it needed more memory than a query may use there. Narrow the time range or the filter.");
             }
         });
-
-    // MEMORY_LIMIT_EXCEEDED for the user's or the server's memory ("Memory limit (for user) exceeded", "(total)", "User
-    // memory limit", the overcommit tracker), not this query's own cap ("(for query)", "Query memory limit").
-    private static bool OthersMemory(string message) =>
-        message.Contains("(total)", StringComparison.OrdinalIgnoreCase) || message.Contains("for user", StringComparison.OrdinalIgnoreCase)
-        || message.Contains("user memory", StringComparison.OrdinalIgnoreCase) || message.Contains("overcommit", StringComparison.OrdinalIgnoreCase);
 
     private const int MemoryLimitExceeded = 241;
 

@@ -103,7 +103,6 @@ public sealed class IngestRateLimit
     }
 
 
-
     private void Refill()
     {
         var now = _time.GetTimestamp();
