@@ -65,13 +65,16 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
             ["Storage:ClickHouse:ServicePerformanceSpillBytes"] = "0",
             ["Storage:ClickHouse:ServiceMapSpillBytes"] = "2147483648",
             ["Storage:ClickHouse:SpilledSortBlockBytes"] = "65536",
+            ["Storage:ClickHouse:SpillThreads"] = "6",
         }).Services.GetRequiredService<ClickHouseEventStore>();
 
-        Assert.Equal((1L << 20, 0L, 2L << 30, 64L << 10),
-            (store.TraceSpillBytes, store.ServicePerformanceSpillBytes, store.ServiceMapSpillBytes, store.SpilledSortBlockBytes));
+        Assert.Equal((1L << 20, 0L, 2L << 30, 64L << 10, 6),
+            (store.TraceSpillBytes, store.ServicePerformanceSpillBytes, store.ServiceMapSpillBytes, store.SpilledSortBlockBytes, store.SpillThreads));
         // And what the server's settings let it do (25.8: LIMIT BY that doesn't stream, aggregations that don't measure
         // their own size, #321).
         Assert.Equal((false, true), (store.LimitByInOrder, store.SpillAggregationsByKeys));
+        // And how many threads its queries run on (#350; max_threads follows the cores by default).
+        Assert.True(store.ServerThreads > 0, store.ServerSpilling);
     }
 
     [Fact]
@@ -86,6 +89,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
             ["Storage:ClickHouse:ServicePerformanceSpillBytes"] = "-1",
             ["Storage:ClickHouse:ServiceMapSpillBytes"] = "4096",
             ["Storage:ClickHouse:SpilledSortBlockBytes"] = "65535",
+            ["Storage:ClickHouse:SpillThreads"] = "-1",
         });
 
         Assert.True(exitCode == 1, $"exit code {exitCode}:\n{output}");
@@ -96,6 +100,8 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         {
             Assert.Matches($"Storage:ClickHouse:{option} must be 0 \\([^)]*\\) or at least [0-9]+ \\([0-9]+ [KM]iB\\); it is {value}\\.", output);
         }
+
+        Assert.Matches("Storage:ClickHouse:SpillThreads must be 0 \\([^)]*\\) or a number of threads; it is -1\\.", output);
     }
 
     [Fact]

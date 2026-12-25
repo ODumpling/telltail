@@ -193,9 +193,9 @@ internal static class ClickHouseQueryLog
     /// (<c>prefer_external_sort_block_bytes</c>, 0 for the default), the parts it wrote to disk, its peak memory
     /// (<c>memory_usage</c>), its duration, its aggregation's byte limit (0 if none), and the key count and byte threshold at
     /// which its aggregation becomes two-level (<c>group_by_two_level_threshold</c> and <c>_bytes</c>, 0 if not set: the
-    /// key batches, #321).
+    /// key batches, #321), and the threads it was sent (<c>max_threads</c>, 0 if not set: the cap on a read that spills, #350).
     /// </summary>
-    public readonly record struct Spill(long SortBytes, double? SortRatio, long SortBlockBytes, long AggregationParts, long SortParts, long MemoryBytes, long DurationMs, long GroupByBytes, long AggregationKeys, long AggregationKeyBytes)
+    public readonly record struct Spill(long SortBytes, double? SortRatio, long SortBlockBytes, long AggregationParts, long SortParts, long MemoryBytes, long DurationMs, long GroupByBytes, long AggregationKeys, long AggregationKeyBytes, long Threads)
     {
         /// <summary>Whether its sort spilled at its byte limit alone, whatever the server's memory.</summary>
         public bool SortByBytesAlone => SortRatio is null or 0;
@@ -204,7 +204,7 @@ internal static class ClickHouseQueryLog
         public bool SmallSortBlocks => SortBlockBytes == 1024 * 1024;
 
         public override string ToString() => string.Create(CultureInfo.InvariantCulture,
-            $"Spill {{ SortBytes = {SortBytes}, GroupByBytes = {GroupByBytes}, SortRatio = {SortRatio}, SortBlockBytes = {SortBlockBytes}, AggregationParts = {AggregationParts}, SortParts = {SortParts}, Memory = {MemoryBytes / (1024.0 * 1024):F1} MiB, Duration = {DurationMs} ms, AggregationKeys = {AggregationKeys}, AggregationKeyBytes = {AggregationKeyBytes} }}");
+            $"Spill {{ SortBytes = {SortBytes}, GroupByBytes = {GroupByBytes}, SortRatio = {SortRatio}, SortBlockBytes = {SortBlockBytes}, AggregationParts = {AggregationParts}, SortParts = {SortParts}, Memory = {MemoryBytes / (1024.0 * 1024):F1} MiB, Duration = {DurationMs} ms, AggregationKeys = {AggregationKeys}, AggregationKeyBytes = {AggregationKeyBytes}, Threads = {Threads} }}");
     }
 
     /// <summary>
@@ -245,7 +245,8 @@ internal static class ClickHouseQueryLog
                        toInt64OrZero(Settings['prefer_external_sort_block_bytes']),
                        ProfileEvents['ExternalAggregationWritePart'], ProfileEvents['ExternalSortWritePart'], memory_usage,
                        query_duration_ms, toInt64OrZero(Settings['max_bytes_before_external_group_by']),
-                       toInt64OrZero(Settings['group_by_two_level_threshold']), toInt64OrZero(Settings['group_by_two_level_threshold_bytes'])
+                       toInt64OrZero(Settings['group_by_two_level_threshold']), toInt64OrZero(Settings['group_by_two_level_threshold_bytes']),
+                       toInt64OrZero(Settings['max_threads'])
                 FROM system.query_log
                 WHERE type = 'QueryFinish' AND current_database = currentDatabase()
                   AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
@@ -266,7 +267,8 @@ internal static class ClickHouseQueryLog
                         Convert.ToInt64(reader.GetValue(6), CultureInfo.InvariantCulture),
                         Convert.ToInt64(reader.GetValue(7), CultureInfo.InvariantCulture),
                         Convert.ToInt64(reader.GetValue(8), CultureInfo.InvariantCulture),
-                        Convert.ToInt64(reader.GetValue(9), CultureInfo.InvariantCulture)));
+                        Convert.ToInt64(reader.GetValue(9), CultureInfo.InvariantCulture),
+                        Convert.ToInt64(reader.GetValue(10), CultureInfo.InvariantCulture)));
                 }
             }
 

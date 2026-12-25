@@ -202,7 +202,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             }
 
             return spans;
-        }, settings, smallSortBlocks: true, cancellationToken, sortByBytes: TraceSpillBytes > 0);
+        }, settings, smallSortBlocks: true, cancellationToken, sortByBytes: TraceSpillBytes > 0, threadsFor: TraceSpillBytes);
     }
 
     /// <summary>
@@ -407,7 +407,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
                 }
 
                 return traces;
-            }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent, sortByBytes: TraceSpillBytes > 0);
+            }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent, sortByBytes: TraceSpillBytes > 0, threadsFor: TraceSpillBytes);
         }
         catch (ClickHouseServerException e) when (heavy && e.ErrorCode == MemoryLimitExceeded)
         {

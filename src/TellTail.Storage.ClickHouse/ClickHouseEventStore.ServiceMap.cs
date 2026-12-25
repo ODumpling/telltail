@@ -194,7 +194,8 @@ public sealed partial class ClickHouseEventStore
         // 663 MiB in 6.1 s, against 76 files, 353 MiB and 2.1 s.
         AddAggregationSpill(settings, ServiceMapSpillBytes);
         AddTwoLevelAggregation(settings);
-        return await ReadSpillingSortAsync(sql, parameters, Read, settings, smallSortBlocks: true, cancellationToken, sortByBytes: ServiceMapSpillBytes > 0);
+        return await ReadSpillingSortAsync(sql, parameters, Read, settings, smallSortBlocks: true, cancellationToken, sortByBytes: ServiceMapSpillBytes > 0,
+            threadsFor: ServiceMapSpillBytes);
 
         async Task<ServiceMap> Read(DbDataReader reader)
         {

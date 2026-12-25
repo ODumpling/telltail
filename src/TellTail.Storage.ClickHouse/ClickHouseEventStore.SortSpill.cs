@@ -107,6 +107,52 @@ public sealed partial class ClickHouseEventStore
     internal long AggregationSpillGrowth { get; set; } = 2;
 
     /// <summary>
+    /// The setting that caps a query's threads (<c>max_threads</c>; by default one per core, shown as <c>auto(N)</c>).
+    /// Read when the store opens (<see cref="ServerThreads"/>), and lowered for the reads that spill (see
+    /// <see cref="SpillThreadCap"/>).
+    /// </summary>
+    internal const string ThreadsSetting = "max_threads";
+
+    /// <summary>
+    /// The threads a query of this user runs on, as its profile has it (<see cref="ThreadsSetting"/>: the server's cores
+    /// by default), found when the store opens; 0 if unknown. Settable so tests set it: the streams a query runs, and so
+    /// the files its spilled sort writes, follow the setting, not the cores, so a test can stand for a larger server.
+    /// </summary>
+    internal int ServerThreads { get; set; }
+
+    /// <summary>
+    /// The threads the reads that spill run on at most (<see cref="ClickHouseOptions.SpillThreads"/>): 0 for the rule of
+    /// <see cref="SpillThreadCap"/>, otherwise that many.
+    /// </summary>
+    internal int SpillThreads { get; set; }
+
+    /// <summary>The share of a spill limit each thread of a read that spills gets at least (64 MiB; #350).</summary>
+    internal const long SpillBytesPerThread = 64L * 1024 * 1024;
+
+    /// <summary>The fewest threads <see cref="SpillThreadCap"/> leaves a read that spills: four, as the docs' numbers were measured on.</summary>
+    internal const int MinSpillThreads = 4;
+
+    /// <summary>
+    /// The most threads a read that spills at <paramref name="limit"/> runs on (#350): <see cref="SpillThreads"/> when
+    /// set, otherwise as many as give each thread at least <see cref="SpillBytesPerThread"/> of the limit, but no fewer
+    /// than <see cref="MinSpillThreads"/> (512 MiB: 8; 32 MiB: 4). A sort's limit is shared among the query's threads,
+    /// each of which spills its own files, and merging them back holds a block and a read buffer per file (about 2 MiB
+    /// with 1 MiB blocks): without a cap, more cores wrote more, smaller files at the same limit, and the query peaked
+    /// higher. Spilling at 32 MiB on 16 cores, ClickHouse 25.8, ranking 250,000 operations with 2 KiB names peaked at
+    /// 877 MiB in 256 sort files, and at 404 MiB in 64 on 4 threads; the service map over 1.2 million spans at 1,174 to
+    /// 1,227 MiB, and at 663 to 667 (<c>ClickHouseSpillMemoryTests</c>). Fewer threads may take longer (the map took up
+    /// to twice as long), whether the read spills or not: the cap is sent with the limit, as whether a read will spill
+    /// isn't known before it runs.
+    /// </summary>
+    internal int SpillThreadCap(long limit) =>
+        SpillThreads > 0 ? SpillThreads : (int)Math.Max(MinSpillThreads, Math.Min(int.MaxValue, limit / SpillBytesPerThread));
+
+    // The max_threads a read that spills at limit sends: its cap, where it has a limit (0: the server's settings decide)
+    // and the user's queries would run on more threads (never more, and none where their threads are unknown).
+    private int? ThreadsToSend(long limit) =>
+        limit > 0 && SpillThreadCap(limit) is var cap && ServerThreads > cap ? cap : null;
+
+    /// <summary>
     /// The settings that cap a query's memory: its own (<c>max_memory_usage</c>) and all of the user's queries' together
     /// (<c>max_memory_usage_for_user</c>); 0, none, by default. Read when the store opens (<see cref="QueryMemoryLimit"/>).
     /// </summary>
@@ -231,6 +277,7 @@ public sealed partial class ClickHouseEventStore
         var on = new HashSet<string>(StringComparer.Ordinal);
         long memory = 0;
         long serverMemory = 0;
+        var threads = 0;
         string? unread = null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(ServerSpillingTimeout);
@@ -243,8 +290,9 @@ public sealed partial class ClickHouseEventStore
             parameters.AddParameter("tracker", AggregationMemoryTrackerSetting);
             parameters.AddParameter("memory", QueryMemorySetting);
             parameters.AddParameter("user_memory", UserMemorySetting);
+            parameters.AddParameter("threads", ThreadsSetting);
             using var reader = await _client.ExecuteReaderAsync(
-                "SELECT name, value FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}, {memory:String}, {user_memory:String})",
+                "SELECT name, value FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}, {memory:String}, {user_memory:String}, {threads:String})",
                 parameters, null, deadline.Token);
             while (await reader.ReadAsync(deadline.Token))
             {
@@ -252,6 +300,10 @@ public sealed partial class ClickHouseEventStore
                 if (name is QueryMemorySetting or UserMemorySetting)
                 {
                     memory = Lowest(memory, Bytes(value));
+                }
+                else if (name == ThreadsSetting)
+                {
+                    threads = Threads(value);
                 }
                 else if (value is "1" or "true")
                 {
@@ -284,7 +336,7 @@ public sealed partial class ClickHouseEventStore
             // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
             cancellationToken.ThrowIfCancellationRequested();
             on.Clear();
-            (memory, serverMemory) = (0, 0);
+            (memory, serverMemory, threads) = (0, 0, 0);
             unread = deadline.IsCancellationRequested
                 ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
                 : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
@@ -292,9 +344,20 @@ public sealed partial class ClickHouseEventStore
 
         LimitByInOrder = on.Contains(LimitByInOrderSetting);
         SpillAggregationsByKeys = !on.Contains(AggregationMemoryTrackerSetting);
-        (QueryMemoryLimit, ServerMemoryLimit) = (memory, serverMemory);
+        (QueryMemoryLimit, ServerMemoryLimit, ServerThreads) = (memory, serverMemory, threads);
         ServerSpillingUnread = unread;
     }
+
+    // max_threads as system.settings shows it: a number, or auto(N) when it follows the cores (quoted, 'auto(N)', on some
+    // releases); 0 (unknown) for anything else, or more than an int holds.
+    private static int Threads(string value) =>
+        ThreadCount().Match(value) is { Success: true } match
+            && int.TryParse(match.Groups[1].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var threads)
+                ? threads
+                : 0;
+
+    [GeneratedRegex(@"^'?(?:auto\()?([0-9]+)\)?'?$", RegexOptions.CultureInvariant)]
+    private static partial Regex ThreadCount();
 
     // A memory setting's value (bytes, a UInt64) as a cap: 0 (none) for 0, more than a long holds, or not a number of bytes.
     private static long Bytes(string value) =>
@@ -308,13 +371,15 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// How the store's heavy queries spill on its server, as found when it opened: how trace search keeps first copies,
-    /// whether aggregations spill in key batches, and the memory caps known. For the server's startup log.
+    /// whether aggregations spill in key batches, the memory caps known and the threads a query runs on. For the server's
+    /// startup log.
     /// </summary>
     public string ServerSpilling => string.Create(CultureInfo.InvariantCulture,
         $"trace search keeps first copies with {(LimitByInOrder ? "LIMIT 1 BY" : "a window")}; aggregations spill " +
         $"{(SpillAggregationsByKeys ? "in key batches" : "by the server's settings")}; query memory cap " +
         $"{(QueryMemoryLimit > 0 ? QueryMemoryLimit.ToString(CultureInfo.InvariantCulture) : "none")}; server memory " +
-        $"limit {(ServerMemoryLimit > 0 ? ServerMemoryLimit.ToString(CultureInfo.InvariantCulture) : "unknown")}");
+        $"limit {(ServerMemoryLimit > 0 ? ServerMemoryLimit.ToString(CultureInfo.InvariantCulture) : "unknown")}; query " +
+        $"threads {(ServerThreads > 0 ? ServerThreads.ToString(CultureInfo.InvariantCulture) : "unknown")}");
 
     /// <summary>
     /// The spill limits (<see cref="ClickHouseOptions"/> names) at or above the most memory a query may use, as found when
@@ -350,6 +415,7 @@ public sealed partial class ClickHouseEventStore
     private readonly SpillSetting _sortBlocks = new(SortBlockSetting, SortBlockName());
     private readonly SpillSetting _oldAnalyzer = new(OldAnalyzerSetting, OldAnalyzerName());
     private readonly SpillSetting _sharedSnapshot = new(SharedSnapshotSetting, SharedSnapshotName());
+    private readonly SpillSetting _threads = new(ThreadsSetting, ThreadsName());
 
     // The settings of the shapes #321 picks for the server, which a query sets among its own (AddAggregationSpill,
     // AddFirstCopySettings, and the tests' AddTwoLevelAggregation): ReadSpillingSortAsync sends each group with the same
@@ -396,18 +462,20 @@ public sealed partial class ClickHouseEventStore
     /// false: no limit of TellTail's, so the server's own settings decide) doesn't send the ratio. The settings of the
     /// shapes #321 picks for the server that <paramref name="settings"/> holds (<see cref="AggregationKeysSetting"/> with
     /// <see cref="AggregationBytesSetting"/>, and <see cref="AfterWindowThreadsSetting"/>) are sent with the same fallback,
-    /// the first two as one: a settings profile may forbid changing them. Each query sent is announced to
-    /// <paramref name="sending"/> (its id and settings) first.
+    /// the first two as one: a settings profile may forbid changing them. A read that spills at
+    /// <paramref name="threadsFor"/> (its spill limit; 0 for none) runs on at most <see cref="SpillThreadCap"/> threads
+    /// where the user's queries would run on more (<see cref="ThreadsSetting"/>), with the same fallback. Each query sent
+    /// is announced to <paramref name="sending"/> (its id and settings) first.
     /// </summary>
     private async Task<T> ReadSpillingSortAsync<T>(
         string sql, ClickHouseParameterCollection parameters, Func<DbDataReader, Task<T>> read,
         Dictionary<string, object> settings, bool smallSortBlocks, CancellationToken cancellationToken,
         bool oldAnalyzer = false, Action<string, IReadOnlyDictionary<string, object>>? sending = null,
-        bool sortByBytes = true, bool sharedSnapshot = false)
+        bool sortByBytes = true, bool sharedSnapshot = false, long threadsFor = 0)
     {
         // The settings this query sends that a server may reject, each with its values and the state it saw (see
         // SpillSetting.ToSend); the rest are always sent.
-        var optional = new List<(SpillSetting Setting, (string Name, object Value)[] Values, long Seen)>(6);
+        var optional = new List<(SpillSetting Setting, (string Name, object Value)[] Values, long Seen)>(7);
         var always = new Dictionary<string, object>(settings);
         if (sortByBytes && _sortRatio.ToSend(Time) is { } ratio)
         {
@@ -427,6 +495,11 @@ public sealed partial class ClickHouseEventStore
         if (oldAnalyzer && _oldAnalyzer.ToSend(Time) is { } analyzer)
         {
             optional.Add((_oldAnalyzer, [(OldAnalyzerSetting, 0)], analyzer));
+        }
+
+        if (ThreadsToSend(threadsFor) is { } cap && _threads.ToSend(Time) is { } threads)
+        {
+            optional.Add((_threads, [(ThreadsSetting, cap)], threads));
         }
 
         foreach (var shape in _shapeSettings)
@@ -529,6 +602,9 @@ public sealed partial class ClickHouseEventStore
 
     [GeneratedRegex($"(?<![A-Za-z0-9_]){SharedSnapshotSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex SharedSnapshotName();
+
+    [GeneratedRegex($"(?<![A-Za-z0-9_]){ThreadsSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex ThreadsName();
 
     // Either of the settings that have an aggregation spill by its keys.
     [GeneratedRegex($"(?<![A-Za-z0-9_]){AggregationKeysSetting}(?:_bytes)?(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]

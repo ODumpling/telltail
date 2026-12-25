@@ -38,7 +38,7 @@ internal static class TenantConfiguration
         "Storage:Compaction:Enabled", "Storage:Compaction:Interval", "Storage:Compaction:MaxRows", "Storage:Compaction:MaxProfileStackBytes",
         "Storage:ShreddedProperties", "Storage:Bloom:Enabled", "Storage:Bloom:FalsePositiveRate",
         "Storage:ClickHouse:TraceSpillBytes", "Storage:ClickHouse:ServicePerformanceSpillBytes",
-        "Storage:ClickHouse:ServiceMapSpillBytes", "Storage:ClickHouse:SpilledSortBlockBytes",
+        "Storage:ClickHouse:ServiceMapSpillBytes", "Storage:ClickHouse:SpilledSortBlockBytes", "Storage:ClickHouse:SpillThreads",
         "Ingest:OtlpGrpcUrl", "Ingest:QueueCapacity", "Ingest:OtlpMaxExpansion", "Ingest:BatchSize", "Ingest:BatchDelay", "Ingest:RetryAfter",
         "Ingest:Browser:RequestsPerMinute", "Ingest:Browser:ClientRequestsPerMinute", "Ingest:Browser:MaxBodyBytes", "Ingest:Browser:PreflightMaxAge",
         "Ingest:Gelf:HttpMaxMessageSize",
