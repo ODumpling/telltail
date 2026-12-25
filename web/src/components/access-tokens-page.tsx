@@ -41,7 +41,7 @@ export function AccessTokensPage() {
       }
       query={accessTokensQuery}
       enabled={auth !== undefined && !signInOff}
-      signInOff={signInOff}
+      unavailable={signInOff ? 'Sign-in is off, so scripts and the command-line client need no token.' : null}
       create={createAccessToken}
       revoke={revokeAccessToken}
     />
@@ -50,6 +50,9 @@ export function AccessTokensPage() {
 
 /** The super-admins' console › Access tokens: the signed-in super-admin's own. */
 export function ConsoleTokensPage() {
+  const { data: auth } = useQuery(authStateQuery)
+  // A token would go on working after they left the super-admin groups, which only a sign-in checks.
+  const external = auth?.console?.user?.external === true
   return (
     <AccessTokens
       heading={
@@ -65,6 +68,12 @@ export function ConsoleTokensPage() {
         </>
       }
       query={consoleTokensQuery}
+      enabled={!external}
+      unavailable={
+        external
+          ? 'You sign in with single sign-on, which can’t create access tokens: one would go on working after you left the super-admin groups. For scripts, use a super-admin with a password.'
+          : null
+      }
       create={createConsoleToken}
       revoke={revokeConsoleToken}
     />
@@ -78,7 +87,7 @@ function AccessTokens({
   description,
   query,
   enabled = true,
-  signInOff = false,
+  unavailable = null,
   create,
   revoke,
 }: {
@@ -87,7 +96,8 @@ function AccessTokens({
   description: ReactNode
   query: typeof accessTokensQuery
   enabled?: boolean
-  signInOff?: boolean
+  /** Why there are no tokens here (shown instead of them), or null. */
+  unavailable?: string | null
   create: CreateToken
   revoke: (id: number) => Promise<void>
 }) {
@@ -103,7 +113,7 @@ function AccessTokens({
           {heading}
           <p className="mt-1 max-w-prose text-sm text-muted-foreground">{description}</p>
         </div>
-        {!creating && !signInOff && (
+        {!creating && !unavailable && (
           <Button
             size="sm"
             onClick={() => {
@@ -131,8 +141,8 @@ function AccessTokens({
         />
       )}
 
-      {signInOff ? (
-        <p className="text-sm text-muted-foreground">Sign-in is off, so scripts and the command-line client need no token.</p>
+      {unavailable ? (
+        <p className="text-sm text-muted-foreground">{unavailable}</p>
       ) : isPending ? (
         <p className="text-sm text-muted-foreground">Loading access tokens…</p>
       ) : isError ? (

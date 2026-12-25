@@ -14,7 +14,7 @@ export const Route = createFileRoute('/services/')({
     return { sort: parsePerformanceSort(search.sort), range, from, to }
   },
   component: () => (
-    <AccessGate need="unfiltered">
+    <AccessGate need="servicePerformance">
       <ServicesPage />
     </AccessGate>
   ),

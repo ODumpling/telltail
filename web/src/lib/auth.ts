@@ -1,4 +1,4 @@
-import type { AuthState, Role, SourcedRead } from '@/lib/api'
+import type { AuthState, NamedRead, Role } from '@/lib/api'
 
 /** Pages shown without the app shell, to signed-out users. */
 export const publicPaths = ['/login', '/setup']
@@ -6,8 +6,14 @@ export const publicPaths = ['/login', '/setup']
 /** Where the super-admins' console is, on its own host (`AuthState.console`); no other host has these pages. */
 export const consoleHome = '/tenants'
 
-/** Whether a same-app path (its query included) is one of the console's pages. */
-export const isConsolePath = (path: string) => /^\/tenants(?:[/?#]|$)/.test(path)
+/**
+ * Whether a same-app path (its query included) is one of the console's pages: as the server's check, no `\` and no `.`
+ * or `..` segment (`%2e` too), which would resolve to a page outside them.
+ */
+export const isConsolePath = (path: string) =>
+  /^\/tenants(?:[/?#]|$)/.test(path) &&
+  !(path.split(/[?#]/)[0] ?? '').split('/').some((segment) => /^(?:\.|%2e){1,2}$/i.test(segment)) &&
+  !(path.split(/[?#]/)[0] ?? '').includes('\\')
 
 /** Only same-app paths are followed after sign-in; anything else (other origins, `//host`) goes home. */
 export function safeRedirect(target: unknown): string | undefined {
@@ -28,12 +34,8 @@ export function hasRole(auth: AuthState | null | undefined, minimum: Role): bool
   return !!role && rank[role] >= rank[minimum]
 }
 
-/**
- * What a feature reads, for access policies: `unfiltered`, what a row filter can't narrow (error groups, service
- * performance, the service map, profiles, storage totals); `unrestricted`, what no policy applies to (metrics); a
- * `SourcedRead`, what is also refused when a policy hides an attribute it is made from.
- */
-export type AccessNeed = 'unfiltered' | 'unrestricted' | SourcedRead
+/** What a feature reads, for access policies: one of the reads a policy may refuse. */
+export type AccessNeed = NamedRead
 
 /**
  * Whether the signed-in user's access policies let them use a feature that `need`s it: an Admin, a user no policy
@@ -42,8 +44,7 @@ export type AccessNeed = 'unfiltered' | 'unrestricted' | SourcedRead
 export function accessAllows(auth: AuthState | null | undefined, need: AccessNeed): boolean {
   const access = auth?.user?.access
   if (!access) return true
-  if (need === 'unrestricted' || access.filtersRows || access.problem) return false
-  return need === 'unfiltered' || !access.refused.includes(need)
+  return !access.problem && !access.refused.includes(need)
 }
 
 const signedOutKey = 'telltail.signed-out'

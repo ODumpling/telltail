@@ -13,7 +13,8 @@ namespace TellTail.Server;
 /// just before <c>from</c>. <c>to</c> defaults to now and <c>from</c> to <see cref="ServicePerformanceQuery.DefaultRange"/>
 /// (or <c>Query:MaxRange</c> when shorter) before it; 400 unless <c>from</c> is before <c>to</c>, or
 /// (<c>range_too_large</c>) when the range (not counting the previous period) is past <c>Query:MaxRange</c>. A
-/// <c>{service}</c> with a <c>/</c> in its name is sent with it escaped (<c>%2F</c>).
+/// <c>{service}</c> with a <c>/</c> in its name is sent with it escaped (<c>%2F</c>). A caller whose access policies filter
+/// rows counts only the requests they may read.
 /// </remarks>
 public static class ServicePerformanceEndpoints
 {
@@ -30,10 +31,10 @@ public static class ServicePerformanceEndpoints
 
     public static RouteGroupBuilder MapServicePerformanceEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/traces/services", ListServices).WithName("ListServicePerformance").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
-        api.MapGet("/traces/services/{service}/operations", ListOperations).WithName("ListServiceOperations").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
-        api.MapGet("/traces/services/{service}/latency", GetLatency).WithName("GetServiceLatency").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
-        api.MapGet("/traces/services/{service}/series", GetSeries).WithName("GetServiceSeries").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
+        api.MapGet("/traces/services", ListServices).WithName("ListServicePerformance").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
+        api.MapGet("/traces/services/{service}/operations", ListOperations).WithName("ListServiceOperations").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
+        api.MapGet("/traces/services/{service}/latency", GetLatency).WithName("GetServiceLatency").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
+        api.MapGet("/traces/services/{service}/series", GetSeries).WithName("GetServiceSeries").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
         return api;
     }
 

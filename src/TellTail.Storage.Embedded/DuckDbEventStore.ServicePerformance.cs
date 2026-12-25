@@ -2,6 +2,8 @@ using System.Data.Common;
 using DuckDB.NET.Data;
 using TellTail.Core.Events;
 using TellTail.Core.Traces;
+using TellTail.Query;
+using TellTail.Query.Sql;
 
 namespace TellTail.Storage.Embedded;
 
@@ -187,13 +189,30 @@ public sealed partial class DuckDbEventStore : IServicePerformanceQuery
 
         var segments = await FetchAsync(await ListSegmentsToSearchAsync(
             connection, new EventSearch { From = from, To = query.To }, cancellationToken, SpanSignal.Catalog), cancellationToken);
+        // Only the columns read, unless a scope is to be applied: it may read any (attributes, resource), and segments of
+        // older formats store some of them otherwise (SegmentRows reads each as the current one).
         const string Columns = "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, service, ingested_at";
-        var source = segments.Count == 0
-            ? $"SELECT {Columns} FROM spans"
-            : $"SELECT {Columns} FROM spans UNION ALL SELECT {Columns} FROM read_parquet([{string.Join(", ", segments.Select(f => Literal(FullPath(f.Path))))}])";
+        var scope = query.Scope is null ? null : SqlTranslator.Translate(query.Scope, DuckDbDialect.Instance, "scope", TqlTarget.Spans);
+        var source = (segments.Count, scope) switch
+        {
+            (0, null) => $"SELECT {Columns} FROM spans",
+            (_, null) => $"SELECT {Columns} FROM spans UNION ALL SELECT {Columns} FROM read_parquet([{string.Join(", ", segments.Select(f => Literal(FullPath(f.Path))))}])",
+            (0, _) => $"SELECT {SpanColumns} FROM spans",
+            _ => $"SELECT {SpanColumns} FROM spans UNION ALL SELECT {SpanColumns} FROM {SegmentRows(SpanSignal, segments.Select(f => (f.Path, f.Format)))}",
+        };
 
         await using var command = connection.CreateCommand();
         var conditions = new List<string> { "start >= $perf_window_from", "start < $perf_to", IsRequest };
+        if (scope is not null)
+        {
+            // Before the copies are told apart: the first copy counted is the first the caller may read.
+            conditions.Add($"({scope.Sql})");
+            foreach (var parameter in scope.Parameters)
+            {
+                command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+            }
+        }
+
         if (query.Service is not null)
         {
             conditions.Add("service = $perf_service");

@@ -68,15 +68,16 @@ export const roles: readonly Role[] = ['Admin', 'Editor', 'Viewer']
 
 /**
  * What access policies (#181) take away from the signed-in user: `null` when none apply. `filtersRows`: they read only
- * some events and spans, so reads a row filter can't narrow (error groups, service performance, the service map,
- * profiles, storage totals) are refused; `hidden`: attribute names (as TQL writes them) kept from them; `refused`: what
- * is refused even without a row filter, as a policy hides an attribute it is made from; `problem`: a policy can't be
- * applied, so they read nothing.
+ * some events and spans; `hidden`: attribute names (as TQL writes them) kept from them; `refused`: the reads they are
+ * refused, worked out by the server; `problem`: a policy can't be applied, so they read nothing.
  */
-export type UserAccess = { policies: string[]; filtersRows: boolean; hidden: string[]; refused: SourcedRead[]; problem: string | null }
+export type UserAccess = { policies: string[]; filtersRows: boolean; hidden: string[]; refused: NamedRead[]; problem: string | null }
 
-/** Reads refused when a policy hides an attribute they are made from: error groups, the service map, HTTP checks. */
-export type SourcedRead = 'errors' | 'serviceMap' | 'httpChecks'
+/**
+ * The reads an access policy may refuse: error groups, the service map, service performance, profiles, HTTP checks, the
+ * storage overview and metrics.
+ */
+export type NamedRead = 'errors' | 'serviceMap' | 'servicePerformance' | 'profiles' | 'httpChecks' | 'storage' | 'metrics'
 
 export type AuthUser = { userName: string; role: Role | null; access?: UserAccess | null }
 
@@ -98,10 +99,21 @@ export type AuthState = {
 }
 
 /**
- * The console's sign-in: `user`, the super-admin signed in; `baseDomain`, which tenants' host names end with;
- * `noSuperAdmins`, nobody can sign in yet (the first one is added on the server).
+ * The console's sign-in: `user`, the super-admin signed in (`external`: with single sign-on, so without a password or
+ * access tokens); `baseDomain`, which tenants' host names end with; `noSuperAdmins`, nobody can sign in yet (the first
+ * one is added on the server); `sso`, the console's own single sign-on, when it is set up.
  */
-export type ConsoleState = { user: { userName: string } | null; baseDomain: string; noSuperAdmins: boolean }
+export type ConsoleState = {
+  user: { userName: string; external?: boolean } | null
+  baseDomain: string
+  noSuperAdmins: boolean
+  sso?: { displayName: string; loginUrl: string } | null
+}
+
+/** Starts the console's single sign-on (a full-page navigation); comes back to `returnUrl`, one of its pages. */
+export function consoleSsoHref(sso: { loginUrl: string }, returnUrl: string): string {
+  return `${sso.loginUrl}?returnUrl=${encodeURIComponent(returnUrl)}`
+}
 
 /** Starts single sign-on (a full-page navigation); comes back to `redirect` (a same-app path) once signed in. */
 export function oidcLoginHref(redirect?: string): string {
@@ -3677,7 +3689,8 @@ export async function consoleLogout(): Promise<void> {
   await send('DELETE', '/api/console/session')
 }
 
-export type SuperAdmin = { id: number; userName: string; createdAt: string }
+/** `external`: made by single sign-on, which signs them in; they have no password. */
+export type SuperAdmin = { id: number; userName: string; createdAt: string; external?: boolean }
 
 export const superAdminsQuery = queryOptions({
   queryKey: ['console', 'super-admins'],
