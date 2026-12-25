@@ -296,7 +296,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// a filter; <see cref="FirstCopies"/>), which, with the aggregation by trace, spills to disk past
     /// <see cref="TraceSpillBytes"/>; on a server whose aggregations don't measure their own size, the aggregation spills
     /// by its keys (<see cref="SpillAggregationsByKeys"/>), on one thread. What still grows with the data: the candidate
-    /// ids (a set of every candidate trace's id, which doesn't spill before 26.11: newest first, a light search reads the newest of them
+    /// ids (a set of every candidate trace's id, which doesn't spill before 26.10: newest first, a light search reads the newest of them
     /// first, <see cref="TraceSearchWindowSteps"/>, and past <see cref="TraceSpillBytes"/> the search is refused,
     /// <see cref="CandidateSetSetting"/>) and, merging a spilled sort, a block and a read buffer per file (the
     /// sorted spans over the limit's share of a thread). (A GROUP BY with argMin, as the service map keeps its copies,
