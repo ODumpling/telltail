@@ -498,6 +498,7 @@ A piped query takes the events its filter selects (every event in the time range
 @Service = 'checkout' | stats count(*) by time(5m), @Level
 | eval kb = Bytes / 1024 | where kb > 100 | fields @Timestamp, @Service, kb | sort kb desc | limit 20
 | lookup owners on service = @Service | stats count(*) by team | sort count(*) desc
+@Level = 'Error' | stats count(*) as n by @Service, time(1h) | stats count(*) as busy_hours by @Service | where busy_hours > 3
 ```
 
 | Stage | Does |
@@ -506,7 +507,7 @@ A piped query takes the events its filter selects (every event in the time range
 | `eval <name> = <value>, ...` | Gives each event (or row) a field: a number or text expression, or a property |
 | `parse <text> '<regex>' as <name>, ...` | Gives each event a field for each capturing group of a [regular expression](#regular-expressions): the text it picks out of `text` |
 | `lookup <table> on <column> = <value> [ci]` | Gives each event the other columns of a [lookup table](/ingest/enrichment#lookup-tables-lookup) as fields: those of the row whose `column` is `value` (ignoring case with `ci`) |
-| `stats <aggregate> [as <name>], ... [by <key> [as <name>], ...]` | Groups the events: a row for each group, with a column for each key, then for each aggregate |
+| `stats <aggregate> [as <name>], ... [by <key> [as <name>], ...]` | Groups the events (after another `stats`, its rows): a row for each group, with a column for each key, then for each aggregate |
 | `sort <value> [asc\|desc], ...` | Sorts the rows |
 | `limit <n>` | Keeps the first `n` rows (1 to 10000) |
 | `fields <value> [as <name>], ...` | Makes the result these columns |
@@ -525,14 +526,30 @@ A field that `eval`, `parse` or `lookup` gives is named in the stages after it b
 
 `stats` takes the aggregates of an aggregate query's `select` (`count(*)`, `avg(Elapsed)`, `percentile(n, 95)`, ...) and its `group by` keys after `by` (`time(5m)`, properties, expressions), of the events and fields before it, and gives a row for each group, as [group by](#group-by) does. `as` names a column: `stats count(*) as n by @Service as service`.
 
-After `stats`, the stages work on its rows, and can name only its columns: a key or aggregate as written in `stats` (`@Service`, `time(5m)`, `count(*)`), or its `as` name, and fields made of them. A key that is an expression is named only by its `as` name (`by Bytes / 1024 as kb`): its text reads `Bytes`, which isn't a column. `| stats count(*), sum(Bytes) by @Service | where sum(Bytes) > 1000000 | eval avg_bytes = sum(Bytes) / count(*)`. A column that holds an attribute's JSON value compares and sorts as one: numbers by value, text as text. An integer in the 64-bit range sorts exactly, and compares exactly with an integer written as digits, as a property does (see [Values](#values)); compared with another column or an expression, it is a 64-bit floating-point comparison. A key holds the value it groups by, and a whole number stored with a decimal point or exponent (`9007199254740992.0`, `1e3`) groups as the integer it equals: so it compares exactly after `stats`, as an integer, where before it compares as a double (a stored `9007199254740992.0` matches `F = 9007199254740993` before `stats`, but its group doesn't after). A column of `@Level` (a key, or its `first` or `last`) compares with `<`, `<=`, `>` and `>=` by severity, as `@Level` does (`where @Level >= 'Warning'`). `typeof()` of an attribute's column gives the type of the value it holds (a JSON `null` groups with the missing values: null). A `time()` column is a bucket: sort by it or list it, but it isn't compared or computed with (filter `@Timestamp` before `stats`). A query has at most one `stats`. `lookup`, and a word search (a lone string, such as `'timeout'`), go before it.
+After `stats`, the stages work on its rows, and can name only its columns: a key or aggregate as written in `stats` (`@Service`, `time(5m)`, `count(*)`), or its `as` name, and fields made of them. A key that is an expression is named only by its `as` name (`by Bytes / 1024 as kb`): its text reads `Bytes`, which isn't a column. `| stats count(*), sum(Bytes) by @Service | where sum(Bytes) > 1000000 | eval avg_bytes = sum(Bytes) / count(*)`. A column that holds an attribute's JSON value compares and sorts as one: numbers by value, text as text. An integer in the 64-bit range sorts exactly, and compares exactly with an integer written as digits, as a property does (see [Values](#values)); compared with another column or an expression, it is a 64-bit floating-point comparison. A key holds the value it groups by, and a whole number stored with a decimal point or exponent (`9007199254740992.0`, `1e3`) groups as the integer it equals: so it compares exactly after `stats`, as an integer, where before it compares as a double (a stored `9007199254740992.0` matches `F = 9007199254740993` before `stats`, but its group doesn't after). A column of `@Level` (a key, or its `first` or `last`) compares with `<`, `<=`, `>` and `>=` by severity, as `@Level` does (`where @Level >= 'Warning'`). `typeof()` of an attribute's column gives the type of the value it holds (a JSON `null` groups with the missing values: null). A `time()` column is a bucket: sort by it or list it, but it isn't compared or computed with (filter `@Timestamp` before `stats`). `lookup`, and a word search (a lone string, such as `'timeout'`), go before the first `stats`.
+
+#### Stats of stats
+
+A query can have up to 4 `stats`. Each after the first groups the rows of the one before, as the first groups events: the average of per-service error counts, or the services whose hourly count was over a threshold in more than three hours.
+
+```tql
+@Level = 'Error' | stats count(*) as n by @Service | stats avg(n) as mean, max(n) as worst
+@Level = 'Error' | stats count(*) as n by @Service, time(1h) | where n > 100 | stats count(*) as busy_hours by @Service | where busy_hours > 3
+| stats count(*) as n by time(1h) | stats max(n) as peak by time(1d)
+| stats count(*) as n by @Service | sort n desc | limit 5 | stats sum(n) as top5
+```
+
+- **Its aggregates** are `count(*)`, `count(x)`, `count(distinct x)`, `sum`, `avg`, `min`, `max` and `percentile` of the columns before it and expressions of them; an argument may name a column by its text (`max(count(*))`). `first()` and `last()` take events in time order, which the rows of `stats` have none of.
+- **Its keys** are columns, or expressions of them (named with `as` to name them after it). A key keeps its column's type: an attribute's JSON value groups and compares as one, and a column of `@Level` still compares by severity. `time(w)` buckets the time column of the `stats` before again, `w` a whole number of its buckets (`time(1h)` then `time(1d)`, not `time(90m)`); it needs one (the `stats` before grouped by `time(...)`).
+- **After it**, only its columns can be named (and fields made of them), and the last `stats` makes the result's columns. A `time()` key, or a key of the time column before, charts as a bucket of its width.
+- **`where`, `sort` and `limit`** after a `stats` work on its rows, up to the next `stats`. A `limit` there keeps the first rows in that `sort` order (then the default one, as [results](#results) order them, so rows that sort the same are the same on every store) for the next `stats` to group; a `sort` there without a `limit` changes nothing. A `stats` over no rows (all filtered out) without keys gives one row, as an aggregate query does.
 
 ### Order and columns
 
-`stats` can't follow `sort` or `limit`, and `where` and `sort` can't follow `limit`. Only the last `sort` counts, and of two `limit`s the smaller.
+The first `stats` can't follow `sort` or `limit`, and `where` and `sort` can't follow `limit` (until the next `stats`). Only the last `sort` counts, and of two `limit`s the smaller; after a `stats`, these are each of its own rows (see [Stats of stats](#stats-of-stats)).
 
 - **Without `stats`**, there is a row for each event: its `@Timestamp`, `@Level` and `@Message`, then each field in the order it was first given. Rows are the newest events first, unless sorted; events that sort the same are newest first.
-- **With `stats`**, its columns, then each field given after it. Rows are in the order of an aggregate query's [results](#results) unless sorted (which breaks ties).
+- **With `stats`**, the last one's columns, then each field given after it. Rows are in the order of an aggregate query's [results](#results) unless sorted (which breaks ties).
 - **`fields`** makes the result its columns, in order: a property, a field, a column of `stats` (after it), or an expression, named by `as` or as written (`count(*)`, `` `kb sent` ``). Fields named with `as` can be used after it. A name may not appear twice.
 
 Column types are those of [results](#results), and `@Timestamp` is a `time`, `@Id` a `string`. A `stats` column named by `as` charts as what it is: a count's empty buckets are 0, and a `time()` bucket keeps its width (`POST /api/query` gives its text as `of`). A result with a `time()` key charts on the Events page; any other is a table. Without a `limit`, `POST /api/query` returns at most 1000 rows (its own `limit` can ask for more).
@@ -609,6 +626,7 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | Attribute reads of a piped query as it runs (each field counted at each use) | 512 |
 | Columns of a piped query | 64 |
 | Capturing groups of a `parse` stage's regular expression | 8 |
+| `stats` stages in one query | 4 |
 | `lookup` stages in one query | 4 |
 | Rows of a table a query looks up | 10000 |
 | Size of a table a query looks up (as uploaded) | 1 MB |

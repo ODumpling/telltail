@@ -25,6 +25,9 @@ public static partial class TqlParser
     /// </summary>
     public const int MaxParseGroups = 8;
 
+    /// <summary>Most <c>stats</c> stages in a piped query (each after the first groups the rows of the one before).</summary>
+    public const int MaxStats = 4;
+
     /// <summary>The stages of a piped query, as written after <c>|</c>.</summary>
     public static readonly IReadOnlyList<string> PipeStages = ["where", "eval", "parse", "lookup", "stats", "sort", "limit", "fields"];
 
@@ -200,8 +203,9 @@ public static partial class TqlParser
             return query;
         }
 
-        // What the stages so far have made: the stages, the result's columns (by name, in order), the stats stage's
-        // aggregates and keys, and what a later stage may follow.
+        // What the stages so far have made: the stages, the result's columns (by name, in order), the first stats stage's
+        // aggregates and keys, the stats stages' columns, and what a later stage may follow (in the part of the last stats,
+        // if any: sort and limit are each part's own).
         private sealed class PipelineState
         {
             public List<PipeStage> Stages { get; } = [];
@@ -218,7 +222,17 @@ public static partial class TqlParser
 
             public List<GroupKey> Keys { get; } = [];
 
-            public bool Stats { get; set; }
+            public bool Stats => StatsCount > 0;
+
+            public int StatsCount { get; set; }
+
+            // The stats columns so far (the next one's StatsColumn.Index), and the index of the last stats' first aggregate.
+            public int StatsColumns { get; set; }
+
+            public int FirstAggregate { get; set; }
+
+            // The last stats' time key, if it has one: its column and its buckets' width.
+            public (StatsColumn Column, TimeSpan Width)? TimeKey { get; set; }
 
             public bool Sorted { get; set; }
 
@@ -488,12 +502,13 @@ public static partial class TqlParser
 
         private Parsed ParseStatsStage(Token keyword, PipelineState pipeline)
         {
-            if (pipeline.Stats)
+            if (pipeline.StatsCount == MaxStats)
             {
-                throw new TqlException("A piped query has one stats stage.", keyword.Span);
+                throw new TqlException($"Too many stats stages (over {MaxStats}).", keyword.Span);
             }
 
-            if (pipeline.Sorted || pipeline.Limit is not null)
+            // After a stats, a sort or limit is of its rows (a part's own; see Pipeline.Parts), which a later stats groups.
+            if (!pipeline.Stats && (pipeline.Sorted || pipeline.Limit is not null))
             {
                 throw new TqlException("stats can't follow sort or limit: it groups all the events; sort and limit its rows after it.", keyword.Span);
             }
@@ -530,7 +545,12 @@ public static partial class TqlParser
                     }
 
                     var key = ParseGroupKey();
-                    if (key is TimeBucket && keys.OfType<TimeBucket>().Any())
+                    if (_scope!.Events is not null)
+                    {
+                        key = RowsKey(key, pipeline);
+                    }
+
+                    if (key.Type == ColumnType.Time && keys.Any(k => k.Type == ColumnType.Time))
                     {
                         throw new TqlException("Group by one time(...) only.", key.Span);
                     }
@@ -541,11 +561,14 @@ public static partial class TqlParser
                 while (TrySkip(TokenKind.Comma));
             }
 
-            // The rows: a column per key then per aggregate, named by its as name or its text.
+            // The rows: a column per key then per aggregate (numbered on from the columns of the stats before), named by its
+            // as name or its text.
             var rows = new PipeScope(_scope);
             var output = new List<(string Name, Operand Value)>();
             var nodes = keys.Cast<TqlNode>().Concat(aggregates).ToList();
             var names = keyNames.Concat(aggregateNames).ToList();
+            var start = pipeline.StatsColumns;
+            (StatsColumn Column, TimeSpan Width)? timeKey = null;
             for (var i = 0; i < nodes.Count; i++)
             {
                 var name = names[i] is { } given ? TqlNames.Name(given) : nodes[i].ToString()!;
@@ -560,7 +583,8 @@ public static partial class TqlParser
                     rows.Unnamed.Add(name);
                 }
 
-                // A key of @Level, or its first or last; else one that may hold a level (an if that can give it).
+                // A key of @Level (or of a column of it), or its first or last; else one that may hold a level (an if that
+                // can give it).
                 var held = nodes[i] switch
                 {
                     PropertyGroup { Property: var key } => key,
@@ -568,9 +592,18 @@ public static partial class TqlParser
                     Aggregate { Function: AggregateFunction.First or AggregateFunction.Last, Argument: { } argument } => argument,
                     _ => null,
                 };
-                var level = held is Property p && Resolve(p) is BuiltInProperty { Field: Query.BuiltIn.Level };
-                var text = nodes[i].ToString()!;
-                var column = new StatsColumn(i, type, name, nodes[i].Span)
+                var level = held is Property p && (Resolve(p) is BuiltInProperty { Field: Query.BuiltIn.Level } || IsLevelColumn(p));
+
+                // A time key says its buckets' width (charts read it): time(w), or a time column of the stats before (whose
+                // buckets it keeps) as its time(w).
+                var width = nodes[i] switch
+                {
+                    TimeBucket bucket => bucket.Width,
+                    GroupKey { Type: ColumnType.Time } => pipeline.TimeKey!.Value.Width,
+                    _ => (TimeSpan?)null,
+                };
+                var text = width is { } w ? new TimeBucket(w, default).ToString() : nodes[i].ToString()!;
+                var column = new StatsColumn(start + i, type, name, nodes[i].Span)
                 {
                     Level = level,
                     MayBeLevel = !level && held is not null && ReadsLevel(held),
@@ -578,16 +611,53 @@ public static partial class TqlParser
                 };
                 rows.Fields[name] = new ComputedProperty(names[i] ?? name, column, nodes[i].Span) { Local = name, Nodes = 1 };
                 output.Add((name, rows.Fields[name]));
+                if (width is { } time)
+                {
+                    timeKey = (column, time);
+                }
             }
 
-            pipeline.Stats = true;
-            pipeline.Aggregates.AddRange(aggregates);
-            pipeline.Keys.AddRange(keys);
+            if (!pipeline.Stats)
+            {
+                pipeline.Aggregates.AddRange(aggregates);
+                pipeline.Keys.AddRange(keys);
+            }
+
+            // A new part: its rows aren't sorted or limited yet.
+            pipeline.StatsCount++;
+            pipeline.StatsColumns = start + nodes.Count;
+            pipeline.FirstAggregate = start + keys.Count;
+            pipeline.TimeKey = timeKey;
+            pipeline.Sorted = false;
+            pipeline.Limit = null;
+            pipeline.LimitSpan = null;
             pipeline.Output = output;
             _scope = rows;
             return new(
-                new StatsStage(aggregates, aggregateNames, keys, keyNames, TextSpan.Between(keyword.Span, _previous.Span)),
+                new StatsStage(aggregates, aggregateNames, keys, keyNames, TextSpan.Between(keyword.Span, _previous.Span)) { Index = start },
                 keys.Count > 0 ? "a comma" : "a comma, by");
+        }
+
+        // A key of a later stats (of the rows of the one before): time(w) buckets that one's time column again, w a whole
+        // number of its buckets; any other key is a value of its rows, as after it.
+        private static GroupKey RowsKey(GroupKey key, PipelineState pipeline)
+        {
+            if (key is not TimeBucket bucket)
+            {
+                return key;
+            }
+
+            if (pipeline.TimeKey is not { } before)
+            {
+                throw new TqlException("time() needs a time column: the stats before didn't group by time(...).", key.Span);
+            }
+
+            if (bucket.Width.Ticks % before.Width.Ticks != 0)
+            {
+                throw new TqlException($"{bucket} isn't a whole number of the {new TimeBucket(before.Width, default)} buckets before it.", key.Span);
+            }
+
+            return bucket with { Column = before.Column };
         }
 
         private Parsed ParseSortStage(Token keyword, PipelineState pipeline)
@@ -786,15 +856,15 @@ public static partial class TqlParser
             return field;
         }
 
-        // Whether a value of the stats rows reads an aggregate's column (keys: how many columns are keys), each field
-        // walked once however often it is used.
-        private static bool ReadsAggregate(Operand value, int keys)
+        // Whether a value of the last stats' rows reads an aggregate's column (firstAggregate: the index of its first), each
+        // field walked once however often it is used.
+        private static bool ReadsAggregate(Operand value, int firstAggregate)
         {
             var seen = new HashSet<TqlNode>(ReferenceEqualityComparer.Instance);
             var pending = new Stack<TqlNode>([value]);
             while (pending.TryPop(out var node))
             {
-                if (node is StatsColumn column && column.Index >= keys)
+                if (node is StatsColumn column && column.Index >= firstAggregate)
                 {
                     return true;
                 }
@@ -853,7 +923,8 @@ public static partial class TqlParser
                 StatsColumn s => s.Type,
                 _ => resolved.KeyType(),
             };
-            var aggregate = pipeline.Stats && (resolved is StatsColumn s2 ? s2.Index >= pipeline.Keys.Count : type == ColumnType.Number && ReadsAggregate(value, pipeline.Keys.Count));
+            // (After the last stats only its columns can be named: one past its keys is its aggregates'.)
+            var aggregate = pipeline.Stats && (resolved is StatsColumn s2 ? s2.Index >= pipeline.FirstAggregate : type == ColumnType.Number && ReadsAggregate(value, pipeline.FirstAggregate));
             var of = resolved is StatsColumn s3 ? s3.Of ?? s3.Name : null;
             return new PipelineColumn(name, value, type, aggregate ? ColumnKind.Aggregate : ColumnKind.Group, of == name ? null : of);
         }

@@ -9,10 +9,9 @@ public static partial class SqlTranslator
         // A piped query (see Pipeline) as one statement. The events: the source, each lookup's rows joined on the text of
         // its value (at most one row a key, or a lower-cased key with ci), filtered by the caller's conditions, the query's
         // filter and the where stages before stats. Without stats, its columns of those, sorted (by the last sort, then
-        // newest first) and limited. With it, its keys and aggregates (columns tql_c0.., grouped by the keys) in a
-        // subquery, whose rows the stages after it filter (an outer WHERE), sort (by the last sort, then stats' default
-        // order) and limit; a field is its definition written out where it is used, a column of the stats rows read from
-        // its alias.
+        // newest first) and limited. With it, the last stats' rows (see StatsRows) in a subquery, whose rows the stages
+        // after it filter (an outer WHERE), sort (by its part's last sort, then its default order) and limit; a field is
+        // its definition written out where it is used, a column of the stats rows read from its alias.
         public SqlStatement Pipeline(AggregateQuery query, Pipeline pipeline, string source, IReadOnlyList<string> conditions, string limit)
         {
             var from = new StringBuilder(source);
@@ -35,9 +34,9 @@ public static partial class SqlTranslator
             }
 
             where.AddRange(pipeline.EventConditions.Select(c => Condition(c).ToString()));
-            if (pipeline.Stats is { } stats)
+            if (pipeline.Parts is { Count: > 0 } parts)
             {
-                return Stats(pipeline, stats, from.ToString(), where, limit);
+                return Stats(pipeline, parts, from.ToString(), where, limit);
             }
 
             var sql = new StringBuilder("SELECT ");
@@ -55,49 +54,91 @@ public static partial class SqlTranslator
         // itself on their keys), then the stages after it, as over the events.
         public SqlStatement RollupPipeline(AggregateQuery query, Pipeline pipeline, string source, Predicate? residual, string limit)
         {
-            var stats = pipeline.Stats ?? throw new InvalidOperationException("A piped query without stats isn't read from a rollup.");
-            Query(query);
-            return Stats(pipeline, stats, source, residual is null ? [] : [Condition(residual).ToString()], limit);
-        }
-
-        // The stats stage's keys and aggregates over the rows of from that meet where, then the stages after it.
-        private SqlStatement Stats(Pipeline pipeline, StatsStage stats, string from, List<string> where, string limit)
-        {
-            var keys = stats.Keys.Select((k, i) => $"{GroupKey(k)} AS {StatsAlias(i)}");
-            var aggregates = stats.Aggregates.Select((a, i) => $"{Aggregate(a)} AS {StatsAlias(stats.Keys.Count + i)}");
-            var inner = new StringBuilder("SELECT ").AppendJoin(", ", keys.Concat(aggregates)).Append(" FROM ").Append(from);
-            Where(inner, where);
-            if (stats.Keys.Count > 0)
+            if (pipeline.Parts is not [_] parts)
             {
-                inner.Append(" GROUP BY ").AppendJoin(", ", Enumerable.Range(0, stats.Keys.Count).Select(StatsAlias));
+                throw new InvalidOperationException("Only a piped query of one stats is read from a rollup.");
             }
 
-            var sql = new StringBuilder("SELECT ");
-            sql.AppendJoin(", ", pipeline.Columns.Select((c, i) => $"{Output(c.Value)} AS tql_o{i}")).Append(" FROM (").Append(inner).Append(") AS tql_s");
-            Where(sql, [.. pipeline.RowConditions.Select(c => Condition(c).ToString())]);
+            Query(query);
+            return Stats(pipeline, parts, source, residual is null ? [] : [Condition(residual).ToString()], limit);
+        }
 
-            // The default order breaks ties: the time bucket (oldest first), the first aggregate (largest first), the other keys
-            // as they are, as a select orders them (an attribute's JSON by its text: Sol r5, so | limit 1 gives the row
-            // select ... limit 1 does; sort by a key orders its numbers by value).
-            // The first aggregate as a select orders it too: an attribute's JSON (first(), last()) by its number, then
-            // its text (Opus r6: not by the exact integer sort uses, or rows tied as doubles would swap).
-            var time = stats.Keys.Select((k, i) => (k, i)).Where(k => k.k is TimeBucket).Select(k => k.i).ToList();
-            var first = StatsAlias(stats.Keys.Count);
-            IEnumerable<string> firstOrder = stats.Aggregates[0].Type == ColumnType.Json
-                ? [$"{dialect.JsonTextNumber(first)} DESC NULLS LAST", $"{first} DESC NULLS LAST"]
-                : ColumnOrder(first, stats.Aggregates[0].Type, "DESC NULLS LAST");
-            var order = pipeline.Order.SelectMany(SortKey)
-                .Concat(time.Select(i => $"{StatsAlias(i)} ASC"))
-                .Concat(firstOrder)
-                .Concat(Enumerable.Range(0, stats.Keys.Count).Except(time).Select(i => $"{StatsAlias(i)} ASC NULLS LAST"))
-                .ToList();
-            if (order.Count > 0 && (stats.Keys.Count > 0 || pipeline.Order.Count > 0))
+        // The last stats' rows (see StatsRows) over the rows of from that meet where, then the stages after it.
+        private SqlStatement Stats(Pipeline pipeline, IReadOnlyList<PipelinePart> parts, string from, List<string> where, string limit)
+        {
+            var rows = StatsRows(parts, parts.Count - 1, from, where);
+            var last = parts[^1];
+            var sql = new StringBuilder("SELECT ");
+            sql.AppendJoin(", ", pipeline.Columns.Select((c, i) => $"{Output(c.Value)} AS tql_o{i}")).Append(" FROM (").Append(rows).Append(") AS tql_s");
+            Where(sql, [.. last.RowConditions.Select(c => Condition(c).ToString())]);
+            if (last.Stats.Keys.Count > 0 || last.Order.Count > 0)
             {
-                sql.Append(" ORDER BY ").AppendJoin(", ", order);
+                sql.Append(" ORDER BY ").AppendJoin(", ", PartOrder(last));
             }
 
             sql.Append(" LIMIT ").Append(limit);
             return new SqlStatement(sql.ToString(), Parameters);
+        }
+
+        // The rows of the stats of parts[at]: its keys and aggregates (columns tql_cN, numbered across the query) over the
+        // rows of from that meet where (the events: those conditions are theirs) for the first; for a later one, over the
+        // rows of the part before, filtered by its where stages and, when it has a limit, only its first rows in its order
+        // (its sort, then its default order: the same rows on every store), as the subquery tql_sN.
+        private StringBuilder StatsRows(IReadOnlyList<PipelinePart> parts, int at, string from, List<string> where)
+        {
+            var stats = parts[at].Stats;
+            if (at > 0)
+            {
+                var before = parts[at - 1];
+                var rows = StatsRows(parts, at - 1, from, where);
+                var conditions = before.RowConditions.Select(c => Condition(c).ToString()).ToList();
+                var name = "tql_s" + at;
+                if (before.Limit is { } count)
+                {
+                    var top = new StringBuilder("SELECT * FROM (").Append(rows).Append(") AS ").Append(name).Append("_r");
+                    Where(top, conditions);
+                    top.Append(" ORDER BY ").AppendJoin(", ", PartOrder(before)).Append(" LIMIT ").Append(Bind((long)count, SqlType.Integer));
+                    (from, where) = ($"({top}) AS {name}", []);
+                }
+                else
+                {
+                    (from, where) = ($"({rows}) AS {name}", conditions);
+                }
+            }
+
+            var keys = stats.Keys.Select((k, i) => $"{GroupKey(k)} AS {StatsAlias(stats.Index + i)}");
+            var aggregates = stats.Aggregates.Select((a, i) => $"{Aggregate(a)} AS {StatsAlias(stats.Index + stats.Keys.Count + i)}");
+            var sql = new StringBuilder("SELECT ").AppendJoin(", ", keys.Concat(aggregates)).Append(" FROM ").Append(from);
+            Where(sql, where);
+            if (stats.Keys.Count > 0)
+            {
+                sql.Append(" GROUP BY ").AppendJoin(", ", Enumerable.Range(stats.Index, stats.Keys.Count).Select(StatsAlias));
+            }
+
+            return sql;
+        }
+
+        // A part's row order: its last sort, then its stats' default order, which breaks ties: the time bucket (oldest
+        // first), the first aggregate (largest first), the other keys as they are, as a select orders them (an attribute's
+        // JSON by its text: Sol r5, so | limit 1 gives the row select ... limit 1 does; sort by a key orders its numbers by
+        // value). The first aggregate as a select orders it too: an attribute's JSON (first(), last()) by its number, then
+        // its text (Opus r6: not by the exact integer sort uses, or rows tied as doubles would swap).
+        private List<string> PartOrder(PipelinePart part)
+        {
+            var stats = part.Stats;
+            var keys = Enumerable.Range(stats.Index, stats.Keys.Count).ToList();
+            var time = keys.Where(i => stats.Keys[i - stats.Index].Type == ColumnType.Time).ToList();
+            var first = StatsAlias(stats.Index + stats.Keys.Count);
+            IEnumerable<string> firstOrder = stats.Aggregates[0].Type == ColumnType.Json
+                ? [$"{dialect.JsonTextNumber(first)} DESC NULLS LAST", $"{first} DESC NULLS LAST"]
+                : ColumnOrder(first, stats.Aggregates[0].Type, "DESC NULLS LAST");
+            return
+            [
+                .. part.Order.SelectMany(SortKey),
+                .. time.Select(i => $"{StatsAlias(i)} ASC"),
+                .. firstOrder,
+                .. keys.Except(time).Select(i => $"{StatsAlias(i)} ASC NULLS LAST"),
+            ];
         }
 
         private static void Where(StringBuilder sql, List<string> conditions)

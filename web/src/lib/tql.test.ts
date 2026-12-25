@@ -368,6 +368,20 @@ describe('tqlCompletions in piped queries', () => {
     expect(bucketPlus).not.toContain('time(5m) + (1)')
   })
 
+  it('names only the columns of the last stats after more than one', () => {
+    const second = piped('| stats count(*) as n by @Service, time(1h) | stats max(n) as peak, avg(n) by @Service | where ‸')
+    expect(second).toEqual(expect.arrayContaining(['peak', 'avg(n)', '@Service']))
+    expect(second).not.toContain('n')
+    expect(second).not.toContain('time(1h)')
+    expect(second).not.toContain('Elapsed')
+    // A later stats takes the columns before it (and fields made of them) for its aggregates and keys.
+    const argument = piped('| stats count(*) as n by @Service | eval half = n / 2 | stats sum(‸')
+    expect(argument).toEqual(expect.arrayContaining(['n', 'half', '@Service']))
+    expect(argument).not.toContain('Elapsed')
+    expect(piped('| stats count(*) as n by @Service, time(1h) | stats count(*) by ‸')).toEqual(expect.arrayContaining(['@Service', 'n', 'time(5m)']))
+    expect(piped('| stats count(*) as n by @Service | sort n desc | limit 3 | stats count(*) | ‸')).toEqual(stages)
+  })
+
   it('offers the fields earlier stages give, alongside properties', () => {
     const fields = piped("| parse @Message 'user=(\\w+) took (\\d+)' as user, ms | eval kb = Elapsed / 1024 | where ‸")
     expect(fields).toEqual(expect.arrayContaining(['user', 'ms', 'kb', '@Level', 'Elapsed', 'not']))

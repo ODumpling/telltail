@@ -49,7 +49,7 @@ A `select` query sent to `POST /api/query` (the Events chart, dashboard panels, 
   its `where`.
 
 A [piped query](/query/reference#piped-queries) reads one too when it asks what such a `select` does: a filter and
-`where` stages, then one `stats` (no other stage before it: no `eval`, `parse`, `lookup` or `fields`). It is read as the `select` of the `stats`
+`where` stages, then one `stats` (no other stage before it: no `eval`, `parse`, `lookup` or `fields`; and no later `stats`). It is read as the `select` of the `stats`
 aggregates, `where` the filter and those stages `and`-ed, `group by` its keys:
 `@Level = 'Error' | where @Service = 'api' | stats count(*) by time(1h)` reads a rollup as
 `select count(*) where @Level = 'Error' and @Service = 'api' group by time(1h)` would. The stages after `stats` (`where`, `sort`, `limit`, `eval`, `fields`) and its `as` names work on its

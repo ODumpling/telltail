@@ -947,8 +947,9 @@ public sealed record DurationLiteral(TimeSpan Value, TextSpan Span) : Literal(Sp
 /// </summary>
 /// <remarks>
 /// A piped query (<c>filter | stage | ...</c>, see <see cref="Pipeline"/>) parses to one too: <see cref="Where"/> is its
-/// filter (the text before the first <c>|</c>), <see cref="Aggregates"/> and <see cref="GroupBy"/> its <c>stats</c>
-/// stage's (none without one), <see cref="Limit"/> the fewest rows a <c>limit</c> stage keeps, and
+/// filter (the text before the first <c>|</c>), <see cref="Aggregates"/> and <see cref="GroupBy"/> its first <c>stats</c>
+/// stage's (none without one; a later one's are its own), <see cref="Limit"/> the fewest rows a <c>limit</c> stage of the
+/// result keeps (after the last <c>stats</c>, with one), and
 /// <see cref="Pipeline"/> the stages, which decide the rest (its <see cref="Having"/> and <see cref="OrderBy"/> are
 /// unused).
 /// </remarks>
@@ -1156,6 +1157,12 @@ public enum ColumnType
 /// </summary>
 public sealed record TimeBucket(TimeSpan Width, TextSpan Span) : GroupKey(Span)
 {
+    /// <summary>
+    /// In a piped query's later <c>stats</c>: the time column of the <c>stats</c> before it, whose buckets this one buckets
+    /// again (<see cref="Width"/> a whole number of theirs); null for buckets of <c>@Timestamp</c>.
+    /// </summary>
+    public StatsColumn? Column { get; init; }
+
     public override ColumnType Type => ColumnType.Time;
 
     public override string ToString() => $"time({FormatWidth(Width)})";

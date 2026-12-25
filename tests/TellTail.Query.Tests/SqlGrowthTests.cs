@@ -193,6 +193,30 @@ public sealed class SqlGrowthTests
         }
     }
 
+    /// <summary>
+    /// A piped query's later <c>stats</c> read the rows of the one before as a subquery, written once: its SQL grows
+    /// linearly with its size however many there are, with a limit before each (a top-N in the subquery) or not.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Sql_of_stats_of_stats_grows_linearly_with_their_size(bool limited)
+    {
+        for (var stats = 1; stats <= TqlParser.MaxStats; stats++)
+        {
+            var text = "| stats count(*) as c0, sum(Bytes) as s0, percentile(Elapsed, 95) as p0 by @Service, time(1h) as t0"
+                + string.Concat(Enumerable.Range(1, stats - 1).Select(i =>
+                    (limited ? $" | sort c{i - 1} desc, s{i - 1} | limit 5" : "")
+                    + $" | stats count(*) as c{i}, sum(s{i - 1}) as s{i}, percentile(p{i - 1}, 95) as p{i} by @Service, time(1d) as t{i}"));
+            var query = TqlParser.ParseAggregate(text);
+            foreach (var dialect in new ISqlDialect[] { ClickHouseDialect.Instance, DuckDbDialect.Instance })
+            {
+                var sql = SqlTranslator.TranslateAggregate(query, dialect, "events", [], "100").Sql;
+                Assert.True(sql.Length <= MaxPerNode * query.Size(), $"{dialect.GetType().Name}, {stats} stats: {sql.Length:N0} characters for {query.Size()} nodes");
+            }
+        }
+    }
+
     /// <summary><c>first</c> and <c>last</c> write their argument once.</summary>
     [Fact]
     public void First_and_last_write_their_argument_once()
