@@ -184,6 +184,17 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
             Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
         }
 
+        // Back on its old settings, the server doesn't start it: it would write to ClickHouse too.
+        await using (var old = TellTailFactory.WithDataPath(_data, Before()))
+        {
+            var root = await old.SuperAdminAsync();
+            JsonElement entry = default;
+            await Tenancy.EventuallyAsync(
+                async () => (entry = await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("status").GetString() == "failed", "acme to fail");
+            Assert.Contains("was started and didn't finish. Finish it with TellTail.Server migrate events", entry.GetProperty("error").GetString(), StringComparison.Ordinal);
+            Assert.Contains($"drop its ClickHouse database {stores.Tenant.DatabaseName}", entry.GetProperty("error").GetString(), StringComparison.Ordinal);
+        }
+
         var (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
         Assert.True(exitCode == 0 && output.Contains("An earlier run didn't finish", StringComparison.Ordinal), output);
         await using var server = TellTailFactory.WithDataPath(_data, after);
@@ -314,6 +325,15 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         await MakeAsync("acme");
         var after = After();
         var registry = Path.Combine(_data, "tenants", "registry.db");
+
+        // A super-admin's access token comes along, their session doesn't.
+        var sqlite = new TenantRegistry(new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(Before()!).Build(), _data), TimeProvider.System);
+        var admin = Assert.Single(await sqlite.ListSuperAdminsAsync(Ct));
+        var session = (await sqlite.CreateSessionAsync(admin, Ct))!;
+        var sessionId = (await sqlite.FindTokenAsync(session, SuperAdminTokenKind.Session, Ct))!.Id;
+        var (_, token) = (await sqlite.CreateTokenAsync(admin.Id, sessionId, "deploys", TimeSpan.FromDays(1), Ct))!.Value;
+        SqliteConnection.ClearAllPools();
+
         await using (var open = new SqliteConnection($"Data Source={registry};Pooling=False"))
         {
             await open.OpenAsync(Ct);
@@ -336,6 +356,9 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         Assert.True(exitCode == 0, output);
         Assert.Equal(["acme"], (await postgres.ListAsync(Ct)).Select(t => t.Slug));
         Assert.Single(await postgres.ListSuperAdminsAsync(Ct));
+        Assert.NotNull(await postgres.FindTokenAsync(token, SuperAdminTokenKind.Access, Ct));
+        Assert.Null(await postgres.FindTokenAsync(session, SuperAdminTokenKind.Session, Ct));
+        Assert.Contains(await postgres.AuditAsync(null, 100, Ct), e => e.Action == TenantAuditActions.TenantCreate && e.TargetId == "acme");
     }
 
     [Theory]

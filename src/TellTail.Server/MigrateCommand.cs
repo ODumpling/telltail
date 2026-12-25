@@ -96,6 +96,19 @@ public static class MigrateCommand
             return 2;
         }
 
+        // Each tenant's are made from these (TenantStorage.Of). The messages may quote them; don't echo them.
+        if (storage.ClickHouse is not null && !Valid(() => new ClickHouseClientSettings(storage.ClickHouse)))
+        {
+            await error.WriteLineAsync("Storage:ClickHouse:ConnectionString is not a valid ClickHouse connection string.");
+            return 2;
+        }
+
+        if (storage.Postgres is not null && !Valid(() => new NpgsqlConnectionStringBuilder(storage.Postgres)))
+        {
+            await error.WriteLineAsync("Metadata:ConnectionString is not a valid PostgreSQL connection string.");
+            return 2;
+        }
+
         if (!Directory.Exists(dataPath))
         {
             await error.WriteLineAsync($"No data folder at {dataPath}; set Storage:DataPath to the server's data folder.");
@@ -167,6 +180,19 @@ public static class MigrateCommand
         return results is [(_, Moved.Done)] ? 0 : 1;
 
         static string List(List<string> slugs) => slugs.Count == 0 ? "none" : string.Join(", ", slugs);
+
+        static bool Valid(Func<object> parse)
+        {
+            try
+            {
+                parse();
+                return true;
+            }
+            catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException or KeyNotFoundException)
+            {
+                return false;
+            }
+        }
     }
 
     private enum Moved
@@ -190,32 +216,39 @@ public static class MigrateCommand
             return Moved.AlreadyThere;
         }
 
-        var stores = storage.Of(tenant);
-        string? refused = null;
+        TenantStores stores = null!;
+        Failure? failed = null;
         if (from != (events ? StorageOptions.EmbeddedProvider : TenantStorage.SqliteProvider))
         {
-            refused = $"Its {what} {(events ? "are" : "is")} in {from}: moving {(events ? "them" : "it")} to {to} isn't supported.";
+            failed = new($"Its {what} {(events ? "are" : "is")} in {from}: moving {(events ? "them" : "it")} to {to} isn't supported.", Final: true);
         }
         else if (tenant.State is not (TenantState.Active or TenantState.Disabled))
         {
-            refused = tenant.State switch
+            failed = new(tenant.State switch
             {
                 TenantState.Adopting => "It is being adopted: run the same tenants adopt command again to finish that first.",
                 TenantState.Deleting => "It is being deleted: delete it again in the console to finish that.",
                 _ => "It is left from a creation that was cut off: delete it in the console.",
-            };
-        }
-        else if (TenantStorage.OwnerOfFolder(stores.DataPath) != tenant.Id.ToString("N", System.Globalization.CultureInfo.InvariantCulture))
-        {
-            refused = $"Its folder {stores.DataPath} isn't there, or isn't marked as its own ({TenantStorage.OwnerFileName}).";
-        }
-
-        Failure? failed;
-        if (refused is not null)
-        {
-            failed = new(refused, Final: true);
+            }, Final: true);
         }
         else
+        {
+            // One tenant's unreadable folder doesn't stop the others (--all-tenants).
+            try
+            {
+                stores = storage.Of(tenant);
+                if (TenantStorage.OwnerOfFolder(stores.DataPath) != tenant.Id.ToString("N", System.Globalization.CultureInfo.InvariantCulture))
+                {
+                    failed = new($"Its folder {stores.DataPath} isn't there, or isn't marked as its own ({TenantStorage.OwnerFileName}).", Final: true);
+                }
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                failed = new(e.GetBaseException().Message);
+            }
+        }
+
+        if (failed is null)
         {
             // Recorded while the source is still held: a server on the old settings can't start the tenant before the registry
             // says where its data is now, after which it can't start it at all.
@@ -264,11 +297,23 @@ public static class MigrateCommand
             return Moved.Failed;
         }
 
-        var moved = await registry.FindAsync(tenant.Slug, CancellationToken.None) ?? tenant;
+        // Recorded already: what it says next is only a hint.
+        Tenant? moved;
+        try
+        {
+            moved = await registry.FindAsync(tenant.Slug, CancellationToken.None);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            moved = null;
+        }
+
         await output.WriteLineAsync(
-            storage.MoveCommands(moved) is [_, ..] rest
-                ? $"  Moved. It starts once the rest of its data is moved too: {string.Join(", then ", rest)}."
-                : moved.State == TenantState.Active ? "  Moved. A running server starts it within seconds." : "  Moved. It starts once it is enabled.");
+            moved is null ? "  Moved."
+            : storage.MoveCommands(moved) is [_, ..] rest ? $"  Moved. It starts once the rest of its data is moved too: {string.Join(", then ", rest)}."
+            : moved.StorageProvider != storage.StorageProvider || moved.MetadataProvider != storage.MetadataProvider
+                ? $"  Moved. It doesn't start with the server's settings, though: the rest of its data would have to move the other way, which isn't supported (its events are in {moved.StorageProvider}, its metadata in {moved.MetadataProvider})."
+            : moved.State == TenantState.Active ? "  Moved. A running server starts it within seconds." : "  Moved. It starts once it is enabled.");
         return Moved.Done;
     }
 
@@ -363,12 +408,29 @@ public static class MigrateCommand
                 }
 
                 await output.WriteLineAsync($"  Its events were copied and verified by an earlier run, which stopped before recording it.");
-                return await record();
+                return await RecordAsync();
             }
 
             if (store.ArchivedTotals.Segments > 0)
             {
                 return new($"{store.ArchivedTotals.Segments} of its segments are in object storage (Storage:Archive): moving them isn't supported.", Final: true);
+            }
+
+            // Refused before anything is made for the move (its database, its state file), which would keep the tenant from
+            // starting on the embedded store (TenantStorage.CheckAsync).
+            if (EventMigrationState.Read(stores.DataPath) is null)
+            {
+                // How far the retention of the server a snapshot restored here came from may have deleted events stays in this
+                // store until the tenant takes it into its metadata: copied without it, ClickHouse would build late events into
+                // the rollups' buckets of the events it deleted.
+                if ((await store.ListRestoredRetentionAsync(cancellationToken)).Count > 0 && (await store.ListRollupsAsync(cancellationToken)).Count > 0)
+                {
+                    return new(
+                        "Its embedded store holds how far the retention of the server its snapshot was restored from may have deleted events, which it hasn't taken "
+                        + "into its metadata yet: run it on the embedded store (the server's old settings) with Rollups:Enabled=true until a rollup pass has run "
+                        + "(Rollups:Interval), then run this again.",
+                        Final: true);
+                }
             }
 
             var again = await storage.PrepareClickHouseAsync(stores.Tenant, cancellationToken);
@@ -380,8 +442,22 @@ public static class MigrateCommand
             // What it says last on failure is why, and what to do: the audit log has that too.
             var said = new LastLine(error);
             return await RunEventsAsync(stores.DataPath, stores.ClickHouse, cutover: true, unknownFrames, output, said, cancellationToken, store) == 0
-                ? await record()
+                ? await RecordAsync()
                 : new(said.Text ?? "The copy didn't finish.", Shown: said.Text is not null);
+        }
+
+        // Only once recorded: until then, keeping the tenant on the embedded store is still a way back.
+        async Task<Failure?> RecordAsync()
+        {
+            if (await record() is { } failed)
+            {
+                return failed;
+            }
+
+            await output.WriteLineAsync(
+                $"  Its embedded data ({DuckDbEventStore.FileName}, segments/ in {stores.DataPath}) is kept as it was and no longer read or written: "
+                + "delete it when you no longer need it.");
+            return null;
         }
     }
 
@@ -539,13 +615,30 @@ public static class MigrateCommand
         }
 
         // Last, so the server on Postgres starts (TenantRegistry.InitializeAsync refuses while this file lists tenants). With
-        // its log, should a connection have left one.
-        foreach (var suffix in new[] { "", "-wal", "-shm" })
+        // its log, should a connection have left one. A server started meanwhile has the file open: copied already, it is left
+        // to rename by hand.
+        var renamed = !TenantCommand.InUse(file);
+        try
         {
-            if (File.Exists(file + suffix))
+            foreach (var suffix in renamed ? ["", "-wal", "-shm"] : Array.Empty<string>())
             {
-                File.Move(file + suffix, moved + suffix);
+                if (File.Exists(file + suffix))
+                {
+                    File.Move(file + suffix, moved + suffix);
+                }
             }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            renamed = false;
+        }
+
+        if (!renamed)
+        {
+            await error.WriteLineAsync(
+                $"Copied, but {file} couldn't be renamed: it is in use. Stop the server, then rename it (and its -wal and -shm files, if any) to {moved} "
+                + "yourself, or run this again with --overwrite.");
+            return 1;
         }
 
         await output.WriteLineAsync(
@@ -723,15 +816,14 @@ public static class MigrateCommand
                 // How far the retention of the server a snapshot restored here came from may have deleted events stays in
                 // this store until the server takes it into its metadata (a rollup pass, or a cutover it runs): copied
                 // without it, ClickHouse would build late events into the rollups' buckets of the events it deleted.
-                if ((await store.ListRestoredRetentionAsync(cancellationToken)).Count > 0 && (await store.ListRollupsAsync(cancellationToken)).Count > 0)
+                // A tenant's is checked before its move starts (MoveEventsAsync).
+                if (tenantStore is null
+                    && (await store.ListRestoredRetentionAsync(cancellationToken)).Count > 0 && (await store.ListRollupsAsync(cancellationToken)).Count > 0)
                 {
                     await error.WriteLineAsync(
                         "The embedded store holds how far the retention of the server its snapshot was restored from may have deleted events, which the server hasn't "
-                        + (tenantStore is null
-                            ? "taken into its metadata yet: start the server with Rollups:Enabled=true until a rollup pass has run (Rollups:Interval), "
-                              + "then run this again; or cut over from the server's UI instead."
-                            : "taken into its metadata yet: start the tenant on the embedded store (the server's old settings) with Rollups:Enabled=true until a "
-                              + "rollup pass has run (Rollups:Interval), then run this again."));
+                        + "taken into its metadata yet: start the server with Rollups:Enabled=true until a rollup pass has run (Rollups:Interval), "
+                        + "then run this again; or cut over from the server's UI instead.");
                     return 1;
                 }
 
@@ -746,9 +838,11 @@ public static class MigrateCommand
                     $"Copied the buckets and progress of {migration.RollupsCopied} rollup(s)" + (kept > 0 ? $" ({kept} more copied by an earlier run, unchanged since)." : "."));
             }
 
-            await output.WriteLineAsync(
-                (tenantStore is null ? "Verified and switched: the server uses ClickHouse from its next start (unless Storage:Provider says otherwise). " : "Verified. ")
-                + $"The embedded data ({DuckDbEventStore.FileName}, segments/ in {dataPath}) is kept as it was and no longer read or written; delete it when no longer needed.");
+            // A tenant's embedded data is no longer read once its move is recorded, which MoveEventsAsync says.
+            await output.WriteLineAsync(tenantStore is null
+                ? "Verified and switched: the server uses ClickHouse from its next start (unless Storage:Provider says otherwise). "
+                  + $"The embedded data ({DuckDbEventStore.FileName}, segments/ in {dataPath}) is kept as it was and no longer read or written; delete it when no longer needed."
+                : "Verified.");
             return 0;
         }
         catch (VerificationFailedException e)
@@ -756,8 +850,8 @@ public static class MigrateCommand
             await WriteDaysAsync(error, e.Days);
             await error.WriteLineAsync($"{e.Summary} " + (tenantStore is null ? e.Recovery
                 : e.Retryable ? "Run the same command again: the check copies rows ClickHouse lacks."
-                : "Rows stored twice or differently in ClickHouse aren't fixed by a retry: keep the tenant on the embedded store (the server's old settings), "
-                  + $"or start its move over: drop its ClickHouse database and delete {EventMigrationState.FileName} in its folder, then run this again."));
+                : "Rows stored twice or differently in ClickHouse aren't fixed by a retry: drop its ClickHouse database and delete "
+                  + $"{EventMigrationState.FileName} in its folder, then run this again to start its move over, or keep it on the embedded store (the server's old settings)."));
             return 1;
         }
         catch (EventMigrationException e)

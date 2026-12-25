@@ -150,14 +150,17 @@ internal sealed class TenantStorage
                         + (OutOfReach(tenant) is null ? ", or delete the tenant." : " (to delete the tenant too).")));
         }
 
-        // A move to ClickHouse that copied, verified and cut over, then stopped before the registry recorded it: events
-        // stored here from now on would be missing there.
-        if (Embedded && CutOver(stores.DataPath))
+        // A move to ClickHouse that didn't finish (only those leave this file in a tenant's folder: a tenant has no migration of
+        // its own). Started on the embedded store, the tenant would write to ClickHouse too and stop compacting, and after a
+        // cutover, events stored here would be missing there.
+        if (Embedded && File.Exists(EventMigrationState.PathIn(stores.DataPath)))
         {
             throw new TenantStorageException(
-                "Its events were copied to ClickHouse by a move that stopped before it was recorded. Finish it with "
-                + $"TellTail.Server migrate events --to clickhouse --tenant {tenant.Slug} (with the server's settings for ClickHouse); or, to keep it on "
-                + $"the embedded store and copy its events again later, delete {EventMigrationState.PathIn(stores.DataPath)}.");
+                (CutOver(stores.DataPath)
+                    ? "Its events were copied to ClickHouse by a move that stopped before it was recorded. "
+                    : "A move of its events to ClickHouse was started and didn't finish. ")
+                + $"Finish it with TellTail.Server migrate events --to clickhouse --tenant {tenant.Slug} (with the server's settings for ClickHouse); or, to keep it "
+                + $"on the embedded store, delete {EventMigrationState.PathIn(stores.DataPath)} and drop its ClickHouse database {tenant.DatabaseName}.");
         }
 
         if (!stores.KeptInFolder && !File.Exists(Path.Combine(stores.DataPath, OwnerFileName)))
@@ -178,7 +181,7 @@ internal sealed class TenantStorage
         }
     }
 
-    /// <summary>Whether a move of the events in the folder to ClickHouse cut over; an unreadable state file says no.</summary>
+    /// <summary>Whether a move of the events in the folder to ClickHouse cut over; an unreadable state file says it didn't.</summary>
     private static bool CutOver(string dataPath)
     {
         try
