@@ -263,10 +263,12 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         Assert.Equal(1UL, Convert.ToUInt64(await clickHouse.ExecuteScalarAsync("SELECT count() FROM events", cancellationToken: Ct), System.Globalization.CultureInfo.InvariantCulture));
     }
 
-    [Fact]
-    public async Task The_audit_log_tells_a_tenant_from_an_earlier_one_of_its_slug_by_order_not_time()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_audit_log_tells_a_tenant_from_an_earlier_one_of_its_slug_by_order_not_time(bool postgres)
     {
-        var registry = new TenantRegistry(new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(Before()!).Build(), _data), TimeProvider.System);
+        var registry = new TenantRegistry(new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection((postgres ? After() : Before())!).Build(), _data), TimeProvider.System);
         await registry.InitializeAsync(Ct);
         var now = DateTimeOffset.UtcNow;
         Task AppendAsync(string action, string details, DateTimeOffset at, AuditOutcome outcome = AuditOutcome.Success) => registry.AppendAsync(

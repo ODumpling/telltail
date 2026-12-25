@@ -607,7 +607,8 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
     /// <summary>
     /// The newest audit entry of the action about the tenant, or null. Not one of an earlier tenant of its slug: only those after
-    /// its creation's (or adoption's) entry, by id rather than time, which nodes' clocks may not agree on.
+    /// its creation's (or adoption's) entry, by id rather than time, which nodes' clocks may not agree on; with none (a tenant
+    /// from before the audit log, or whose creation couldn't be recorded), all of the slug's.
     /// </summary>
     public async Task<AuditEntry?> LastAuditAsync(string action, Tenant tenant, CancellationToken cancellationToken)
     {
