@@ -91,6 +91,9 @@ internal sealed partial class TenantStorage
 
     public bool Embedded => StorageProvider == StorageOptions.EmbeddedProvider;
 
+    /// <summary>Whether tenants open their databases as their own users (<see cref="TenantDatabaseUserOptions.Enabled"/>).</summary>
+    public bool DatabaseUsers => _users.Enabled;
+
     /// <summary>The default tenant's Postgres database, which the registry is in too; null with SQLite.</summary>
     public string? Postgres => _postgres;
 

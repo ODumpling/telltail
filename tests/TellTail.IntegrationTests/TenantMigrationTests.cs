@@ -222,6 +222,7 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         Assert.NotNull(await registry.SetStateAsync(tenant.Id, [TenantState.Active], TenantState.Disabled, Ct));
         (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
         Assert.True(exitCode == 1 && output.Contains("But its database users couldn't be made", StringComparison.Ordinal), output);
+        Assert.Contains("once it is enabled, or run the same command again", output, StringComparison.Ordinal);
         after["Tenants:DatabaseUsers:Secret"] = "the tenants' database users' secret, for the moves' tests";
 
         // Only to its own database, as a start does.
@@ -235,6 +236,10 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
 
         (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
         Assert.True(exitCode == 0 && output.Contains("There already: acme.", StringComparison.Ordinal), output);
+        Assert.Contains("Its databases are handed to its users (Tenants:DatabaseUsers).", output, StringComparison.Ordinal);
+        var details = (await registry.AuditAsync(null, 100, Ct)).Where(e => e.Action == TenantAuditActions.TenantMigrate).Select(e => (e.Outcome, e.Details)).ToList();
+        Assert.Equal((AuditOutcome.Success, "events → ClickHouse: there already; its databases handed to its users"), details[0]);
+        Assert.StartsWith("events → ClickHouse: there already; left to do: its database users couldn't be made", details[1].Details, StringComparison.Ordinal);
         var own = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), _data);
         using var clickHouse = new ClickHouse.Driver.ClickHouseClient(own.Of(tenant).ClickHouse!);
         Assert.Equal(1UL, Convert.ToUInt64(await clickHouse.ExecuteScalarAsync("SELECT count() FROM events", cancellationToken: Ct), System.Globalization.CultureInfo.InvariantCulture));

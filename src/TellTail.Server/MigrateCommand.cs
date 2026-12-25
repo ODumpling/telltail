@@ -224,18 +224,40 @@ public static class MigrateCommand
 
             // What a run cut off after recording its move left. Its database users are the server's to make as it starts it,
             // which it doesn't while it is disabled: for a disabled one, here (as a move does).
-            var (deleted, left) = tenant.State is TenantState.Active or TenantState.Disabled
+            var (deleted, handedOver, left) = tenant.State is TenantState.Active or TenantState.Disabled
                 ? await FollowUpAsync(tenant, storage, handOver: tenant.State == TenantState.Disabled)
-                : (false, null);
+                : (false, false, null);
+            if (deleted)
+            {
+                await (named ? error : output).WriteLineAsync("  What its move left (its state file) is deleted now.");
+            }
+
+            if (handedOver)
+            {
+                await (named ? error : output).WriteLineAsync("  Its databases are handed to its users (Tenants:DatabaseUsers).");
+            }
+
+            // In the console's audit log, where the move said what it left.
+            if (deleted || handedOver || left is not null)
+            {
+                var done = string.Join(" and ", new[] { deleted ? "its state file deleted" : null, handedOver ? "its databases handed to its users" : null }.OfType<string>());
+                try
+                {
+                    await TenantCommand.AuditAsync(
+                        registry, TenantAuditActions.TenantMigrate, TenantConsole.TargetOf(tenant),
+                        $"{what} → {to}: there already" + (done.Length == 0 ? "" : $"; {done}") + (left is null ? "" : $"; left to do: {left}"),
+                        CancellationToken.None, left is null ? AuditOutcome.Success : AuditOutcome.Failure);
+                }
+                catch (Exception e)
+                {
+                    await error.WriteLineAsync($"  This couldn't be recorded in the console's audit log: {e.GetBaseException().Message}");
+                }
+            }
+
             if (left is not null)
             {
                 await error.WriteLineAsync($"  But {left}");
                 return Moved.Unfinished;
-            }
-
-            if (deleted)
-            {
-                await (named ? error : output).WriteLineAsync("  What its move left (its state file) is deleted now.");
             }
 
             return Moved.AlreadyThere;
@@ -371,12 +393,14 @@ public static class MigrateCommand
     /// <summary>
     /// What a recorded move leaves to do, each tried whatever the other did: deleting its state file
     /// (<see cref="DeleteState"/>), and, with <paramref name="handOver"/> and all its data where the server keeps it, handing
-    /// its databases to its users (EnsureUsersAsync). Returns whether a state file was deleted, and what is left, or null.
+    /// its databases to its users (EnsureUsersAsync, with Tenants:DatabaseUsers). Returns whether a state file was deleted,
+    /// whether its databases were handed over, and what is left, or null.
     /// </summary>
-    private static async Task<(bool Deleted, string? Left)> FollowUpAsync(Tenant tenant, TenantStorage storage, bool handOver)
+    private static async Task<(bool Deleted, bool HandedOver, string? Left)> FollowUpAsync(Tenant tenant, TenantStorage storage, bool handOver)
     {
         var (deleted, left) = DeleteState(tenant, storage);
-        if (handOver && tenant.StorageProvider == storage.StorageProvider && tenant.MetadataProvider == storage.MetadataProvider)
+        var handedOver = false;
+        if (handOver && storage.DatabaseUsers && tenant.StorageProvider == storage.StorageProvider && tenant.MetadataProvider == storage.MetadataProvider)
         {
             try
             {
@@ -384,6 +408,7 @@ public static class MigrateCommand
                 var stores = storage.Of(tenant);
                 await storage.CheckAsync(stores, CancellationToken.None);
                 await storage.EnsureUsersAsync(stores, CancellationToken.None);
+                handedOver = true;
             }
             catch (Exception e)
             {
@@ -396,7 +421,7 @@ public static class MigrateCommand
             }
         }
 
-        return (deleted, left);
+        return (deleted, handedOver, left);
     }
 
     /// <summary>
