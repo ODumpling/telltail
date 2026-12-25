@@ -866,7 +866,11 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         var observed = tracker.Observed;
         object Failure(string tenant, string exception, TimeSpan ago) => new Dictionary<string, object>
         {
-            ["message"] = "Failed", ["level"] = "Error", ["exception"] = exception, ["timestamp"] = DateTimeOffset.UtcNow - ago, ["Tenant"] = tenant,
+            ["message"] = "Failed",
+            ["level"] = "Error",
+            ["exception"] = exception,
+            ["timestamp"] = DateTimeOffset.UtcNow - ago,
+            ["Tenant"] = tenant,
         };
         (await admin.PostAsJsonAsync(
             "/api/ingest/json",
