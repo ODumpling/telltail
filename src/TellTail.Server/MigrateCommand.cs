@@ -371,7 +371,7 @@ public static class MigrateCommand
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                return (now, $"its database users couldn't be made, and it doesn't start until they are: {e.GetBaseException().Message}");
+                return (now, $"its database users couldn't be made, and it doesn't start until they are: {(e is TenantStorageException ? e.Message : e.GetBaseException().Message)}");
             }
         }
 
