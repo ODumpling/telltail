@@ -90,6 +90,8 @@ const usage: StorageUsage = {
     segmentBytes: 64 * 1024,
     sidecarBytes: 0,
     missingFramesFiles: [],
+    cutSegmentCount: 0,
+    cutSegmentBytes: 0,
     segments: [
       segment({
         id: 'p',
@@ -132,6 +134,7 @@ describe('Settings > Storage', () => {
     expect(stat('Metric segments')).toHaveTextContent(/^Metric segments1/)
     expect(stat('Metric segments')).toHaveTextContent(`${(30_000).toLocaleString()} data points · 128 KB`)
     expect(stat('Profile samples')).toHaveTextContent(`${(9_000).toLocaleString()}Hot table and segments · 64 KB`)
+    expect(stat('Profile segments')).not.toHaveTextContent('row groups')
     expect(stat('Profile segments')).toHaveTextContent(`Profile segments1${(8_000).toLocaleString()} samples · 64 KB`)
 
     expect(rows).toHaveLength(3)
@@ -183,9 +186,50 @@ describe('Settings > Storage', () => {
     expect(stat('Profile segments')).toHaveTextContent(`${(8_000).toLocaleString()} samples · 64 KB + 16 KB frames files`)
   })
 
+  // #312: profile segments cut into smaller row groups for deep stacks are counted, with their share of the segments' bytes;
+  // nothing is said while there are none (the default fixture).
+  it('counts profile segments cut into smaller row groups, with their share of the bytes', async () => {
+    stubStorage({
+      ...usage,
+      profiles: { ...usage.profiles, segmentCount: 4, segmentBytes: 64 * 1024, cutSegmentCount: 1, cutSegmentBytes: 16 * 1024 },
+    })
+
+    renderApp('/settings/storage')
+
+    await screen.findByRole('table', { name: 'Event segments' })
+    expect(stat('Profile segments')).toHaveTextContent(
+      `${(8_000).toLocaleString()} samples · 64 KB · 1 in smaller row groups for deep stacks: 16 KB (${(25).toLocaleString(undefined, { minimumFractionDigits: 1 })}%)`,
+    )
+  })
+
+  // #312 council r1: the share is rounded down, so one just under the docs' 20% threshold never reads as 20%.
+  it('rounds the share of cut profile segments down', async () => {
+    stubStorage({
+      ...usage,
+      profiles: { ...usage.profiles, segmentBytes: 100_000, cutSegmentCount: 1, cutSegmentBytes: 19_996 },
+    })
+
+    renderApp('/settings/storage')
+
+    await screen.findByRole('table', { name: 'Event segments' })
+    expect(stat('Profile segments')).toHaveTextContent(`(${(19.9).toLocaleString()}%)`)
+  })
+
+  it('shows a share of cut profile segments under a tenth of a percent as such', async () => {
+    stubStorage({
+      ...usage,
+      profiles: { ...usage.profiles, segmentBytes: 100_000_000, cutSegmentCount: 1, cutSegmentBytes: 50_000 },
+    })
+
+    renderApp('/settings/storage')
+
+    await screen.findByRole('table', { name: 'Event segments' })
+    expect(stat('Profile segments')).toHaveTextContent(`(<${(0.1).toLocaleString()}%)`)
+  })
+
   it('shows zero metric data points and profile samples when there are none, like spans', async () => {
     const none = { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, sidecarBytes: 0, segments: [] }
-    stubStorage({ ...usage, metrics: none, profiles: { ...none, missingFramesFiles: [] } })
+    stubStorage({ ...usage, metrics: none, profiles: { ...none, missingFramesFiles: [], cutSegmentCount: 0, cutSegmentBytes: 0 } })
 
     renderApp('/settings/storage')
 
