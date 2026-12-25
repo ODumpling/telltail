@@ -87,6 +87,8 @@ public sealed class Dataset(TellTailFactory server, CommittedEvents committed)
 
     public IProfileQuery Profiles => Server.Services.GetRequiredService<StoreReads>().Profiles;
 
+    public IServicePerformanceQuery ServicePerformance => Server.Services.GetRequiredService<StoreReads>().ServicePerformance;
+
     /// <summary>Every event written so far, as committed (before the store saw it).</summary>
     public CommittedEvents Committed => committed;
 
