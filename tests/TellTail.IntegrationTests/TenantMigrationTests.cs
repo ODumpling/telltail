@@ -554,6 +554,7 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         var postgres = new TenantRegistry(new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), Path.Combine(_data, "elsewhere")), TimeProvider.System);
         await postgres.InitializeAsync(Ct);
         await postgres.AddAsync("globex", "Globex", Ct);
+        postgres.AddConsoleKey("key-2", "<key id=\"2\" />");
         var (exitCode, output) = await Migrate(after, "registry", "--to", "postgres");
         Assert.True(exitCode == 1 && output.Contains("lists tenants already", StringComparison.Ordinal), output);
         Assert.True(File.Exists(registry));
