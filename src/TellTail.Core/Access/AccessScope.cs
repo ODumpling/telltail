@@ -81,6 +81,8 @@ public sealed class AccessScope
     /// A scope that refuses every read with <paramref name="problem"/> (as a policy that no longer parses does): for a
     /// caller whose policies can't be worked out yet, such as a user whose single sign-on groups aren't known. Restricted,
     /// with a <see cref="Key"/> no policy's scope has, so a live tail through it ends when the caller's scope is known.
+    /// It is <see cref="IsRefused"/>: it says nothing of what the caller will read, so it never covers another scope (nor
+    /// another refused one), and has no <see cref="PolicyKeys"/> to be compared by.
     /// </summary>
     public static AccessScope Refused(string problem)
     {
@@ -88,8 +90,11 @@ public sealed class AccessScope
 
         // Its one rule is no policy (id 0) and hides a name no policy can (NUL), so neither its Key nor its PolicyKeys is
         // ever a real scope's.
-        return new([new AccessRule(0, problem, null, ["\0refused"])], null, null, NoNames, NoNames, problem);
+        return new([new AccessRule(0, problem, null, ["\0refused"])], null, null, NoNames, NoNames, problem) { IsRefused = true };
     }
+
+    /// <summary>Made by <see cref="Refused"/>: what the caller may read isn't known yet, and they read nothing.</summary>
+    public bool IsRefused { get; private init; }
 
     /// <summary>The policies this scope combines, by id; empty when unrestricted.</summary>
     public IReadOnlyList<AccessRule> Rules { get; }
@@ -129,7 +134,7 @@ public sealed class AccessScope
     /// What each policy says (its filter and hidden names), hashed as <see cref="Key"/> is: a scope with every one of
     /// another's reads no more than that one, whatever became of the policies (edited, deleted, made again) since.
     /// </summary>
-    public IEnumerable<string> PolicyKeys => Rules.Select(r => Hash(ContentOf(r))).Distinct(StringComparer.Ordinal);
+    public IEnumerable<string> PolicyKeys => IsRefused ? [] : Rules.Select(r => Hash(ContentOf(r))).Distinct(StringComparer.Ordinal);
 
     /// <summary>
     /// The scope <paramref name="rules"/> make together (each policy once). A filter that doesn't parse for events and

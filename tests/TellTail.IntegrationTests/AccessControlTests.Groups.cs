@@ -169,6 +169,29 @@ public sealed partial class AccessControlTests
         Assert.Equal((2d, JsonValueKind.Null), (state.GetProperty("lastValue").GetDouble(), state.GetProperty("lastError").ValueKind));
     }
 
+    [Fact]
+    public async Task Users_whose_groups_arent_known_never_see_each_others_rules()
+    {
+        var a = await CreateUserAsync("ann", Role.Editor);
+        var b = await CreateUserAsync("ben", Role.Editor);
+        var ann = await SignInAsync("ann");
+        var bens = await CreateAlertAsync(
+            await SignInAsync("ben"),
+            new { title = "Ben's", query = "@Service = 'api'", @operator = ">", threshold = 0, window = "1m", interval = "10s", suppressFor = "5m", channelIds = Array.Empty<int>() });
+        Assert.Equal(HttpStatusCode.OK, (await ann.GetAsync($"/api/alerts/{bens}", Ct)).StatusCode);
+
+        // Both must sign in again: what either will read once known isn't, so neither sees (or changes) the other's rules.
+        await StoreGroupsAsync(_server, a, recorded: false);
+        await StoreGroupsAsync(_server, b, recorded: false);
+        await PolicyAsync(Contractors());
+
+        // A refused scope can't read rules at all, so each request is refused outright.
+        Assert.Equal(HttpStatusCode.Forbidden, (await ann.GetAsync("/api/alerts", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await ann.GetAsync($"/api/alerts/{bens}", Ct)).StatusCode);
+        Assert.False((await ann.DeleteAsync($"/api/alerts/{bens}", Ct)).IsSuccessStatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await _admin.GetAsync($"/api/alerts/{bens}", Ct)).StatusCode);
+    }
+
     /// <summary>
     /// As a single sign-on of <paramref name="userId"/> stores them: <paramref name="groups"/>, or with
     /// <paramref name="recorded"/> false, an external login whose groups no sign-in has recorded yet (after an upgrade).

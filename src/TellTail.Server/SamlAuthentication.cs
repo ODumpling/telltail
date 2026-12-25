@@ -525,8 +525,19 @@ public static class SamlAuthentication
                 }
             }
 
-            await ExternalSignIn.ApplyGroupsAsync(
-                db, audit, logger, time, Mapping, "SAML", user, identity.Groups, Options.Roles.Values.SelectMany(v => v), cancellationToken);
+            if (identity.GroupsOmitted)
+            {
+                logger.LogWarning(
+                    "SAML sign-in of {UserName}: the identity provider left {Attribute} out of the assertion (too many groups) and points elsewhere for them;"
+                    + " the user's groups stay as recorded before. Have it send only the groups TellTail needs",
+                    user.UserName,
+                    Options.RoleAttribute);
+            }
+            else
+            {
+                await ExternalSignIn.ApplyGroupsAsync(
+                    db, audit, logger, time, Mapping, "SAML", user, identity.Groups, Options.Roles.Values.SelectMany(v => v), cancellationToken);
+            }
 
             await audit.RecordAsync(AuditActions.Login, details: "SAML", actor: UserEndpoints.Actor(user), cancellationToken: cancellationToken);
             await held.CommitAsync(cancellationToken);

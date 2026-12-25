@@ -569,8 +569,9 @@ public static class LdapAuthentication
                 }
             }
 
+            // A user Windows sign-in (with LdapGroups) shares keeps the SIDs it recorded: the directory doesn't list them.
             await ExternalSignIn.ApplyGroupsAsync(
-                db, audit, logger, time, Mapping, "LDAP", user, entry.Groups, Options.Roles.Values.SelectMany(v => v), cancellationToken);
+                db, audit, logger, time, Mapping, "LDAP", user, entry.Groups, Options.Roles.Values.SelectMany(v => v), cancellationToken, keep: PolicyGroups.IsSid);
 
             if (user.AccessFailedCount > 0
                 && !ExternalSignIn.Succeeded(logger, "LDAP", await users.ResetAccessFailedCountAsync(user), "reset the failed attempts of"))

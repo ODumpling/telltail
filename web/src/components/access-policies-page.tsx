@@ -220,8 +220,19 @@ type FormState = {
   hidden: string
   roles: Role[]
   groups: string[]
+  /** A group typed and not added yet: saving adds it. */
+  groupText: string
   userIds: string[]
   apiKeyIds: number[]
+}
+
+/** `groups` and those of `text` (one a line, trimmed) not listed yet. */
+function withGroups(groups: string[], text: string): string[] {
+  const added = text
+    .split(/\r?\n/)
+    .map((g) => g.trim())
+    .filter((g) => g.length > 0 && !groups.includes(g))
+  return added.length > 0 ? [...groups, ...new Set(added)] : groups
 }
 
 /** The distinct groups users were last recorded in, for suggestions. */
@@ -231,11 +242,13 @@ function knownGroups(users: User[]): string[] {
 
 /**
  * The groups a policy lists, as chips: typed (or picked from the groups users were last recorded in) and added with
- * Enter or the Add button, one per line when pasted. No commas split them: a DN holds commas.
+ * Enter or the Add button, one per line when pasted. No commas split them: a DN holds commas. What is typed and not added
+ * yet (`text`) is the form's, which adds it on save.
  */
 function GroupsInput({
   id,
   groups,
+  text,
   suggestions,
   invalid,
   describedBy,
@@ -243,20 +256,14 @@ function GroupsInput({
 }: {
   id: string
   groups: string[]
+  text: string
   suggestions: string[]
   invalid: boolean
   describedBy: string | undefined
-  onChange: (groups: string[]) => void
+  onChange: (groups: string[], text: string) => void
 }) {
-  const [text, setText] = useState('')
-  const add = (value: string) => {
-    const added = value
-      .split(/\r?\n/)
-      .map((g) => g.trim())
-      .filter((g) => g.length > 0 && !groups.includes(g))
-    if (added.length > 0) onChange([...groups, ...new Set(added)])
-    setText('')
-  }
+  const setText = (value: string) => onChange(groups, value)
+  const add = (value: string) => onChange(withGroups(groups, value), '')
   const offered = suggestions.filter((g) => !groups.includes(g))
   return (
     <div className="flex flex-col gap-2">
@@ -270,7 +277,7 @@ function GroupsInput({
                   type="button"
                   className="rounded-sm opacity-70 hover:opacity-100"
                   aria-label={`Remove group ${group}`}
-                  onClick={() => onChange(groups.filter((g) => g !== group))}
+                  onClick={() => onChange(groups.filter((g) => g !== group), text)}
                 >
                   <X className="size-3" aria-hidden />
                 </button>
@@ -329,6 +336,7 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
     hidden: policy?.hiddenAttributes.join('\n') ?? '',
     roles: policy?.roles ?? [],
     groups: policy?.groups ?? [],
+    groupText: '',
     userIds: policy?.userIds ?? [],
     apiKeyIds: policy?.apiKeyIds ?? [],
   }))
@@ -369,7 +377,7 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
       filter: form.filter.trim() || null,
       hiddenAttributes: parseHidden(form.hidden),
       roles: form.roles,
-      groups: form.groups,
+      groups: withGroups(form.groups, form.groupText),
       userIds: form.userIds,
       apiKeyIds: form.apiKeyIds,
       ...(policy ? { version: policy.version } : {}),
@@ -495,10 +503,11 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
         <GroupsInput
           id={`${id}-groups`}
           groups={form.groups}
+          text={form.groupText}
           suggestions={knownGroups(users)}
           invalid={!!errors.groups}
           describedBy={describedBy('groups', true)}
-          onChange={(groups) => set('groups', groups)}
+          onChange={(groups, groupText) => setForm((f) => ({ ...f, groups, groupText }))}
         />,
         <>
           Single sign-on and directory groups: the policy applies to Viewers and Editors their last sign-in found in one. An

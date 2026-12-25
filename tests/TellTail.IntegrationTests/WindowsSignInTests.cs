@@ -665,6 +665,24 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_directory_password_sign_in_keeps_the_sids_windows_sign_in_recorded_for_the_same_user()
+    {
+        _directory.Add("alice", "alice-secret", groups: [DirectoryAdmins], dn: AliceDn, sid: AliceSid);
+        var server = Server([("AutoProvision", "true"), ("LdapGroups", "true"), ("Realms:0", "CORP")], ldap: true);
+        var admin = server.CreateAuthenticatedClient();
+
+        await SignInAsync(server, new FakeWindowsAccount(@"CORP\alice", AliceSid, [EditorsGroup]));
+        Assert.Equal([EditorsGroup, DirectoryAdmins], (await Users(admin)).Single(u => u.UserName == "alice").Groups);
+
+        // The directory lists no SIDs: a policy listing a SID still applies after a password sign-in.
+        _directory.SetGroups("alice");
+        Assert.Equal(HttpStatusCode.OK, await PasswordLoginAsync(server, "alice", "alice-secret"));
+        var alice = (await Users(admin)).Single(u => u.UserName == "alice");
+        Assert.Equal([EditorsGroup], alice.Groups);
+        Assert.Equal("LDAP", alice.GroupsProvider);
+    }
+
+    [Fact]
     public async Task With_a_directory_on_windows_another_accounts_user_is_never_linked_to_the_entry()
     {
         // PARTNER's alice signed in before LdapGroups was on: her user is keyed by her SID.

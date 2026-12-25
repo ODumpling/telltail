@@ -310,7 +310,12 @@ internal sealed class SamlIdentityProvider(
 /// <param name="Issuer">The identity provider's entity ID.</param>
 /// <param name="UserName">The only value of <see cref="SamlOptions.UserNameAttribute"/>, else the NameID; null when that attribute has none or several.</param>
 /// <param name="Groups">The values of <see cref="SamlOptions.RoleAttribute"/>, each once: role mapping and access policies read them.</param>
-internal sealed record SamlIdentity(string RequestId, string Issuer, string NameId, string? NameIdFormat, string? UserName, string? Email, string[] Groups);
+/// <param name="GroupsOmitted">
+/// The identity provider left the groups out for being too many (Microsoft Entra ID's <c>groups.link</c> attribute instead):
+/// the user's groups as recorded before stay.
+/// </param>
+internal sealed record SamlIdentity(
+    string RequestId, string Issuer, string NameId, string? NameIdFormat, string? UserName, string? Email, string[] Groups, bool GroupsOmitted = false);
 
 /// <summary>A validated assertion (<see cref="Identity"/>), or why the response was refused.</summary>
 internal sealed record SamlValidation(SamlIdentity? Identity, string? AssertionId, DateTimeOffset ExpiresAt, string? Refusal);
@@ -520,7 +525,9 @@ internal sealed class SamlServiceProvider(
         var groups = Values(Options.RoleAttribute).Distinct(StringComparer.Ordinal).ToArray();
 
         var expires = new[] { conditionsEnd, confirmation.SubjectConfirmationData.NotOnOrAfter ?? conditionsEnd }.Max();
-        var identity = new SamlIdentity(requestId, provider.EntityId, nameId.Value, format, userName, email, groups);
+        var omitted = groups.Length == 0
+            && attributes.Any(a => a.Name.EndsWith("/claims/groups.link", StringComparison.OrdinalIgnoreCase) || a.Name == "groups.link");
+        var identity = new SamlIdentity(requestId, provider.EntityId, nameId.Value, format, userName, email, groups, omitted);
         return new SamlValidation(identity, assertion.Id.Value, new DateTimeOffset(DateTime.SpecifyKind(expires, DateTimeKind.Utc)) + Options.ClockSkew, null);
 
         static SamlValidation Refused(string reason) => new(null, null, default, reason);

@@ -150,9 +150,11 @@ describe('Settings > Access policies', () => {
     await user.type(input, 'contractors{enter}')
     await user.click(within(form).getByRole('button', { name: 'Remove group CN=Ops,DC=corp,DC=example,DC=com' }))
     expect(within(within(form).getByRole('list', { name: 'Listed groups' })).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['contractors'])
+    // Typed and not added: saving adds it rather than dropping it.
+    await user.type(input, 'staff')
     await user.click(within(form).getByRole('button', { name: 'Save' }))
 
-    await waitFor(() => expect(sent).toMatchObject({ groups: ['contractors'] }))
+    await waitFor(() => expect(sent).toMatchObject({ groups: ['contractors', 'staff'] }))
   })
 
   it('saves with the version read and says when someone changed it meanwhile', async () => {

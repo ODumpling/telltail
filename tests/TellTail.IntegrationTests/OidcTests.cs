@@ -170,6 +170,28 @@ public sealed class OidcTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Groups_the_provider_left_out_of_the_token_leave_the_recorded_ones_as_they_were()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        await SignInAsync(server, Identity("u1", "o@corp.test", verified: true, groups: ["ops"]));
+        var before = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "o@corp.test");
+
+        // Too many groups for the token: a distributed claim points elsewhere for them (group overage).
+        var overage = Identity("u1", "o@corp.test", verified: true);
+        overage["_claim_names"] = new Dictionary<string, string> { ["groups"] = "src1" };
+        overage["_claim_sources"] = new Dictionary<string, object> { ["src1"] = new Dictionary<string, string> { ["endpoint"] = "https://graph.example/groups" } };
+        await SignInAsync(server, overage);
+        var hasGroups = Identity("u1", "o@corp.test", verified: true);
+        hasGroups["hasgroups"] = true;
+        await SignInAsync(server, hasGroups);
+
+        var after = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "o@corp.test");
+        Assert.Equal(["ops"], after.Groups);
+        Assert.Equal(before.GroupsUpdatedAt, after.GroupsUpdatedAt);
+    }
+
+    [Fact]
     public async Task Role_mapping_never_demotes_the_last_enabled_admin()
     {
         var server = Server(("AutoProvision", "true"), ("Roles:Admin:0", "admins"));

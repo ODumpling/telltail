@@ -95,12 +95,17 @@ internal static class ExternalSignIn
     /// <summary>Most group names an audit entry of a membership change lists, added and removed each.</summary>
     public const int AuditedGroupNames = 20;
 
+    /// <summary>Most characters of names an audit entry of a membership change lists, added and removed each.</summary>
+    private const int AuditedNamesLength = 900;
+
     /// <summary>
     /// Stores the groups the provider said the user is in (#363), replacing those of their last sign-in, as access
     /// policies match them (<see cref="PolicyGroups"/>): recorded at every sign-in, whatever the role mapping, so policies
     /// listing groups apply to every session of the user at once. Over <see cref="TellTailUser.MaxGroups"/>, those
     /// <paramref name="mapped"/> (the role mapping's values) or a policy lists are kept first, with a warning. A change of
     /// the set is audited as made by <paramref name="actor"/>. Saved with the caller's other changes, under its gate.
+    /// Stored values <paramref name="keep"/> accepts stay: those another sign-in of the same user records and this one
+    /// can't see (an LDAP form sign-in keeps the SIDs a Windows sign-in recorded for the same directory account).
     /// </summary>
     public static async Task ApplyGroupsAsync(
         MetadataDbContext db,
@@ -112,9 +117,15 @@ internal static class ExternalSignIn
         TellTailUser user,
         IEnumerable<string> groups,
         IEnumerable<string> mapped,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<string, bool>? keep = null)
     {
         var sent = groups.ToList();
+        if (keep is not null)
+        {
+            sent.AddRange(user.Groups.Where(keep));
+        }
+
         IReadOnlyCollection<string> listed = [.. mapped];
         if (sent.Count > TellTailUser.MaxGroups)
         {
@@ -179,9 +190,25 @@ internal static class ExternalSignIn
 
         return string.Join("; ", parts);
 
-        static string Names(IReadOnlyList<string> names) =>
-            string.Join(", ", names.Take(AuditedGroupNames))
-            + (names.Count > AuditedGroupNames ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $", … ({names.Count - AuditedGroupNames} more)") : "");
+        // Each side within its share of the entry, so a long list of added DNs never cuts off the removed ones.
+        static string Names(IReadOnlyList<string> names)
+        {
+            var listed = new List<string>();
+            var length = 0;
+            foreach (var name in names.Take(AuditedGroupNames))
+            {
+                if (length + name.Length + 2 > AuditedNamesLength && listed.Count > 0)
+                {
+                    break;
+                }
+
+                listed.Add(name.Length > AuditedNamesLength ? name[..AuditedNamesLength] + "…" : name);
+                length += name.Length + 2;
+            }
+
+            return string.Join(", ", listed)
+                + (names.Count > listed.Count ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $", … ({names.Count - listed.Count} more)") : "");
+        }
     }
 
     /// <summary>Logs an Identity change <paramref name="provider"/> sign-in made that was refused (failing to <paramref name="action"/> the user).</summary>

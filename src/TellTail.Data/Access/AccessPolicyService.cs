@@ -201,9 +201,14 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
     public static AccessScope ScopeForApiKey(IEnumerable<AccessPolicy> policies, int keyId) =>
         AccessScope.Of(policies.Where(p => p.ApiKeyIds.Contains(keyId)).Select(p => p.ToRule()));
 
-    /// <summary>Whether a reader of <paramref name="reader"/> may see everything <paramref name="other"/> reads: it is no wider.</summary>
+    /// <summary>
+    /// Whether a reader of <paramref name="reader"/> may see everything <paramref name="other"/> reads: it is no wider. A
+    /// refused scope (<see cref="AccessScope.IsRefused"/>: groups not known yet) neither covers nor is covered by a
+    /// restricted one, whatever it is compared with: what either will read once known isn't.
+    /// </summary>
     public static bool Covers(AccessScope reader, AccessScope other) =>
-        !reader.IsRestricted || (other.IsRestricted && reader.PolicyIds.All(other.PolicyIds.Contains));
+        !reader.IsRestricted
+        || (!reader.IsRefused && !other.IsRefused && other.IsRestricted && reader.PolicyIds.All(other.PolicyIds.Contains));
 
     private async Task<Dictionary<string, string[]>?> ApplyAsync(AccessPolicyInput input, AccessPolicy policy, CancellationToken cancellationToken)
     {
