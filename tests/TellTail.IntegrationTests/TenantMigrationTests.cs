@@ -216,6 +216,17 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         // The server makes them as it starts it: a later run has nothing to do for it.
         (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
         Assert.True(exitCode == 0 && output.Contains("There already: acme.", StringComparison.Ordinal), output);
+
+        // It doesn't start a disabled one: a later run makes them then.
+        Assert.NotNull(await registry.SetStateAsync(tenant.Id, [TenantState.Active], TenantState.Disabled, Ct));
+        (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
+        Assert.True(exitCode == 1 && output.Contains("But its database users couldn't be made", StringComparison.Ordinal), output);
+        after["Tenants:DatabaseUsers:Secret"] = "the tenants' database users' secret, for the moves' tests";
+        (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
+        Assert.True(exitCode == 0 && output.Contains("There already: acme.", StringComparison.Ordinal), output);
+        var own = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), _data);
+        using var clickHouse = new ClickHouse.Driver.ClickHouseClient(own.Of(tenant).ClickHouse!);
+        Assert.Equal(1UL, Convert.ToUInt64(await clickHouse.ExecuteScalarAsync("SELECT count() FROM events", cancellationToken: Ct), System.Globalization.CultureInfo.InvariantCulture));
     }
 
     [Fact]

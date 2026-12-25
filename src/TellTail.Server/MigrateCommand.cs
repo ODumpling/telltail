@@ -222,9 +222,11 @@ public static class MigrateCommand
             // Named, it is refused: something isn't as its caller thinks.
             await (named ? error : output).WriteLineAsync($"  Its {what} {(events ? "are" : "is")} in {to} already.");
 
-            // What a run cut off after recording its move left. Only that: its database users are the server's to make, as it
-            // starts it.
-            var (deleted, left) = DeleteState(tenant, storage);
+            // What a run cut off after recording its move left. Its database users are the server's to make as it starts it,
+            // which it doesn't while it is disabled: for a disabled one, here (as a move does).
+            var (deleted, left) = tenant.State is TenantState.Active or TenantState.Disabled
+                ? await FollowUpAsync(tenant, storage, handOver: tenant.State == TenantState.Disabled)
+                : (false, null);
             if (left is not null)
             {
                 await error.WriteLineAsync($"  But {left}");
@@ -363,26 +365,35 @@ public static class MigrateCommand
             return (null, null);
         }
 
-        if (DeleteState(now, storage).Left is { } left)
-        {
-            return (now, left);
-        }
+        return (now, (await FollowUpAsync(now, storage, handOver: true)).Left);
+    }
 
-        if (now.StorageProvider == storage.StorageProvider && now.MetadataProvider == storage.MetadataProvider)
+    /// <summary>
+    /// What a recorded move leaves to do, each tried whatever the other did: deleting its state file
+    /// (<see cref="DeleteState"/>), and, with <paramref name="handOver"/> and all its data where the server keeps it, handing
+    /// its databases to its users (EnsureUsersAsync). Returns whether a state file was deleted, and what is left, or null.
+    /// </summary>
+    private static async Task<(bool Deleted, string? Left)> FollowUpAsync(Tenant tenant, TenantStorage storage, bool handOver)
+    {
+        var (deleted, left) = DeleteState(tenant, storage);
+        if (handOver && tenant.StorageProvider == storage.StorageProvider && tenant.MetadataProvider == storage.MetadataProvider)
         {
             try
             {
-                await storage.EnsureUsersAsync(storage.Of(now), CancellationToken.None);
+                await storage.EnsureUsersAsync(storage.Of(tenant), CancellationToken.None);
             }
             catch (Exception e)
             {
-                return (now, "its database users couldn't be made: "
+                var users = "its database users couldn't be made: "
                     + (e is TenantStorageException ? e.Message : e.GetBaseException().Message)
-                    + " The server makes them as it starts it, once that is solved; until then the console says why it doesn't start.");
+                    + (tenant.State == TenantState.Active
+                        ? " The server makes them as it starts it, once that is solved; until then the console says why it doesn't start."
+                        : " The server makes them as it starts it once it is enabled, or run the same command again once that is solved.");
+                left = left is null ? users : $"{left} And {users}";
             }
         }
 
-        return (now, null);
+        return (deleted, left);
     }
 
     /// <summary>
@@ -401,7 +412,13 @@ public static class MigrateCommand
         {
             var folder = storage.AsServer(tenant).DataPath;
             state = EventMigrationState.PathIn(folder);
-            if (!File.Exists(state))
+
+            // Not File.Exists, which says no also when it can't tell.
+            try
+            {
+                File.GetAttributes(state);
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
             {
                 return (false, null);
             }
