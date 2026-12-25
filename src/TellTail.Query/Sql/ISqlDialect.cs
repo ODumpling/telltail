@@ -385,6 +385,17 @@ public interface ISqlDialect
     /// </summary>
     SqlFragment ToNumber(SqlFragment expression, string name);
 
+    /// <summary>
+    /// SQL expression: double <paramref name="number"/> as text, exactly as <see cref="TqlText.Number"/> writes it (a whole
+    /// number of the 64-bit range by its integer digits, any other finite one to at most 6 decimals, built from integers,
+    /// never with the engine's double-to-text); NULL for NULL and as <see cref="TqlText.Number"/> is null. It must read
+    /// <paramref name="number"/> once; names it binds start with <paramref name="name"/>, which no other call around it uses.
+    /// </summary>
+    SqlFragment NumberText(SqlFragment number, string name);
+
+    /// <summary>SQL expression: <paramref name="integer"/>, of <see cref="JsonInteger"/>'s type (or NULL), as its digits.</summary>
+    string IntegerText(string integer);
+
     /// <summary>What <see cref="ToNumber"/> reads as a number (a regular expression for the whole text, with no backslash).</summary>
     const string NumberPattern = "-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?";
 
@@ -402,9 +413,11 @@ public interface ISqlDialect
     /// SQL relation (a parenthesized subquery, aliased <paramref name="name"/>): a lookup table's rows, bound as text
     /// parameters <paramref name="chunks"/>, each a JSON array of rows (an array of <paramref name="columns"/> + 1 strings
     /// or nulls, the key first). Its columns are <paramref name="name"/><c>_k</c> (the key) and <paramref name="name"/><c>_0</c>
-    /// to <c>_(columns - 1)</c>, all text (NULL for a JSON null); no rows without chunks.
+    /// to <c>_(columns - 1)</c>, all text (NULL for a JSON null); no rows without chunks. With
+    /// <paramref name="ignoreCase"/>, the key is <see cref="ToLower"/> of the key cell, and of rows whose keys are then
+    /// equal only the first (in the chunks' order) is there, whole.
     /// </summary>
-    string LookupRelation(IReadOnlyList<string> chunks, int columns, string name);
+    string LookupRelation(IReadOnlyList<string> chunks, int columns, string name, bool ignoreCase);
 
     /// <summary>
     /// SQL expression: the text <paramref name="value"/> a lookup joins on (its key compared with it), read from each event

@@ -376,13 +376,25 @@ public static partial class TqlParser
                     : Unexpected($"Expected the value to look up, such as {Example}.");
             }
 
-            var value = RequireText(ParseExpression(ComparisonPrecedence), "lookup");
-            if (!ReadsEvents(value))
+            // A value that isn't text is looked up by its text (to_text), as it prints.
+            var parsed = ParseExpression(ComparisonPrecedence);
+            if (parsed is Literal || (parsed is Operand operand && !ReadsEvents(operand)))
             {
-                throw new TqlException("lookup looks up a value of each event, such as @Service; this one is the same for all of them.", value.Span);
+                throw new TqlException("lookup looks up a value of each event, such as @Service; this one is the same for all of them.", parsed.Span);
             }
 
+            var value = AsText(
+                parsed as Operand ?? throw new TqlException($"lookup looks up a value, not a condition, such as {Example}.", parsed.Span),
+                $"lookup looks up a number, text or an attribute, such as {Example}.");
             RequireNoElement(value);
+
+            // ci: the key compared ignoring case, as ci_contains does.
+            var ignoreCase = IsWord(_current, "ci");
+            if (ignoreCase)
+            {
+                Advance();
+            }
+
             var span = TextSpan.Between(keyword.Span, _previous.Span);
             var join = pipeline.Lookups++;
             var found = lookups?.Find(table);
@@ -404,7 +416,7 @@ public static partial class TqlParser
                     }
                 }
 
-                return new(new LookupStage(table, keyColumn, value, [], null, join, span), null);
+                return new(new LookupStage(table, keyColumn, value, [], null, join, span) { IgnoreCase = ignoreCase }, null);
             }
 
             if (found is null)
@@ -424,7 +436,7 @@ public static partial class TqlParser
                 var columns = found.Columns.Where((_, i) => i != at)
                     .Select((column, i) => Define(column, new LookupColumn(join, i, column, span), span, pipeline))
                     .ToList();
-                return new(new LookupStage(table, keyColumn, value, columns, null, join, span), null);
+                return new(new LookupStage(table, keyColumn, value, columns, null, join, span) { IgnoreCase = ignoreCase }, null);
             }
 
             if (found.Rows is null && found.Count <= QueryLookups.MaxRows)
@@ -471,7 +483,7 @@ public static partial class TqlParser
             var fields = rows.Columns
                 .Select((column, i) => Define(column, new LookupColumn(join, i, column, span), span, pipeline))
                 .ToList();
-            return new(new LookupStage(table, keyColumn, value, fields, rows, join, span), null);
+            return new(new LookupStage(table, keyColumn, value, fields, rows, join, span) { IgnoreCase = ignoreCase }, null);
         }
 
         private Parsed ParseStatsStage(Token keyword, PipelineState pipeline)
