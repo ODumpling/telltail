@@ -98,6 +98,7 @@ public sealed partial class DuckDbEventStore
         await _rollupLock.WaitAsync(cancellationToken);
         try
         {
+            await RetryScanRaceAsync(() => DropOrphanRollupSegmentsAsync(cancellationToken), cancellationToken);
             var days = await RetryScanRaceAsync(() => SealableRollupDaysAsync(now, sealing, cancellationToken), cancellationToken);
             var budget = RollupFilesPerPass;
             int sealedFiles = 0, merged = 0;
@@ -183,6 +184,34 @@ public sealed partial class DuckDbEventStore
         {
             _rollupLock.Release();
         }
+    }
+
+    // Drops the catalog rows of files whose rollup has no progress left (deleted by a version that predates rollup files,
+    // which knew nothing of them), and retires the files.
+    private async Task DropOrphanRollupSegmentsAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        const string Orphans = "FROM rollup_segments WHERE key NOT IN (SELECT key FROM rollup_state)";
+        var paths = new List<string>();
+        await using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT path " + Orphans;
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                paths.Add(reader.GetString(0));
+            }
+        }
+
+        if (paths.Count == 0)
+        {
+            return;
+        }
+
+        await ExecuteAsync(connection, "DELETE " + Orphans, cancellationToken);
+        await transaction.CommitAsync(CancellationToken.None);
+        _reaper.Retire(paths);
     }
 
     // Each (key, UTC day start) with hot rows the seal may take, oldest day first, days that failed to seal before last.

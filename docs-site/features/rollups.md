@@ -216,7 +216,9 @@ doesn't grow the hot database (or slow its checkpoints and backups):
 - Rollups built before this version have every bucket hot; the seal passes move the old ones out, a pass at a time.
   Going back to an older version once some were sealed isn't supported: it opens the data folder but doesn't read the
   files, so queries over those buckets would miss them. Restore an [event data snapshot](/operations/snapshots) taken
-  before the upgrade instead, or **Rebuild** each rollup there.
+  before the upgrade instead, or **Rebuild** each rollup there, and again once upgraded (late events the older version
+  built into sealed days would otherwise be counted twice; the files of rollups it deleted or rebuilt are deleted by the
+  next seal pass).
 
 The Rollups page shows each rollup's size: its rows, and about how many bytes they take (on the embedded store, its files
 plus its hot rows at the same bytes a row; on ClickHouse, its share of the table by rows). Past 1 GiB or 100,000,000 rows

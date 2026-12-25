@@ -186,6 +186,25 @@ public sealed class RollupSegmentTests : IDisposable
         }
     }
 
+    // A rollup deleted by a version that predates rollup files (its progress and hot rows gone, its files' catalog rows
+    // left): the next seal pass drops them and deletes the files.
+    [Fact]
+    public async Task Files_of_a_rollup_with_no_progress_left_are_deleted()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var key = await HotRowsAsync(store, new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero), days: 3);
+        var kept = await HotRowsAsync(store, new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero), days: 3);
+        await SealAllAsync(store);
+        var files = await store.ListRollupSegmentsAsync(key, Ct);
+        Assert.NotEmpty(files);
+
+        await store.RunSqlForBenchmarksAsync($"DELETE FROM rollup_state WHERE key = '{key:D}'::UUID", Ct);
+        await store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct);
+        Assert.Empty(await store.ListRollupSegmentsAsync(key, Ct));
+        Assert.All(files, f => Assert.False(File.Exists(Path.Combine(_dataPath, f.Path)), f.Path));
+        Assert.Equal(72L, (await store.ListRollupSegmentsAsync(kept, Ct)).Sum(f => f.Rows));
+    }
+
     // A read that listed a file keeps it while it runs, though a write unseals it meanwhile.
     [Fact]
     public async Task Files_a_read_listed_stay_until_it_ends()
