@@ -608,8 +608,8 @@ public static class MigrateCommand
                     case (true, false):
                         // Not dropped on our word: it may hold another tenant's data.
                         return new(
-                            copied + "and that database is marked as another tenant's. Nothing is done: check that Storage:ClickHouse:ConnectionString names the "
-                            + "server this move began on, and how that database came to be another tenant's, before dropping anything.",
+                            copied + "and that database is marked as another tenant's. Nothing is done: check whether the host Storage:ClickHouse:ConnectionString "
+                            + "names still leads to the server this move began on, and how that database came to be another tenant's, before dropping anything.",
                             Final: true);
                 }
 

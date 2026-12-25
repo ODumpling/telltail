@@ -435,7 +435,7 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
             refusal = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
             Assert.True(
                 refusal is (1, var others) && others.Contains("is marked as another tenant's. Nothing is done", StringComparison.Ordinal)
-                && !others.Contains("drop it", StringComparison.Ordinal),
+                && !others.Contains("drop it", StringComparison.Ordinal) && !others.Contains("delete that file", StringComparison.Ordinal),
                 refusal.Item2);
             Assert.Equal((true, (bool?)false), await storage.ClickHouseMarkAsync(stores.Tenant, Ct));
 
