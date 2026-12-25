@@ -4,9 +4,9 @@ using TellTail.Core.Templates;
 namespace TellTail.Server;
 
 /// <summary>
-/// Config as code: <c>/api/templates</c>. Editors export signals, dashboards, notification channels and alert rules as a
-/// template bundle (no secrets, references by name), and import templates: create or update by name, all or nothing,
-/// with a dry run that shows the plan. Startup apply: <see cref="TemplateStartup"/>.
+/// Config as code: <c>/api/templates</c>. Editors export signals, dashboards, notification channels, alert rules and
+/// rollups as a template bundle (no secrets, references by name), and import templates: create or update by name,
+/// all or nothing, with a dry run that shows the plan. Startup apply: <see cref="TemplateStartup"/>.
 /// </summary>
 public static class TemplateEndpoints
 {
@@ -35,15 +35,16 @@ public static class TemplateEndpoints
     }
 
     /// <summary>
-    /// A bundle of <c>kinds</c> (comma-separated <c>signals</c>, <c>dashboards</c>, <c>channels</c>, <c>alerts</c>;
-    /// default all), sorted by name. 409 if two objects of a kind share a name (an import couldn't tell them apart).
+    /// A bundle of <c>kinds</c> (comma-separated <c>signals</c>, <c>dashboards</c>, <c>channels</c>, <c>alerts</c>,
+    /// <c>rollups</c>; default all), sorted by name. 409 if two objects of a kind share a name (an import
+    /// couldn't tell them apart).
     /// </summary>
     private static async Task<IResult> Export(string? kinds, TemplateService templates, AlertAccess alerts, CancellationToken cancellationToken)
     {
         if (ParseKinds(kinds) is not { } parsed)
         {
             return TypedResults.ValidationProblem(
-                new Dictionary<string, string[]> { ["kinds"] = ["List signals, dashboards, channels or alerts, comma-separated."] },
+                new Dictionary<string, string[]> { ["kinds"] = ["List signals, dashboards, channels, alerts or rollups, comma-separated."] },
                 title: "Invalid export");
         }
 
@@ -143,6 +144,9 @@ public static class TemplateEndpoints
                     break;
                 case "alerts":
                     kinds |= TemplateKinds.Alerts;
+                    break;
+                case "rollups":
+                    kinds |= TemplateKinds.Rollups;
                     break;
                 default:
                     return null;

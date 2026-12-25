@@ -48,7 +48,7 @@ public static class RollupEndpoints
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var change = await rollups.CreateAsync(request, cancellationToken);
+        var change = await rollups.CreateAsync(request, cancellationToken: cancellationToken);
         if (Refused(change) is { } refused)
         {
             return refused;
@@ -67,7 +67,7 @@ public static class RollupEndpoints
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var change = await rollups.UpdateAsync(id, request, cancellationToken);
+        var change = await rollups.UpdateAsync(id, request, cancellationToken: cancellationToken);
         if (Refused(change) is { } refused)
         {
             return refused;
@@ -204,6 +204,7 @@ public static class RollupEndpoints
             shape is null ? "error" : rollup.BuildError is null ? status : "failing",
             builtTo,
             error ?? rollup.BuildError,
+            rollup.ManagedBy is not null,
             rollup.CreatedAt,
             rollup.UpdatedAt);
     }
@@ -215,6 +216,11 @@ public static class RollupEndpoints
     /// again), or <c>error</c> (its query no longer parses: see <c>Error</c>).
     /// </param>
     /// <param name="BuiltTo">Every bucket before this time is built; null until it starts.</param>
+    /// <param name="Managed">
+    /// Declared by a template directory applied at startup (<c>RollupDefinition.ManagedBy</c>): it can still be edited,
+    /// rebuilt or deleted here, but a start that applies the directory sets it back to what it declares (or deletes it,
+    /// once it no longer does). The mark stays until the rollup is deleted.
+    /// </param>
     public sealed record RollupDto(
         int Id,
         string Name,
@@ -225,6 +231,7 @@ public static class RollupEndpoints
         string Status,
         DateTimeOffset? BuiltTo,
         string? Error,
+        bool Managed,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt);
 }

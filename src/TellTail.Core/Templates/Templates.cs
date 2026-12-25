@@ -3,7 +3,8 @@ using System.Text.Json.Serialization;
 namespace TellTail.Core.Templates;
 
 /// <summary>
-/// Config as code: signals, dashboards, notification channels and alert rules as portable, secret-free JSON templates.
+/// Config as code: signals, dashboards, notification channels, alert rules and rollups as portable, secret-free JSON
+/// templates.
 /// Objects are matched by name (title; name for channels, ignoring case) and refer to each other by name, never by id.
 /// A document is a bundle (<see cref="TemplateBundle"/>) or one object (<see cref="TemplateDocuments"/>); both start with
 /// <c>kind</c> and <c>version</c>. The published JSON schema (docs site, <c>schemas/templates-v1.json</c>) describes the
@@ -19,6 +20,7 @@ public static class TemplateFormat
     public const string Dashboard = "Dashboard";
     public const string Channel = "Channel";
     public const string AlertRule = "AlertRule";
+    public const string Rollup = "Rollup";
 
     /// <summary>Settings of a channel that are secrets: never exported, kept on update (<see cref="ChannelTemplate.Secrets"/>).</summary>
     public const string SecretUrl = "url";
@@ -31,12 +33,13 @@ public sealed record TemplateBundle(
     IReadOnlyList<SignalTemplate>? Signals = null,
     IReadOnlyList<DashboardTemplate>? Dashboards = null,
     IReadOnlyList<ChannelTemplate>? Channels = null,
-    IReadOnlyList<AlertRuleTemplate>? Alerts = null)
+    IReadOnlyList<AlertRuleTemplate>? Alerts = null,
+    IReadOnlyList<RollupTemplate>? Rollups = null)
 {
-    public static TemplateBundle Empty { get; } = new([], [], [], []);
+    public static TemplateBundle Empty { get; } = new([], [], [], [], []);
 
     [JsonIgnore]
-    public int Count => (Signals?.Count ?? 0) + (Dashboards?.Count ?? 0) + (Channels?.Count ?? 0) + (Alerts?.Count ?? 0);
+    public int Count => (Signals?.Count ?? 0) + (Dashboards?.Count ?? 0) + (Channels?.Count ?? 0) + (Alerts?.Count ?? 0) + (Rollups?.Count ?? 0);
 }
 
 /// <summary>A signal: a named, shared TQL filter.</summary>
@@ -152,6 +155,16 @@ public sealed record AlertRuleTemplate(
 /// <param name="Direction"><c>both</c>, <c>above</c> or <c>below</c>.</param>
 /// <param name="MinHistory">History needed before it fires (<c>7d</c>).</param>
 public sealed record AnomalyTemplate(double Sensitivity, string Direction, string MinHistory, double MinDeviation = 0);
+
+/// <summary>
+/// A rollup: a <c>select</c> query's aggregates kept per bucket of <see cref="Interval"/>. The rollups a template
+/// directory applied at startup declares are managed by it (unless the apply only creates): it deletes those it no
+/// longer declares.
+/// </summary>
+/// <param name="Query">The <c>select</c> query (TQL) whose aggregates are kept, without <c>time()</c>.</param>
+/// <param name="Interval">The bucket width: a whole number of minutes, hours or a day, from <c>1m</c> to <c>1d</c>.</param>
+/// <param name="RetainDays">Days of buckets kept (1 to 3650); null: for good.</param>
+public sealed record RollupTemplate(string Name, string Query, string Interval, int? RetainDays = null, string? Description = null);
 
 /// <summary>A problem with a template document: where (<c>Source</c>: a file or <c>document 2</c>; <c>Path</c> in it) and what.</summary>
 public sealed record TemplateError(string Source, string? Path, string Message)
