@@ -18,6 +18,7 @@ Each tenant runs as a whole TellTail inside the server process, with its own sto
 | --- | --- | --- |
 | Events, spans, metrics, profiles | A data folder for each tenant: `<data>/tenants/<name>-<id>` | A ClickHouse database for each tenant: `telltail_<name>_<id>` |
 | Users, keys, settings | A SQLite file in that folder | A PostgreSQL database for each tenant, same name |
+| Database credentials | – | The server's; with [`Tenants:DatabaseUsers`](#database-users), a PostgreSQL and a ClickHouse user for each tenant that can use only its databases |
 | Live tail between nodes | – | A Redis channel for each tenant |
 | Cookie keys | Each tenant's own | Each tenant's own |
 
@@ -80,7 +81,7 @@ Super-admins are accounts of the console, not of any tenant. No Admin of a tenan
 
 **Disabling** stops a tenant: its address answers `404`, agents' data is refused, its alerts and reports don't run. Its data stays, and enabling it brings everything back. Other nodes follow within `Tenants:RefreshInterval` (5 seconds); one that can't read the registry in PostgreSQL stops its tenants after a minute, until it can.
 
-**Deleting** removes a disabled tenant with all its data: folder, databases, users, keys. There is no undo, so it asks for the tenant's name. A removal that fails or is cut off is finished by deleting the tenant again. A folder or database that holds data but has lost its mark (`tenant.json`, the PostgreSQL database's comment, the ClickHouse table `telltail_tenant`) is never removed: check that it is the tenant's, remove it yourself, then delete the tenant. In scaled mode it is refused for two minutes after the disable, while nodes may still be stopping it, and a node that is down when a tenant is deleted keeps that tenant's folder, `<data>/tenants/<name>-<id>` (data not yet forwarded, caches): remove it by hand. Its settings in the server's configuration (`Tenants:Settings:<tenant>`) stay: remove them, as a new tenant of the same name would get them, its single sign-on and inputs included. What a tenant keeps elsewhere isn't removed either: [backups](/operations/backup), [snapshots](/operations/snapshots) and segments in [object storage](/operations/tiered-storage).
+**Deleting** removes a disabled tenant with all its data: folder, databases and their [users](#database-users), its own users, keys. There is no undo, so it asks for the tenant's name. A removal that fails or is cut off is finished by deleting the tenant again. A folder or database that holds data but has lost its mark (`tenant.json`, the PostgreSQL database's comment, the ClickHouse table `telltail_tenant`) is never removed: check that it is the tenant's, remove it yourself, then delete the tenant. In scaled mode it is refused for two minutes after the disable, while nodes may still be stopping it, and a node that is down when a tenant is deleted keeps that tenant's folder, `<data>/tenants/<name>-<id>` (data not yet forwarded, caches): remove it by hand. Its settings in the server's configuration (`Tenants:Settings:<tenant>`) stay: remove them, as a new tenant of the same name would get them, its single sign-on and inputs included. What a tenant keeps elsewhere isn't removed either: [backups](/operations/backup), [snapshots](/operations/snapshots) and segments in [object storage](/operations/tiered-storage).
 
 ## Settings
 
@@ -132,12 +133,39 @@ An idle tenant costs roughly the memory of its caches and connections, not its l
 
 ## Scaled mode
 
-Works as with one tenant: see [Scaling](/operations/scaling). The PostgreSQL user needs the `CREATEDB` right, and the ClickHouse one may create and drop databases. Which node leads is settled for each tenant, so the jobs of many tenants spread over the nodes. The registry of tenants and super-admins is a schema, `telltail_tenants`, in the default tenant's PostgreSQL database.
+Works as with one tenant: see [Scaling](/operations/scaling). The PostgreSQL user needs the `CREATEDB` right, and the ClickHouse one may create and drop databases (and both may make users, for [database users](#database-users) of tenants). Which node leads is settled for each tenant, so the jobs of many tenants spread over the nodes. The registry of tenants and super-admins is a schema, `telltail_tenants`, in the default tenant's PostgreSQL database.
 
 A tenant stays where it was created:
 
 - After a change of `Storage:Provider` it doesn't start, and says so in the console. Change the setting back. From embedded to ClickHouse you can also delete it; the other way round deleting is refused, as its databases are out of the server's reach.
 - The registry is kept where metadata is, so after a change of `Metadata:Provider` the server has another one. From SQLite to PostgreSQL, it refuses to start while the old one, `<data>/tenants/registry.db`, lists tenants: change the setting back, or move that file away to go on without them. From PostgreSQL to SQLite it can't tell: the tenants and super-admins are gone from the console until you change it back. Their data stays.
+
+### Database users
+
+By default every tenant opens its databases with the server's credentials: what keeps it out of the others' is that its container only knows its own databases' names. As defence in depth, each tenant can sign in as a PostgreSQL and a ClickHouse user of its own, which the database servers let use only its databases:
+
+```sh
+Tenants__DatabaseUsers__Enabled=true
+Tenants__DatabaseUsers__Secret=<at least 32 characters, the same on every node>
+```
+
+Each user is named as the tenant's databases, `telltail_<name>_<id>`. Their passwords are derived from the secret and the tenant's id, and aren't stored anywhere. The users are made when a tenant is created, and checked before every start, so tenants created before are converted on their next start. A tenant whose users can't be made doesn't start (a new one isn't created), and the console says which right is missing: it never falls back to the server's credentials.
+
+What the server's users need:
+
+| | Right | What it does with it |
+| --- | --- | --- |
+| PostgreSQL | `CREATEROLE`, besides `CREATEDB` | Makes the tenant's role (`LOGIN`), makes itself a member of it (`GRANT … TO` the server's user), so it can still mark and drop the database, and makes the role the owner of the database, and of the tables and sequences already in it. Takes `CONNECT` on the database away from `PUBLIC` |
+| ClickHouse | `access_management`, and its rights `WITH GRANT OPTION` | Makes the user (`sha256_password`), grants it `ALL` on the tenant's database and `SELECT` on `system.tables`, `system.parts`, `system.mutations`, `system.settings` and `system.server_settings`. Not `KILL QUERY`: a tenant's user can stop its own queries only |
+
+- **A wrong password** (a server restored from a backup, a user changed by hand) is set again when the tenant next starts.
+- **A new secret** gives every tenant new passwords. Stop all nodes, change it on each, start them: they set the passwords again as the tenants start. Nodes with different secrets keep setting each other's passwords back.
+- **Turned off again**, tenants go back to the server's credentials, which still have every right through the memberships; their users stay until the tenant is deleted. Deleting a tenant drops its users, also with the setting off.
+- **ClickHouse with replicas**: users are made without `ON CLUSTER`. Keep them in replicated access storage (`user_directories` → `replicated`), or they exist only on the replica the server's connection reached.
+- **Connection pools** (PgBouncer and the like) and `pg_hba.conf` must let the tenants' users in: an `auth_query` pool finds them by itself, a `userlist.txt` needs each.
+- **Logs**: PostgreSQL logs the statement that sets a password when `log_statement` is `ddl` or `all`; ClickHouse hides it. Keep that log private, or the setting lower.
+- The server's own database (the default tenant's, with the registry) still lets `PUBLIC` connect, as PostgreSQL does by default; a tenant's user can't read its tables. To keep tenants' users out of it altogether, `REVOKE CONNECT ON DATABASE <it> FROM PUBLIC`.
+- Redis isn't covered: live tail between nodes still signs in with the server's credentials (`Cluster:Redis`).
 
 ## Backups
 

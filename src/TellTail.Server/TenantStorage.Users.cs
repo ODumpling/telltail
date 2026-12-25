@@ -1,0 +1,327 @@
+using System.Buffers.Text;
+using System.Security.Cryptography;
+using System.Text;
+using ClickHouse.Driver;
+using ClickHouse.Driver.ADO;
+using ClickHouse.Driver.ADO.Parameters;
+using ClickHouse.Driver.Utility;
+using Npgsql;
+using TellTail.Data.Tenants;
+
+namespace TellTail.Server;
+
+/// <summary>A tenant's user on a database server: named as its database, with a password derived from the secret.</summary>
+internal sealed record DatabaseUser(string Name, string Password)
+{
+    public override string ToString() => Name;
+}
+
+// Tenants' database users (Tenants:DatabaseUsers): each opens its databases as a user of its own that can use only them.
+// Made by the server's user, which therefore needs the right to (PostgreSQL CREATEROLE; ClickHouse access_management, and its
+// own rights WITH GRANT OPTION). Passwords are derived, not kept: HMAC-SHA256 of the tenant's id under the secret.
+internal sealed partial class TenantStorage
+{
+    private const string PostgresPurpose = "postgres";
+    private const string ClickHousePurpose = "clickhouse";
+
+    // The first key of the advisory lock nodes take turns with to make a tenant's users; the second is the user's name.
+    private const int UsersLock = 0x7e11_7a11;
+
+    private const string CreateRole = "the CREATEROLE right (ALTER ROLE <its name> CREATEROLE)";
+
+    // ClickHouse's errors: ACCESS_DENIED, UNKNOWN_USER, WRONG_PASSWORD, AUTHENTICATION_FAILED.
+    private const int AccessDenied = 497;
+    private static readonly int[] BadCredentials = [192, 193, 516];
+
+    /// <summary>The system tables a tenant's ClickHouse store reads (ClickHouseEventStore): granted, should the server require it.</summary>
+    internal static readonly string[] ClickHouseSystemTables = ["tables", "parts", "mutations", "settings", "server_settings"];
+
+    /// <summary>The tenant's user on a database server: <paramref name="purpose"/> is the server's kind, so each has its own password.</summary>
+    private DatabaseUser UserOf(Tenant tenant, string purpose)
+    {
+        if (_users.Secret is not { Length: >= TenantDatabaseUserOptions.MinSecretLength } secret)
+        {
+            throw new TenantStorageException(
+                $"Tenants:DatabaseUsers:Secret must be set, at least {TenantDatabaseUserOptions.MinSecretLength} characters, while Tenants:DatabaseUsers:Enabled is.");
+        }
+
+        var hash = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes($"{Id(tenant)}:{purpose}"));
+        return new(tenant.DatabaseName, Base64Url.EncodeToString(hash));
+    }
+
+    /// <summary>
+    /// With <see cref="TenantDatabaseUserOptions.Enabled"/>, makes the tenant's users on the database servers its stores are
+    /// on, or brings them to how they must be: they own its databases (PostgreSQL) or have every right on them (ClickHouse),
+    /// and sign in with the password the secret gives. Run on its creation and before every start, so tenants made before
+    /// the setting was on are converted on their next start. Nodes may do it at once.
+    /// </summary>
+    /// <exception cref="TenantStorageException">The server's user lacks a right it needs, or a user can't sign in.</exception>
+    public async Task EnsureUsersAsync(TenantStores stores, CancellationToken cancellationToken)
+    {
+        if (!_users.Enabled)
+        {
+            return;
+        }
+
+        if (stores.Postgres is not null)
+        {
+            await EnsurePostgresUserAsync(stores, cancellationToken);
+        }
+
+        if (stores.ClickHouse is not null)
+        {
+            await EnsureClickHouseUserAsync(stores, cancellationToken);
+        }
+    }
+
+    private async Task EnsurePostgresUserAsync(TenantStores stores, CancellationToken cancellationToken)
+    {
+        var tenant = stores.Tenant;
+        var user = UserOf(tenant, PostgresPurpose);
+        var database = tenant.DatabaseName;
+        await using var server = new NpgsqlConnection(Cluster.Unpooled(_postgres!));
+        await server.OpenAsync(cancellationToken);
+
+        // Held until the end (closing the connection releases it): another node starting the tenant waits, and finds it done.
+        await using (var turn = new NpgsqlCommand("SELECT pg_advisory_lock(@key, hashtext(@name))", server) { CommandTimeout = 120 })
+        {
+            turn.Parameters.AddWithValue("key", UsersLock);
+            turn.Parameters.AddWithValue("name", user.Name);
+            await turn.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await PostgresRightAsync(CreateRole, async () =>
+        {
+            if (!await ScalarAsync(server, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = @name)", user.Name, cancellationToken))
+            {
+                try
+                {
+                    await ExecuteAsync(server, $"CREATE ROLE {user.Name} LOGIN PASSWORD '{user.Password}'", cancellationToken);
+                }
+                catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.DuplicateObject)
+                {
+                    // Made by another node meanwhile (one without the lock: an older version).
+                }
+            }
+
+            // So that the server's user can still connect to, mark and drop the database the tenant's user owns (on
+            // PostgreSQL 16 and later, making a role no longer makes its maker a member that has its rights).
+            await ExecuteAsync(server, $"GRANT {user.Name} TO CURRENT_USER", cancellationToken);
+        });
+
+        await PostgresRightAsync($"the CREATEDB right, and to own the database {database} (or be a member of its owner)", async () =>
+        {
+            if (!await ScalarAsync(server, "SELECT EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE d.datname = @name AND r.rolname = @name)", database, cancellationToken))
+            {
+                await ExecuteAsync(server, $"ALTER DATABASE {database} OWNER TO {user.Name}", cancellationToken);
+            }
+
+            await ExecuteAsync(server, $"REVOKE CONNECT ON DATABASE {database} FROM PUBLIC", cancellationToken);
+        });
+
+        await TakeOverPostgresObjectsAsync(database, user, cancellationToken);
+
+        // A password that doesn't match (the secret was changed, or the server's data restored) is set again, once.
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await using var connection = new NpgsqlConnection(Cluster.Unpooled(stores.Postgres!));
+                await connection.OpenAsync(cancellationToken);
+                return;
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InvalidPassword && attempt == 0)
+            {
+                await PostgresRightAsync(CreateRole, () => ExecuteAsync(server, $"ALTER ROLE {user.Name} PASSWORD '{user.Password}'", cancellationToken));
+            }
+            catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.InvalidPassword or PostgresErrorCodes.InvalidAuthorizationSpecification)
+            {
+                throw new TenantStorageException(
+                    $"The tenant's PostgreSQL user {user.Name} can't sign in to its database ({ex.MessageText}). Allow it in pg_hba.conf (and in a pool's user "
+                    + "list, if there is one), and set Tenants:DatabaseUsers:Secret the same on every node.",
+                    ex);
+            }
+        }
+
+        // Runs a step that needs the server's user to have a right; without it the tenant doesn't start, and says why.
+        async Task PostgresRightAsync(string needed, Func<Task> step)
+        {
+            try
+            {
+                await step();
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InsufficientPrivilege)
+            {
+                throw new TenantStorageException(
+                    $"The server's PostgreSQL user can't make the tenant's own user {user.Name} (Tenants:DatabaseUsers:Enabled): it needs {needed} "
+                    + $"({ex.MessageText}). Grant it, or turn Tenants:DatabaseUsers:Enabled off.",
+                    ex);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gives the tenant's user what is in its database (a tenant made before the setting was on): its tables, views and
+    /// sequences, which the server's user made. Never <c>REASSIGN OWNED</c>, which would also give it every other database
+    /// the server's user owns.
+    /// </summary>
+    private async Task TakeOverPostgresObjectsAsync(string database, DatabaseUser user, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(Cluster.Unpooled(PostgresDatabase(database)));
+        await connection.OpenAsync(cancellationToken);
+
+        // Sequences of a column (serial, identity) go with their table, and can't be given on their own.
+        var objects = new List<(string Kind, string Name)>();
+        await using (var list = new NpgsqlCommand(
+            """
+            SELECT CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'S' THEN 'SEQUENCE' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'TABLE' END,
+                   c.oid::regclass::text
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+              AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%'
+              AND NOT pg_has_role(@name, c.relowner, 'USAGE')
+              AND NOT (c.relkind = 'S' AND EXISTS (
+                  SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i')))
+            ORDER BY c.relkind = 'S', 2
+            """,
+            connection))
+        {
+            list.Parameters.AddWithValue("name", user.Name);
+            await using var reader = await list.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                objects.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        foreach (var (kind, name) in objects)
+        {
+            try
+            {
+                await ExecuteAsync(connection, $"ALTER {kind} {name} OWNER TO {user.Name}", cancellationToken);
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InsufficientPrivilege)
+            {
+                throw new TenantStorageException(
+                    $"The {kind.ToLowerInvariant()} {name} in the PostgreSQL database {database} isn't the server's user's, so it can't be given to the tenant's "
+                    + $"own user ({ex.MessageText}). Have its owner run ALTER {kind} {name} OWNER TO {user.Name}, or turn Tenants:DatabaseUsers:Enabled off.",
+                    ex);
+            }
+        }
+    }
+
+    private async Task EnsureClickHouseUserAsync(TenantStores stores, CancellationToken cancellationToken)
+    {
+        var tenant = stores.Tenant;
+        var user = UserOf(tenant, ClickHousePurpose);
+        var database = tenant.DatabaseName;
+        using var server = ClickHouseServer();
+        await ClickHouseRightAsync(async () =>
+        {
+            // Nodes may race: IF NOT EXISTS, and grants that are there already are no change.
+            await server.ExecuteNonQueryAsync(
+                $"CREATE USER IF NOT EXISTS {user.Name} IDENTIFIED WITH sha256_password BY '{user.Password}' DEFAULT DATABASE {database}", null, null, cancellationToken);
+            await server.ExecuteNonQueryAsync($"GRANT ALL ON {database}.* TO {user.Name}", null, null, cancellationToken);
+            foreach (var table in ClickHouseSystemTables)
+            {
+                await server.ExecuteNonQueryAsync($"GRANT SELECT ON system.{table} TO {user.Name}", null, null, cancellationToken);
+            }
+        });
+
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var client = new ClickHouseClient(new ClickHouseClientSettings(stores.ClickHouse!) { Timeout = TimeSpan.FromMinutes(2) });
+                await client.ExecuteScalarAsync("SELECT 1", null, null, cancellationToken);
+                return;
+            }
+            catch (ClickHouseServerException ex) when (BadCredentials.Contains(ex.ErrorCode) && attempt == 0)
+            {
+                await ClickHouseRightAsync(() =>
+                    server.ExecuteNonQueryAsync($"ALTER USER {user.Name} IDENTIFIED WITH sha256_password BY '{user.Password}'", null, null, cancellationToken));
+            }
+            catch (ClickHouseServerException ex) when (BadCredentials.Contains(ex.ErrorCode))
+            {
+                throw new TenantStorageException(
+                    $"The tenant's ClickHouse user {user.Name} can't sign in ({FirstLine(ex.Message)}). With replicas, users must be on each one (or in "
+                    + "replicated access storage); set Tenants:DatabaseUsers:Secret the same on every node.",
+                    ex);
+            }
+        }
+
+        async Task ClickHouseRightAsync(Func<Task> step)
+        {
+            try
+            {
+                await step();
+            }
+            catch (ClickHouseServerException ex) when (ex.ErrorCode == AccessDenied)
+            {
+                throw new TenantStorageException(
+                    $"The server's ClickHouse user can't make the tenant's own user {user.Name} (Tenants:DatabaseUsers:Enabled): it needs access_management, "
+                    + $"and its rights on databases WITH GRANT OPTION ({FirstLine(ex.Message)}). Grant them, or turn Tenants:DatabaseUsers:Enabled off.",
+                    ex);
+            }
+        }
+    }
+
+    /// <summary>Drops the tenant's PostgreSQL user, if there is one; after its database, whatever the setting is now.</summary>
+    private async Task DropPostgresUserAsync(Tenant tenant, CancellationToken cancellationToken)
+    {
+        await using var server = new NpgsqlConnection(Cluster.Unpooled(_postgres!));
+        await server.OpenAsync(cancellationToken);
+
+        // Asked first: without CREATEROLE even DROP ROLE IF EXISTS is refused, and a server that never made users needn't have it.
+        if (await ScalarAsync(server, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = @name)", tenant.DatabaseName, cancellationToken))
+        {
+            await ExecuteAsync(server, $"DROP ROLE IF EXISTS {tenant.DatabaseName}", cancellationToken);
+        }
+    }
+
+    /// <summary>Drops the tenant's ClickHouse user, if there is one; after its database, whatever the setting is now.</summary>
+    private async Task DropClickHouseUserAsync(Tenant tenant, CancellationToken cancellationToken)
+    {
+        using var server = ClickHouseServer();
+        if (!_users.Enabled)
+        {
+            // A server that never made users needn't be allowed to see them: then there are none of its making.
+            var parameters = new ClickHouseParameterCollection();
+            parameters.AddParameter("name", tenant.DatabaseName);
+            try
+            {
+                if (await CountAsync(server, "SELECT count() FROM system.users WHERE name = {name:String}", parameters, cancellationToken) == 0)
+                {
+                    return;
+                }
+            }
+            catch (ClickHouseServerException ex) when (ex.ErrorCode == AccessDenied)
+            {
+                return;
+            }
+        }
+
+        await server.ExecuteNonQueryAsync($"DROP USER IF EXISTS {tenant.DatabaseName}", null, null, cancellationToken);
+    }
+
+    private static async Task<bool> ScalarAsync(NpgsqlConnection connection, string sql, string name, CancellationToken cancellationToken)
+    {
+#pragma warning disable CA2100
+        await using var command = new NpgsqlCommand(sql, connection);
+#pragma warning restore CA2100
+        command.Parameters.AddWithValue("name", name);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    private static async Task ExecuteAsync(NpgsqlConnection connection, string sql, CancellationToken cancellationToken)
+    {
+        // Built from names of our own and derived passwords (letters, digits, - and _): these statements take no parameters.
+#pragma warning disable CA2100
+        await using var command = new NpgsqlCommand(sql, connection) { CommandTimeout = 120 };
+#pragma warning restore CA2100
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static string FirstLine(string message) => message.Split('\n', 2)[0].Trim();
+}

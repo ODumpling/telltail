@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using ClickHouse.Driver;
+using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using Microsoft.Extensions.Configuration;
@@ -417,11 +418,19 @@ internal static class ClickHouseQueryLog
     // The server's ClickHouse: the configured one or, on migrated data, the one the event migration cut over to.
     private static ClickHouseClient Client(Dataset data) => new(ConnectionString(data));
 
-    /// <summary>The connection string of <paramref name="data"/>'s ClickHouse store (configured, or migrated to).</summary>
+    /// <summary>
+    /// The connection string of <paramref name="data"/>'s ClickHouse store (configured, or migrated to), as the container's
+    /// own user: a store opened as a tenant's user (<see cref="TenantUserClickHouseBackend"/>) can't read others' queries.
+    /// </summary>
     public static string ConnectionString(Dataset data) =>
-        ConfiguredConnectionString(data)
-            ?? EventMigrationState.Read(data.Server.DataPath)?.ConnectionString
-            ?? throw new InvalidOperationException("The server has no ClickHouse connection string.");
+        new ClickHouseConnectionStringBuilder(
+            ConfiguredConnectionString(data)
+                ?? EventMigrationState.Read(data.Server.DataPath)?.ConnectionString
+                ?? throw new InvalidOperationException("The server has no ClickHouse connection string."))
+        {
+            Username = ClickHouseBackend.Username,
+            Password = ClickHouseBackend.Password,
+        }.ConnectionString;
 
     private static string? ConfiguredConnectionString(Dataset data) =>
         data.Server.Services.GetRequiredService<IConfiguration>()["Storage:ClickHouse:ConnectionString"];
