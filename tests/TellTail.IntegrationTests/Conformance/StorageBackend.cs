@@ -3,7 +3,9 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using ClickHouse.Driver;
+using ClickHouse.Driver.ADO;
 using DotNet.Testcontainers.Builders;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Testcontainers.ClickHouse;
 using TellTail.Core.Access;
@@ -11,6 +13,8 @@ using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
+using TellTail.Data.Tenants;
+using TellTail.Server;
 using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
@@ -382,8 +386,8 @@ public sealed class CompactedEmbeddedBackend : EmbeddedBackend
 /// </summary>
 public class ClickHouseBackend : StorageBackend
 {
-    private const string Username = "telltail";
-    private const string Password = "telltail-test";
+    internal const string Username = "telltail";
+    internal const string Password = "telltail-test";
 
     private ClickHouseContainer? _container;
 
@@ -438,16 +442,23 @@ public class ClickHouseBackend : StorageBackend
 
     public ClickHouseClient Client(string database) => new(ConnectionString(database));
 
+    /// <summary>A new database's name, and how a server opens it (here: as the container's user; made by the server).</summary>
+    protected virtual (string Database, string ConnectionString) NewStore()
+    {
+        var database = "t" + Guid.NewGuid().ToString("N");
+        return (database, ConnectionString(database));
+    }
+
     protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services) =>
         Create(out _, settings, services);
 
     private TellTailFactory Create(out string database, IReadOnlyDictionary<string, string>? settings, Action<IServiceCollection>? services)
     {
-        database = "t" + Guid.NewGuid().ToString("N");
+        (database, var connectionString) = NewStore();
         var all = new Dictionary<string, string>
         {
             ["Storage:Provider"] = "ClickHouse",
-            ["Storage:ClickHouse:ConnectionString"] = ConnectionString(database),
+            ["Storage:ClickHouse:ConnectionString"] = connectionString,
         };
         foreach (var (key, value) in settings ?? new Dictionary<string, string>())
         {
@@ -509,4 +520,73 @@ public sealed class CurrentClickHouseBackend : ClickHouseBackend
 public sealed class ClickHouse269Backend : ClickHouseBackend
 {
     protected override string Image => "clickhouse/clickhouse-server:26.9.51.8";
+}
+
+/// <summary>
+/// ClickHouse 25.8 with each server's store opened as a tenant's own user (<c>Tenants:DatabaseUsers</c>, #372), made by
+/// <see cref="TenantStorage"/> as for a tenant: what it is granted is all the store needs (TTL merges, system tables,
+/// cancelling its own queries, snapshots).
+/// </summary>
+public class TenantUserClickHouseBackend : ClickHouseBackend
+{
+    private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-tenant-users-").FullName;
+
+    /// <summary>
+    /// Settings of the server's: system tables only with a grant, as the docs recommend (what the store reads is granted to
+    /// tenants' users).
+    /// </summary>
+    protected virtual string AccessControl => """
+        <select_from_system_db_requires_grant>true</select_from_system_db_requires_grant>
+        <select_from_information_schema_requires_grant>true</select_from_information_schema_requires_grant>
+        """;
+
+    protected override ClickHouseBuilder Configure(ClickHouseBuilder builder) =>
+        builder.WithResourceMapping(
+            Encoding.UTF8.GetBytes($"<clickhouse><access_control_improvements>{AccessControl}</access_control_improvements></clickhouse>"),
+            FilePath.Of("/etc/clickhouse-server/config.d/access-control.xml"));
+
+    /// <summary>A new database and its tenant user's connection string, for tests of the store's own.</summary>
+    public (string Database, string ConnectionString) NewTenantStore() => NewStore();
+
+    protected override (string Database, string ConnectionString) NewStore()
+    {
+        var id = Guid.NewGuid();
+        var tenant = new Tenant
+        {
+            Id = id,
+            Slug = "conformance",
+            Name = "Conformance",
+            StorageName = Tenant.StorageNameOf("conformance", id),
+            StorageProvider = "ClickHouse",
+            MetadataProvider = "Sqlite",
+        };
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Storage:Provider"] = "ClickHouse",
+            ["Storage:ClickHouse:ConnectionString"] = ConnectionString("default"),
+            ["Tenants:DatabaseUsers:Enabled"] = "true",
+            ["Tenants:DatabaseUsers:Secret"] = "a secret of the conformance tests' own, 32+ characters",
+        }).Build();
+        var storage = new TenantStorage(configuration, _dataPath);
+        var stores = storage.Of(tenant);
+        storage.CreateAsync(stores, TestContext.Current.CancellationToken).GetAwaiter().GetResult();
+        Assert.Equal(tenant.DatabaseName, new ClickHouseClientSettings(stores.ClickHouse!).Username);
+        return (tenant.DatabaseName, stores.ClickHouse!);
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await base.DisposeAsync();
+        Directory.Delete(_dataPath, recursive: true);
+    }
+}
+
+/// <summary>
+/// <see cref="TenantUserClickHouseBackend"/> on a server whose users without a row policy read no rows of a table that has
+/// one (<c>users_without_row_policies_can_read_rows</c> off, as older configurations have it): tenants' users' row
+/// policies must leave every other user as it was.
+/// </summary>
+public sealed class StrictTenantUserClickHouseBackend : TenantUserClickHouseBackend
+{
+    protected override string AccessControl => base.AccessControl + "<users_without_row_policies_can_read_rows>false</users_without_row_policies_can_read_rows>";
 }
