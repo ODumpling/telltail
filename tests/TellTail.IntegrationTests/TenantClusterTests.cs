@@ -16,6 +16,7 @@ using TellTail.Server;
 namespace TellTail.IntegrationTests;
 
 /// <summary>Tenants in scaled mode: two nodes on one Postgres, ClickHouse and Redis, and installs there that become tenants.</summary>
+[Collection(NpgsqlPoolsCollection.Name)]
 public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<ClusterFixture>
 {
     private const string Schema = PostgresTenantRegistryDbContext.Schema;

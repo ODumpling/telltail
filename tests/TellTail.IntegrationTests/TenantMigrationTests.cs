@@ -17,6 +17,7 @@ namespace TellTail.IntegrationTests;
 /// <c>TellTail.Server migrate events|metadata --tenant|--all-tenants</c> and <c>migrate registry</c>: tenants made on the
 /// embedded store and SQLite, moved to ClickHouse and Postgres, one at a time while the server runs on its new settings.
 /// </summary>
+[Collection(NpgsqlPoolsCollection.Name)]
 public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture<ClusterFixture>, IDisposable
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
