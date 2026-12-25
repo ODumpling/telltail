@@ -100,8 +100,10 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         // A profile first: ClickHouse applies a request's settings in order, and a profile sets everything it names where
         // it comes, so after them (configuration lists keys sorted) it would undo the operator's explicit ones. Dictionaries
         // built and only added to keep their order, which every copy of these (OperatorSettings, ReadSettings) is.
+        // A name in capitals (an environment variable's, often) in lower case, as ClickHouse's own are; others as written,
+        // since ClickHouse's names are case-sensitive and a user-defined one (custom_TenantId) may mix cases.
         set => _querySettings = value.OrderBy(s => s.Key.Equals(ProfileSetting, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-            .ToDictionary(s => s.Key.ToLowerInvariant(), s => s.Value, StringComparer.Ordinal);
+            .ToDictionary(s => s.Key.Any(char.IsAsciiLetterLower) ? s.Key : s.Key.ToLowerInvariant(), s => s.Value, StringComparer.Ordinal);
     }
 
     private const string ProfileSetting = "profile";
@@ -153,10 +155,11 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
                 },
                 cancellationToken);
         }
-        catch (ClickHouseServerException e) when (OwnCapsFor(e).ToList() is [_, ..] limits)
+        catch (Exception ex) when ((ex as ClickHouseServerException ?? (ex as QueryTimeoutException)?.InnerException as ClickHouseServerException) is { } e
+            && OwnCapsFor(e).ToList() is [_, ..] limits)
         {
             // Of the moment, unless the operator's own cap is why: a max_memory_usage or max_execution_time a read can't
-            // run under at all (or a profile's).
+            // run under at all (or a profile's). ReadAsync has made an execution timeout a QueryTimeoutException already.
             throw new InvalidOperationException(
                 $"ClickHouse stopped a read under {settings}, which may be too low ({string.Join(", ", limits)}): {e.Message.Split('\n')[0].Trim()}", e);
         }

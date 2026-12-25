@@ -378,21 +378,25 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var options = new ClickHouseOptions
         {
             ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")),
-            QuerySettings = { ["MAX_THREADS"] = "3", ["max_execution_time"] = "120", ["max_query_size"] = "1000", ["max_memory_usage"] = "3000000000" },
+            QuerySettings =
+            {
+                ["MAX_THREADS"] = "3", ["max_execution_time"] = "120", ["max_query_size"] = "1000", ["max_memory_usage"] = "3000000000",
+                ["SQL_TenantId"] = "acme", // a user-defined setting (this server's prefix), case kept
+            },
         };
         using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
 
         // The memory cap spilling is sized against is read under them.
         Assert.Equal(3_000_000_000, store.QueryMemoryLimit);
         var sent = await store.ReadAsync(
-            "SELECT toString(getSetting('max_threads')), toString(getSetting('max_execution_time')), toString(getSetting('max_query_size'))", null,
+            "SELECT toString(getSetting('max_threads')), toString(getSetting('max_execution_time')), toString(getSetting('max_query_size')), toString(getSetting('SQL_TenantId'))", null,
             async r =>
             {
                 Assert.True(await r.ReadAsync(Ct));
-                return (r.GetString(0), r.GetString(1), r.GetString(2));
+                return (r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3));
             },
             Ct);
-        Assert.Equal(("3", "120", ClickHouseEventStore.MaxReadQuerySize.ToString(CultureInfo.InvariantCulture)), sent);
+        Assert.Equal(("3", "120", ClickHouseEventStore.MaxReadQuerySize.ToString(CultureInfo.InvariantCulture), "acme"), sent);
 
         // As the requests carry them: on a search, not on an insert.
         var requests = new List<(string Path, string Query)>();
