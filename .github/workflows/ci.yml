@@ -52,8 +52,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [clickhouse, clickhouse-current, migrated, migrated-current, embedded-a, embedded-b, browser, features, other]
+        shard: [clickhouse, clickhouse-current, clickhouse-tenant-users, migrated, migrated-current, embedded-a, embedded-b, browser, features, other]
     env:
+      # clickhouse-tenant-users: the conformance suite as a tenant's own ClickHouse user, and tenants' database users (#372).
       # clickhouse, clickhouse-current (the conformance suite on a current ClickHouse release, and on 26.9, which refuses the old
       # analyzer: #210, #327; and the spill memory tests on the current release, #320), migrated and migrated-current (the
       # migrated suite and the event migration tests on that current release, #327, #334) each start their own ClickHouse
@@ -64,6 +65,7 @@ jobs:
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClusterTenantIsolationTests TenantClusterTests ClickHouseSpillMemoryTests AccessControlClickHouseTests
         clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests CurrentClickHouseSpillMemoryTests
+        clickhouse-tenant-users: TenantUserClickHouseConformanceTests TenantUserClickHouseTests StrictTenantUserClickHouseTests TenantDatabaseUserTests
         migrated: MigratedConformanceTests EventMigrationTests ReplicatedEventMigrationTests StorageMigrationTests RollupMigrationTests
         migrated-current: CurrentMigratedConformanceTests CurrentClickHouseEventMigrationTests
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests

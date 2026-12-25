@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using ClickHouse.Driver;
+using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using Microsoft.Extensions.Configuration;
@@ -193,9 +194,9 @@ internal static class ClickHouseQueryLog
     /// (<c>prefer_external_sort_block_bytes</c>, 0 for the default), the parts it wrote to disk, its peak memory
     /// (<c>memory_usage</c>), its duration, its aggregation's byte limit (0 if none), and the key count and byte threshold at
     /// which its aggregation becomes two-level (<c>group_by_two_level_threshold</c> and <c>_bytes</c>, 0 if not set: the
-    /// key batches, #321).
+    /// key batches, #321), and the threads it ran on (<c>max_threads</c>, as sent or the server's own: the cap on a read that spills, #350).
     /// </summary>
-    public readonly record struct Spill(long SortBytes, double? SortRatio, long SortBlockBytes, long AggregationParts, long SortParts, long MemoryBytes, long DurationMs, long GroupByBytes, long AggregationKeys, long AggregationKeyBytes)
+    public readonly record struct Spill(long SortBytes, double? SortRatio, long SortBlockBytes, long AggregationParts, long SortParts, long MemoryBytes, long DurationMs, long GroupByBytes, long AggregationKeys, long AggregationKeyBytes, long Threads)
     {
         /// <summary>Whether its sort spilled at its byte limit alone, whatever the server's memory.</summary>
         public bool SortByBytesAlone => SortRatio is null or 0;
@@ -204,7 +205,7 @@ internal static class ClickHouseQueryLog
         public bool SmallSortBlocks => SortBlockBytes == 1024 * 1024;
 
         public override string ToString() => string.Create(CultureInfo.InvariantCulture,
-            $"Spill {{ SortBytes = {SortBytes}, GroupByBytes = {GroupByBytes}, SortRatio = {SortRatio}, SortBlockBytes = {SortBlockBytes}, AggregationParts = {AggregationParts}, SortParts = {SortParts}, Memory = {MemoryBytes / (1024.0 * 1024):F1} MiB, Duration = {DurationMs} ms, AggregationKeys = {AggregationKeys}, AggregationKeyBytes = {AggregationKeyBytes} }}");
+            $"Spill {{ SortBytes = {SortBytes}, GroupByBytes = {GroupByBytes}, SortRatio = {SortRatio}, SortBlockBytes = {SortBlockBytes}, AggregationParts = {AggregationParts}, SortParts = {SortParts}, Memory = {MemoryBytes / (1024.0 * 1024):F1} MiB, Duration = {DurationMs} ms, AggregationKeys = {AggregationKeys}, AggregationKeyBytes = {AggregationKeyBytes}, Threads = {Threads} }}");
     }
 
     /// <summary>
@@ -245,7 +246,10 @@ internal static class ClickHouseQueryLog
                        toInt64OrZero(Settings['prefer_external_sort_block_bytes']),
                        ProfileEvents['ExternalAggregationWritePart'], ProfileEvents['ExternalSortWritePart'], memory_usage,
                        query_duration_ms, toInt64OrZero(Settings['max_bytes_before_external_group_by']),
-                       toInt64OrZero(Settings['group_by_two_level_threshold']), toInt64OrZero(Settings['group_by_two_level_threshold_bytes'])
+                       toInt64OrZero(Settings['group_by_two_level_threshold']), toInt64OrZero(Settings['group_by_two_level_threshold_bytes']),
+                       -- The same for max_threads: one the query sent at the server's own (auto(N), its cores) isn't listed.
+                       if(mapContains(Settings, 'max_threads'), toInt64OrZero(Settings['max_threads']),
+                          (SELECT any(toInt64OrZero(extract(value, '[0-9]+'))) FROM system.settings WHERE name = 'max_threads'))
                 FROM system.query_log
                 WHERE type = 'QueryFinish' AND current_database = currentDatabase()
                   AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
@@ -266,7 +270,8 @@ internal static class ClickHouseQueryLog
                         Convert.ToInt64(reader.GetValue(6), CultureInfo.InvariantCulture),
                         Convert.ToInt64(reader.GetValue(7), CultureInfo.InvariantCulture),
                         Convert.ToInt64(reader.GetValue(8), CultureInfo.InvariantCulture),
-                        Convert.ToInt64(reader.GetValue(9), CultureInfo.InvariantCulture)));
+                        Convert.ToInt64(reader.GetValue(9), CultureInfo.InvariantCulture),
+                        Convert.ToInt64(reader.GetValue(10), CultureInfo.InvariantCulture)));
                 }
             }
 
@@ -417,11 +422,19 @@ internal static class ClickHouseQueryLog
     // The server's ClickHouse: the configured one or, on migrated data, the one the event migration cut over to.
     private static ClickHouseClient Client(Dataset data) => new(ConnectionString(data));
 
-    /// <summary>The connection string of <paramref name="data"/>'s ClickHouse store (configured, or migrated to).</summary>
+    /// <summary>
+    /// The connection string of <paramref name="data"/>'s ClickHouse store (configured, or migrated to), as the container's
+    /// own user: a store opened as a tenant's user (<see cref="TenantUserClickHouseBackend"/>) can't read others' queries.
+    /// </summary>
     public static string ConnectionString(Dataset data) =>
-        ConfiguredConnectionString(data)
-            ?? EventMigrationState.Read(data.Server.DataPath)?.ConnectionString
-            ?? throw new InvalidOperationException("The server has no ClickHouse connection string.");
+        new ClickHouseConnectionStringBuilder(
+            ConfiguredConnectionString(data)
+                ?? EventMigrationState.Read(data.Server.DataPath)?.ConnectionString
+                ?? throw new InvalidOperationException("The server has no ClickHouse connection string."))
+        {
+            Username = ClickHouseBackend.Username,
+            Password = ClickHouseBackend.Password,
+        }.ConnectionString;
 
     private static string? ConfiguredConnectionString(Dataset data) =>
         data.Server.Services.GetRequiredService<IConfiguration>()["Storage:ClickHouse:ConnectionString"];

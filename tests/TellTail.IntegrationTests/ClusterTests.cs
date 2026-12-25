@@ -32,6 +32,8 @@ public sealed class ClusterFixture : IAsyncLifetime
             _clickHouse = new ClickHouseBuilder("clickhouse/clickhouse-server:25.8")
                 .WithUsername(ClickHouseUser)
                 .WithPassword(ClickHousePassword)
+                // SQL access management: tenants' own users (Tenants:DatabaseUsers) are made by this one.
+                .WithEnvironment("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
                 .Build();
             await Task.WhenAll(_postgres.StartAsync(), _redis.StartAsync(), _clickHouse.StartAsync());
         }

@@ -188,7 +188,8 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             }
 
             return ((IReadOnlyList<RequestStatsRow>)rows, total, chosen);
-        }, PerformanceSettings(ranked: true), smallSortBlocks: true, cancellationToken, sortByBytes: ServicePerformanceSpillBytes > 0);
+        }, PerformanceSettings(ranked: true), smallSortBlocks: true, cancellationToken, sortByBytes: ServicePerformanceSpillBytes > 0,
+            threadsFor: ServicePerformanceSpillBytes);
     }
 
     // The query settings of a service performance read: the deduplicating GROUP BY and the outer aggregation spill to
