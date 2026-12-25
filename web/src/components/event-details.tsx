@@ -11,6 +11,7 @@ import { Button } from '@/components/ui/button'
 import { eventComputedQuery, eventQuery, isTraceId, NotFoundError, queryErrorMessage, type LogEvent } from '@/lib/api'
 import { isRawJson } from '@/lib/json'
 import { propertyFilter, type FilterTarget } from '@/lib/property-filter'
+import { errorGroupRange } from '@/lib/time-range'
 
 /** Adds a TQL clause (`name = value` or `name != value`) to the current filter. */
 export type OnFilter = (clause: string) => void
@@ -137,7 +138,11 @@ export function EventBody({ event, onFilter }: { event: LogEvent; onFilter: OnFi
           </pre>
           {event.errorGroup && (
             <IfAllowed need="errors">
-              <Link to="/errors/$fingerprint" params={{ fingerprint: event.errorGroup }} className="mt-1 inline-block text-xs hover:underline">
+              <Link
+                to="/errors/$fingerprint"
+                params={{ fingerprint: event.errorGroup }}
+                search={errorGroupRange(event.timestamp)}
+                className="mt-1 inline-block text-xs hover:underline">
                 Open its error group
               </Link>
             </IfAllowed>

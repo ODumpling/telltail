@@ -172,6 +172,157 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     }
 
     [Fact]
+    public async Task A_newest_first_trace_search_reads_its_newest_window_first_and_refuses_too_many_candidate_traces()
+    {
+        // 120,000 traces of ten spans over a day (one every 720 ms), searched newest first up to the end of the data
+        // (#349): its last 15 minutes hold 1,250 traces, which fill the page, so the search with windows reads their
+        // candidates alone, in one query, against the whole day's without.
+        const int traces = 120_000;
+        var (store, connectionString) = await OpenAsync();
+        using var _ = store;
+        await SeedAsync(store, Enumerable.Range(1, traces).SelectMany(i =>
+        {
+            var trace = i.ToString("x32", CultureInfo.InvariantCulture);
+            return Enumerable.Range(1, 10).Select(s => Span(trace, s, T0.AddMilliseconds(720L * i), parent: s == 1 ? null : s - 1, $"step {s}"));
+        }));
+        var end = T0.AddMilliseconds(720L * traces).AddSeconds(1);
+        var search = new TraceSearch { Limit = 101, To = end, Now = end };
+        Task<IReadOnlyList<TraceSummary>> Search() => store.ListTracesAsync(search, Ct);
+
+        store.TraceSpillBytes = SpillBytes;
+        store.TraceSearchWindows = false;
+        var whole = await RunAsync(connectionString, SpillBytes, Search);
+        store.TraceSearchWindows = true;
+        var windowed = await RunAsync(connectionString, SpillBytes, Search);
+
+        ClickHouseQueryLog.Note($"ClickHouse {await VersionAsync(connectionString)} trace search newest first, 1.2 million spans over a day, peak memory without and with windows",
+            $"{whole.Spill} | {windowed.Spill} | memory {Ratio(windowed.Spill.MemoryBytes, whole.Spill.MemoryBytes)}, duration {Ratio(windowed.Spill.DurationMs, whole.Spill.DurationMs)}");
+        Assert.Equal(whole.Result, windowed.Result);
+        Assert.Equal(Enumerable.Range(traces - 100, 101).Reverse().Select(i => i.ToString("x32", CultureInfo.InvariantCulture)),
+            JsonSerializer.Deserialize<TraceSummary[]>(windowed.Result)!.Select(t => t.TraceId));
+        Assert.True(windowed.Spill.MemoryBytes < whole.Spill.MemoryBytes / 2, $"without windows: {whole.Spill}; with: {windowed.Spill}");
+
+        // The candidate ids' set, reported: about the smallest max_bytes_in_set that holds the day's (doubling from 1 MiB,
+        // then halving the step 4 times). SET_SIZE_LIMIT_EXCEEDED (191) past it, on every release.
+        async Task<bool> Fits(long bytes)
+        {
+            try
+            {
+                await ScalarAsync(connectionString, "SELECT count() FROM spans WHERE trace_id IN (SELECT trace_id FROM spans)",
+                    new Dictionary<string, object> { [ClickHouseEventStore.CandidateSetSetting] = bytes, [ClickHouseEventStore.CandidateSetOverflowSetting] = "throw" });
+                return true;
+            }
+            catch (ClickHouse.Driver.ClickHouseServerException e) when (e.ErrorCode == 191)
+            {
+                return false;
+            }
+        }
+
+        var (fails, fits) = (0L, 1L << 20);
+        while (!await Fits(fits))
+        {
+            Assert.True(fits < 1L << 30, "The candidates' set didn't fit in 1 GiB.");
+            (fails, fits) = (fits, fits * 2);
+        }
+
+        for (var step = 0; step < 4 && fails > 0; step++)
+        {
+            var middle = (fails + fits) / 2;
+            (fails, fits) = await Fits(middle) ? (fails, middle) : (middle, fits);
+        }
+
+        ClickHouseQueryLog.Note($"ClickHouse {await VersionAsync(connectionString)} trace search, the set of {traces} candidate trace ids",
+            string.Create(CultureInfo.InvariantCulture, $"fits in {fits / 1048576.0:F2} MiB, not in {fails / 1048576.0:F2} MiB: {fits / (double)traces:F0} bytes a trace"));
+
+        // Past TraceSpillBytes, the candidates' set is refused (SET_SIZE_LIMIT_EXCEEDED), newest first or longest first: a
+        // 400 (newest first, read over the whole range at once, as when no window fills the page).
+        store.TraceSpillBytes = fails;
+        store.TraceSearchWindows = false;
+        foreach (var sort in (TraceSort[])[TraceSort.Start, TraceSort.Duration])
+        {
+            var refused = await Assert.ThrowsAsync<QueryTooLargeException>(() => store.ListTracesAsync(search with { Sort = sort }, Ct));
+            Assert.Equal(ClickHouseEventStore.TooManyTraces, refused.Message);
+        }
+    }
+
+    [Fact]
+    public async Task The_waterfall_of_a_trace_of_millions_of_spans_peaks_lower_with_the_window_than_with_LIMIT_1_BY()
+    {
+        // A runaway trace (#349): before 26.8, LIMIT 1 BY holds a key per span (a 128-bit hash and a count, in a table that
+        // doubles) until the query ends; the window over the sorted copies holds a block or two. It shows where the sort
+        // spills, so the merge of its files, not the sorted spans held whole, makes the rest of the peak: on 25.8 (4 CPUs,
+        // 32 MiB), 2 million spans, just under the table's doubling (2,097,152 keys), peaked at 200 to 205 MiB with the
+        // window against 272 to 274 with LIMIT 1 BY; 2.5 million at 233 to 236 against 614 to 623 (this test: 319 against
+        // 642 on a 16-core machine); 4 million at 339 to 350 against 720 to 723. Without spilling (512 MiB), 2 million
+        // peaked alike (446 to 458 against 450 to 484 MiB). Where LIMIT BY streams (26.8 on), both are reported.
+        const int spans = 2_500_000;
+        var (store, connectionString) = await OpenAsync();
+        using var _ = store;
+        var trace = 1.ToString("x32", CultureInfo.InvariantCulture);
+        await SeedAsync(store, Enumerable.Range(1, spans).Select(s => Span(trace, s, T0, parent: s == 1 ? null : 1, "op")));
+        Task<IReadOnlyList<Span>> Read() => store.GetTraceAsync(trace, cancellationToken: Ct);
+
+        store.TraceSpillBytes = SpillBytes;
+        store.LimitByInOrder = false;
+        var window = await RunAsync(connectionString, SpillBytes, Read);
+        store.LimitByInOrder = true;
+        var limitBy = await RunAsync(connectionString, SpillBytes, Read);
+        store.LimitByInOrder = ServerSpilling.LimitByInOrder;
+
+        ClickHouseQueryLog.Note($"ClickHouse {await VersionAsync(connectionString)} waterfall of {spans} spans, peak memory with the window and with LIMIT 1 BY, at a {SpillBytes / (1024 * 1024)} MiB limit",
+            $"{window.Spill} | {limitBy.Spill} | {(limitBy.Spill.MemoryBytes - window.Spill.MemoryBytes) / (1024.0 * 1024):F1} MiB lower, duration {Ratio(window.Spill.DurationMs, limitBy.Spill.DurationMs)}");
+        Assert.Equal(limitBy.Result, window.Result);
+        Assert.Equal(Core.Traces.ITraceQuery.MaxSpans, JsonSerializer.Deserialize<Span[]>(window.Result)!.Length);
+        if (!ServerSpilling.LimitByInOrder)
+        {
+            Assert.True(window.Spill.MemoryBytes + (100L << 20) <= limitBy.Spill.MemoryBytes, $"the window: {window.Spill}; LIMIT 1 BY: {limitBy.Spill}");
+        }
+    }
+
+    [Fact]
+    public async Task The_waterfall_of_everyday_traces_takes_about_as_long_with_the_window_as_with_LIMIT_1_BY()
+    {
+        // #349's rule for the waterfall's first copies before 26.8: the window for every trace if a 10-span trace takes
+        // no more than 10 ms longer than with LIMIT 1 BY, and a 10,000-span trace no more than 1.5 times as long (the
+        // median of 200 runs after 20 warm-ups, each shape in turn). Reported, not asserted: times are noisy.
+        var (store, connectionString) = await OpenAsync();
+        using var _ = store;
+        var version = await VersionAsync(connectionString);
+        var small = 1.ToString("x32", CultureInfo.InvariantCulture);
+        var large = 2.ToString("x32", CultureInfo.InvariantCulture);
+        await SeedAsync(store, Enumerable.Range(1, 10).Select(s => Span(small, s, T0, parent: s == 1 ? null : 1, $"step {s}"))
+            .Concat(Enumerable.Range(1, 10_000).Select(s => Span(large, s, T0, parent: s == 1 ? null : 1, $"step {s}"))));
+        store.TraceSpillBytes = ClickHouseOptions.DefaultSpillBytes;
+
+        foreach (var (trace, spans) in new[] { (small, 10), (large, 10_000) })
+        {
+            var times = new Dictionary<bool, List<double>> { [true] = [], [false] = [] };
+            for (var run = 0; run < 220; run++)
+            {
+                foreach (var limitBy in (bool[])[true, false])
+                {
+                    store.LimitByInOrder = limitBy;
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    var read = await store.GetTraceAsync(trace, cancellationToken: Ct);
+                    watch.Stop();
+                    Assert.Equal(Math.Min(spans, Core.Traces.ITraceQuery.MaxSpans), read.Count);
+                    if (run >= 20)
+                    {
+                        times[limitBy].Add(watch.Elapsed.TotalMilliseconds);
+                    }
+                }
+            }
+
+            static double Median(List<double> values) => values.Order().ElementAt(values.Count / 2);
+            var (limitByMs, windowMs) = (Median(times[true]), Median(times[false]));
+            ClickHouseQueryLog.Note($"ClickHouse {version} waterfall of {spans} spans, median of 200 runs, LIMIT 1 BY against the window",
+                string.Create(CultureInfo.InvariantCulture, $"{limitByMs:F2} ms | {windowMs:F2} ms | +{windowMs - limitByMs:F2} ms, {windowMs / limitByMs:F2}×"));
+        }
+
+        store.LimitByInOrder = ServerSpilling.LimitByInOrder;
+    }
+
+    [Fact]
     public async Task A_service_operations_ranking_that_spills_peaks_at_under_a_third_of_the_same_ranking_without_spilling()
     {
         // 250,000 operations of one service, one request each, whose names (an id, then a 2 KiB query string) make up
@@ -731,6 +882,13 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         }
     }
 
+    // The server's version, for the measurements reported.
+    private static async Task<string> VersionAsync(string connectionString)
+    {
+        using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
+        return (string)(await client.ExecuteScalarAsync("SELECT version()", null, null, Ct))!;
+    }
+
     // Runs sql with settings (and parameters) and returns its first value, as text.
     private static async Task<string> ScalarAsync(
         string connectionString, string sql, Dictionary<string, object> settings, IReadOnlyDictionary<string, object>? parameters = null)
@@ -814,6 +972,9 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         // one's: its reads that spill at SpillBytes are capped at 4 threads (on a server of 4 cores, as before).
         Assert.True(store.ServerThreads > 0, store.ServerSpilling);
         store.ServerThreads = LargeServerThreads;
+        // A newest-first trace search reads the whole range in one query, as the tests measure it (#349; their data is
+        // older than the windows from now).
+        store.TraceSearchWindows = false;
         return (store, connectionString);
     }
 

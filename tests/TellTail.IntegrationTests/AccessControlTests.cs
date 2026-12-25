@@ -848,10 +848,49 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.Contains("Order 8", detail.GetProperty("sampleEvent").GetProperty("exception").GetString(), StringComparison.Ordinal);
 
         // Its status is everyone's: one Editor resolves it for all.
+        Assert.Equal((1, 0), ((await ListAsync(viewer)).Counts["unresolved"], (await ListAsync(viewer)).Counts["resolved"]));
         (await editor.PutAsJsonAsync($"/api/errors/{placing.Fingerprint}/status", new { status = "resolved" }, Ct)).EnsureSuccessStatusCode();
         Assert.Equal("resolved", (await ListAsync(_admin)).Groups.Single(g => g.Fingerprint == placing.Fingerprint).Status);
         Assert.Equal("resolved", Assert.Single((await ListAsync(viewer)).Groups).Status);
+        Assert.Equal((0, 1), ((await ListAsync(viewer)).Counts["unresolved"], (await ListAsync(viewer)).Counts["resolved"]));
+        Assert.Equal(mine.FirstSeen, Assert.Single((await ListAsync(viewer, "&sort=firstSeen")).Groups).FirstSeen);
         Assert.Equal("System.InvalidOperationException: Order for acme-secret has no lines", (await ListAsync(_admin)).Groups.Single(g => g.Fingerprint == placing.Fingerprint).Title);
+    }
+
+    [Fact]
+    public async Task An_editor_whose_policies_filter_rows_changes_a_groups_status_only_by_an_occurrence_within_the_query_range()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRange"] = "1.00:00:00" });
+        var admin = server.CreateAuthenticatedClient();
+        var tracker = server.Services.GetRequiredService<ErrorGroupTracker>();
+        var observed = tracker.Observed;
+        object Failure(string tenant, string exception, TimeSpan ago) => new Dictionary<string, object>
+        {
+            ["message"] = "Failed",
+            ["level"] = "Error",
+            ["exception"] = exception,
+            ["timestamp"] = DateTimeOffset.UtcNow - ago,
+            ["Tenant"] = tenant,
+        };
+        (await admin.PostAsJsonAsync(
+            "/api/ingest/json",
+            new[] { Failure("a", "System.TimeoutException: Old", TimeSpan.FromDays(3)), Failure("a", "System.ArgumentException: New", TimeSpan.FromHours(1)) },
+            Ct)).EnsureSuccessStatusCode();
+        await tracker.WhenObservedAsync(observed + 2, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        (await admin.PostAsJsonAsync("/api/access-policies", TenantA(roles: [Role.Editor]), Ct)).EnsureSuccessStatusCode();
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var fingerprints = new Dictionary<string, string>();
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            foreach (var group in await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().ErrorGroups.ToListAsync(Ct))
+            {
+                fingerprints[group.Type!] = group.Fingerprint;
+            }
+        }
+
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.PutAsJsonAsync($"/api/errors/{fingerprints["System.TimeoutException"]}/status", new { status = "resolved" }, Ct)).StatusCode);
+        (await editor.PutAsJsonAsync($"/api/errors/{fingerprints["System.ArgumentException"]}/status", new { status = "resolved" }, Ct)).EnsureSuccessStatusCode();
+        (await admin.PutAsJsonAsync($"/api/errors/{fingerprints["System.TimeoutException"]}/status", new { status = "resolved" }, Ct)).EnsureSuccessStatusCode();
     }
 
     [Fact]
@@ -1341,8 +1380,9 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         // The read services, and what reads around a scope (allowed only where named).
         Type[] scopedReads = [typeof(IEventQuery), typeof(ITraceQuery), typeof(IMetricQuery), typeof(IProfileQuery), typeof(IServicePerformanceQuery), typeof(IErrorGroupQuery)];
         Type[] unscopedReads = [typeof(StoreReads), typeof(DuckDbEventStore), typeof(TellTail.Storage.ClickHouse.ClickHouseEventStore), typeof(IEventStore)];
-        // Pinning copies the whole event once the scoped read found it; storage totals are refused to a caller whose rows are filtered.
-        string[] readsAroundScope = ["PinEvent", "GetStorage"];
+        // Pinning copies the whole event once the scoped read found it; storage totals are refused to a caller whose rows are
+        // filtered; an error group's status is set (its row made from every occurrence) once a scoped read found one.
+        string[] readsAroundScope = ["PinEvent", "GetStorage", "SetErrorGroupStatus"];
         // These take the rollup store (the event store, which is one) for how far each rollup is built: no events, nor counts of them.
         string[] readsProgress = ["ListRollups", "GetRollup", "CreateRollup", "UpdateRollup", "RebuildRollup", "DeleteRollup"];
         var misdeclared = endpoints

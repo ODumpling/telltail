@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 using TellTail.Data;
+using TellTail.Data.Tenants;
 
 namespace TellTail.Migration;
 
@@ -29,7 +30,7 @@ public sealed class SourceValueTooLongException(IReadOnlyList<string> columns)
 }
 
 /// <summary>
-/// Copies the metadata store (SQLite) into PostgreSQL. Every table in the EF model is copied (enumerated from the
+/// Copies the metadata store, or the tenant registry, from SQLite into PostgreSQL. Every table in the EF model is copied (enumerated from the
 /// model, so new entities are included without changes here), ids preserved, in one transaction on the target.
 /// </summary>
 public static class MetadataMigrator
@@ -47,8 +48,29 @@ public static class MetadataMigrator
     /// target's identity sequences past the copied ids. Refuses (<see cref="TargetNotEmptyException"/>) a target that
     /// holds more than its seed rows unless <paramref name="overwrite"/>.
     /// </summary>
-    public static async Task<IReadOnlyList<TableCopy>> CopyToPostgresAsync(
-        MetadataDbContext source, PostgresMetadataDbContext target, bool overwrite, CancellationToken cancellationToken = default)
+    public static Task<IReadOnlyList<TableCopy>> CopyToPostgresAsync(
+        MetadataDbContext source, PostgresMetadataDbContext target, bool overwrite, CancellationToken cancellationToken = default) =>
+        CopyAsync(source, target, overwrite ? null : TablesWithDataAsync, static _ => true, cancellationToken);
+
+    /// <summary>
+    /// Copies the tenant registry (SQLite) into PostgreSQL as <see cref="CopyToPostgresAsync"/> copies metadata: tenants,
+    /// super-admins, their access tokens and the audit log, but not their browser sessions (they sign in again) nor the
+    /// console's single sign-on keys (<see cref="ConsoleProtectionKey"/>: maybe bound to this machine, and made again as the
+    /// server starts, in turn on every node; they only protect cookies of a sign-in under way). Refuses
+    /// (<see cref="TargetNotEmptyException"/>) a target that lists tenants unless <paramref name="overwrite"/>.
+    /// </summary>
+    public static Task<IReadOnlyList<TableCopy>> CopyRegistryToPostgresAsync(
+        SqliteTenantRegistryDbContext source, PostgresTenantRegistryDbContext target, bool overwrite, CancellationToken cancellationToken = default) =>
+        CopyAsync(source, target, overwrite ? null : TenantsListedAsync, static row => row is not (SuperAdminToken { Kind: SuperAdminTokenKind.Session } or ConsoleProtectionKey), cancellationToken);
+
+    private static async Task<IReadOnlyList<string>> TenantsListedAsync(DbContext target, CancellationToken cancellationToken) =>
+        await ((TenantRegistryDbContext)target).Tenants.AnyAsync(cancellationToken) ? ["Tenants"] : [];
+
+    /// <param name="used">The target's tables whose rows refuse the copy; null to replace whatever they hold.</param>
+    /// <param name="keep">Whether a source row is copied.</param>
+    private static async Task<IReadOnlyList<TableCopy>> CopyAsync(
+        DbContext source, DbContext target, Func<DbContext, CancellationToken, Task<IReadOnlyList<string>>>? used, Func<object, bool> keep,
+        CancellationToken cancellationToken)
     {
         await source.Database.MigrateAsync(cancellationToken);
         await CheckLengthsAsync(source, cancellationToken);
@@ -62,13 +84,9 @@ public static class MetadataMigrator
         var tables = string.Join(", ", Tables(DesignModel(target)).Select(t => Delimit(target, t.GetTableName()!, t.GetSchema())));
         var lockTables = $"LOCK TABLE {tables} IN ACCESS EXCLUSIVE MODE";
         await target.Database.ExecuteSqlRawAsync(lockTables, cancellationToken);
-        if (!overwrite)
+        if (used is not null && await used(target, cancellationToken) is { Count: > 0 } refused)
         {
-            var used = await TablesWithDataAsync(target, cancellationToken);
-            if (used.Count > 0)
-            {
-                throw new TargetNotEmptyException(used);
-            }
+            throw new TargetNotEmptyException(refused);
         }
 
         // Seed rows (roles, default retention) come from the source like everything else.
@@ -78,7 +96,7 @@ public static class MetadataMigrator
         var copied = new List<TableCopy>();
         foreach (var type in types)
         {
-            var copy = (Task<int>)CopyTableMethod.MakeGenericMethod(type.ClrType).Invoke(null, [source, target, type, cancellationToken])!;
+            var copy = (Task<int>)CopyTableMethod.MakeGenericMethod(type.ClrType).Invoke(null, [source, target, type, keep, cancellationToken])!;
             copied.Add(new TableCopy(type.GetTableName()!, await copy));
         }
 
@@ -120,7 +138,7 @@ public static class MetadataMigrator
             type.GetDerivedTypesInclusive().SelectMany(t => t.GetDeclaredForeignKeys()).Select(fk => fk.PrincipalEntityType.GetRootType());
     }
 
-    private static async Task<int> CopyTableAsync<T>(DbContext source, DbContext target, IEntityType type, CancellationToken cancellationToken)
+    private static async Task<int> CopyTableAsync<T>(DbContext source, DbContext target, IEntityType type, Func<object, bool> keep, CancellationToken cancellationToken)
         where T : class
     {
         // Shared-type entities (e.g. many-to-many join tables) are property bags addressed by name.
@@ -129,6 +147,11 @@ public static class MetadataMigrator
         var count = 0;
         await foreach (var row in rows.AsNoTracking().AsAsyncEnumerable().WithCancellation(cancellationToken))
         {
+            if (!keep(row))
+            {
+                continue;
+            }
+
             into.Add(row);
             if (++count % BatchSize == 0)
             {
