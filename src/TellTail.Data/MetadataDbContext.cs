@@ -118,6 +118,10 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     {
         base.OnModelCreating(modelBuilder);
 
+        var user = modelBuilder.Entity<TellTailUser>();
+        user.Property(u => u.Groups).HasConversion(StringListConverter, StringListComparer).HasDefaultValue(new List<string>());
+        user.Property(u => u.GroupsProvider).HasMaxLength(32);
+
         var retention = modelBuilder.Entity<RetentionSettings>();
         retention.Property(r => r.Id).ValueGeneratedNever();
         retention.Property(r => r.EventRules).HasConversion(
@@ -495,6 +499,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         var usedSaml = modelBuilder.Entity<UsedSamlMessage>();
         usedSaml.Property(m => m.Id).HasMaxLength(UsedSamlMessage.IdLength);
         usedSaml.HasIndex(m => m.ExpiresAt);
+        usedSaml.Property(m => m.Groups).HasConversion((ValueConverter)StringListConverter, StringListComparer);
 
         var audit = modelBuilder.Entity<AuditEntry>();
         audit.Property(e => e.ActorType).HasConversion<string>().HasMaxLength(16);
@@ -520,6 +525,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         policy.Property(p => p.HiddenAttributes).HasConversion(StringListConverter, StringListComparer);
         policy.Property(p => p.Roles).HasConversion(StringListConverter, StringListComparer);
         policy.Property(p => p.UserIds).HasConversion(StringListConverter, StringListComparer);
+        policy.Property(p => p.Groups).HasConversion(StringListConverter, StringListComparer).HasDefaultValue(new List<string>());
         policy.Property(p => p.ApiKeyIds).HasConversion(IntListConverter, IntListComparer);
 
         var apiKey = modelBuilder.Entity<ApiKey>();

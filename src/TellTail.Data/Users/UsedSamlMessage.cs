@@ -14,4 +14,10 @@ public sealed class UsedSamlMessage
 
     /// <summary>When the message would be refused anyway (expired); the row may be deleted after that.</summary>
     public DateTimeOffset ExpiresAt { get; set; }
+
+    /// <summary>
+    /// For a sign-in's assertion, the values of its role attribute (the user's groups, #363), held here for the browser's
+    /// next request (<c>/api/auth/saml/complete</c>) rather than in its URL, which can't carry many; else null.
+    /// </summary>
+    public List<string>? Groups { get; set; }
 }
