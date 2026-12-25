@@ -203,6 +203,40 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
     }
 
     [Fact]
+    public async Task A_copy_cut_off_whose_database_is_gone_isnt_resumed()
+    {
+        await MakeAsync("acme");
+        var after = After(metadata: false);
+        var storage = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), _data);
+        var registry = new TenantRegistry(storage, TimeProvider.System);
+        await registry.InitializeAsync(Ct);
+        var stores = storage.Of((await registry.FindAsync("acme", Ct))!);
+        Assert.False(await storage.PrepareClickHouseAsync(stores.Tenant, Ct));
+        using (var migration = await ClickHouseMigration.OpenAsync(stores.DataPath, stores.ClickHouse, Ct))
+        {
+            Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+        }
+
+        // Only half given up: what was copied is gone, the state that says it was copied isn't.
+        var clickHouseServer = new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(after["Storage:ClickHouse:ConnectionString"]) { Database = "default" };
+        using (var clickHouse = new ClickHouse.Driver.ClickHouseClient(clickHouseServer.ConnectionString))
+        {
+            await clickHouse.ExecuteNonQueryAsync($"DROP DATABASE {stores.Tenant.DatabaseName} SYNC", cancellationToken: Ct);
+        }
+
+        var (refused, said) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(refused == 1 && said.Contains("isn't there any more", StringComparison.Ordinal), said);
+        Assert.False(await storage.IsOwnClickHouseAsync(stores.Tenant, Ct));
+
+        File.Delete(EventMigrationState.PathIn(stores.DataPath));
+        var (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(exitCode == 0 && !output.Contains("An earlier run didn't finish", StringComparison.Ordinal), output);
+        await using var server = TellTailFactory.WithDataPath(_data, after);
+        await server.SuperAdminAsync();
+        await AssertServedAsync(server, "acme");
+    }
+
+    [Fact]
     public async Task All_tenants_go_on_past_one_that_fails_and_a_later_run_skips_those_moved()
     {
         await MakeAsync("acme", "globex", "initech");

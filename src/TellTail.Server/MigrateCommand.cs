@@ -390,25 +390,35 @@ public static class MigrateCommand
 
         using (store)
         {
-            // Cut over by a run that stopped before the registry recorded it. A server on the old settings doesn't start it since
-            // (TenantStorage.CheckAsync), so nothing was written to the store after.
-            if (EventMigrationState.Read(stores.DataPath) is { Phase: EventMigrationPhase.CutOver } state)
+            // Left by an earlier run. Its database made first, then the file (PrepareClickHouseAsync, then OpenAsync): what it
+            // copied is there only while that database is, on the server the file names. Checked before anything is made.
+            var state = EventMigrationState.Read(stores.DataPath);
+            if (state is not null)
             {
                 if (!ClickHouseMigration.SameTarget(state.ConnectionString, stores.ClickHouse!))
                 {
-                    return new($"Its events were moved to another ClickHouse database ({EventMigrationState.FileName} in its folder): which of them holds them isn't clear.", Final: true);
+                    return new(
+                        $"An earlier run moved its events to another ClickHouse database than the server's settings name now ({EventMigrationState.FileName} in its folder). "
+                        + "Set Storage:ClickHouse:ConnectionString back to the server it began on and run this again; or, to start over, drop its database there and "
+                        + "delete that file.",
+                        Final: true);
                 }
 
                 if (!await storage.IsOwnClickHouseAsync(stores.Tenant, cancellationToken))
                 {
                     return new(
-                        $"Its events were copied to the ClickHouse database {stores.Tenant.DatabaseName} by an earlier run ({EventMigrationState.FileName} in its folder), "
+                        $"An earlier run copied its events to the ClickHouse database {stores.Tenant.DatabaseName} ({EventMigrationState.FileName} in its folder), "
                         + "and that database isn't there any more, or isn't marked as its own. To copy them again, delete that file, then run this again.",
                         Final: true);
                 }
 
-                await output.WriteLineAsync($"  Its events were copied and verified by an earlier run, which stopped before recording it.");
-                return await RecordAsync();
+                // Cut over by a run that stopped before the registry recorded it. A server on the old settings doesn't start it
+                // since (TenantStorage.CheckAsync), so nothing was written to the store after.
+                if (state.Phase == EventMigrationPhase.CutOver)
+                {
+                    await output.WriteLineAsync($"  Its events were copied and verified by an earlier run, which stopped before recording it.");
+                    return await RecordAsync();
+                }
             }
 
             if (store.ArchivedTotals.Segments > 0)
@@ -416,21 +426,18 @@ public static class MigrateCommand
                 return new($"{store.ArchivedTotals.Segments} of its segments are in object storage (Storage:Archive): moving them isn't supported.", Final: true);
             }
 
-            // Refused before anything is made for the move (its database, its state file), which would keep the tenant from
+            // How far the retention of the server a snapshot restored here came from may have deleted events stays in this store
+            // until the tenant takes it into its metadata: copied without it, ClickHouse would build late events into the rollups'
+            // buckets of the events it deleted. Refused before anything is made for the move, which would keep the tenant from
             // starting on the embedded store (TenantStorage.CheckAsync).
-            if (EventMigrationState.Read(stores.DataPath) is null)
+            if (state is null
+                && (await store.ListRestoredRetentionAsync(cancellationToken)).Count > 0 && (await store.ListRollupsAsync(cancellationToken)).Count > 0)
             {
-                // How far the retention of the server a snapshot restored here came from may have deleted events stays in this
-                // store until the tenant takes it into its metadata: copied without it, ClickHouse would build late events into
-                // the rollups' buckets of the events it deleted.
-                if ((await store.ListRestoredRetentionAsync(cancellationToken)).Count > 0 && (await store.ListRollupsAsync(cancellationToken)).Count > 0)
-                {
-                    return new(
-                        "Its embedded store holds how far the retention of the server its snapshot was restored from may have deleted events, which it hasn't taken "
-                        + "into its metadata yet: run it on the embedded store (the server's old settings) with Rollups:Enabled=true until a rollup pass has run "
-                        + "(Rollups:Interval), then run this again.",
-                        Final: true);
-                }
+                return new(
+                    "Its embedded store holds how far the retention of the server its snapshot was restored from may have deleted events, which it hasn't taken "
+                    + $"into its metadata yet: run it with Storage:Provider=Embedded (and Metadata:Provider={stores.Tenant.MetadataProvider}) and Rollups:Enabled=true "
+                    + "until a rollup pass has run (Rollups:Interval), then run this again.",
+                    Final: true);
             }
 
             var again = await storage.PrepareClickHouseAsync(stores.Tenant, cancellationToken);
@@ -850,8 +857,8 @@ public static class MigrateCommand
             await WriteDaysAsync(error, e.Days);
             await error.WriteLineAsync($"{e.Summary} " + (tenantStore is null ? e.Recovery
                 : e.Retryable ? "Run the same command again: the check copies rows ClickHouse lacks."
-                : "Rows stored twice or differently in ClickHouse aren't fixed by a retry: drop its ClickHouse database and delete "
-                  + $"{EventMigrationState.FileName} in its folder, then run this again to start its move over, or keep it on the embedded store (the server's old settings)."));
+                : "Rows stored twice or differently in ClickHouse aren't fixed by a retry. Either way, drop its ClickHouse database and delete "
+                  + $"{EventMigrationState.FileName} in its folder first; then run this again to start its move over, or run it with Storage:Provider=Embedded to keep it there."));
             return 1;
         }
         catch (EventMigrationException e)
