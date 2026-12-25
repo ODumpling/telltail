@@ -27,8 +27,8 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : Clic
 
     protected override (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling => (false, true);
 
-    // 3 runs on 16 cores and 2 on 4 (#350): operations 0.460 to 0.465, map 0.543 to 0.639 (0.62 to 0.64 on 4), long
-    // root names 0.432 to 0.449; trace search 0.664 to 0.811, reported.
+    // 3 runs on 16 cores, 2 on 4 and one on a CI runner (#350): operations 0.457 to 0.465, map 0.543 to 0.639 (0.62 to
+    // 0.64 on 4, 0.553 on CI), long root names 0.432 to 0.449; trace search 0.664 to 0.811, reported.
     protected override IReadOnlyDictionary<string, double> ThreadCapPeaks { get; } = new Dictionary<string, double>
     {
         ["service operations"] = 0.54,
@@ -48,13 +48,10 @@ public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend f
 
     protected override (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling => (true, false);
 
-    // 3 runs on 16 cores and 2 on 4 (#350): operations 0.511 to 0.532, in exactly half the sort files every time (64
-    // against 128: the files gate has no slack here, but none was ever needed); map 0.439 to 0.800 (0.44 on 4), trace search
-    // 0.823 to 0.879 and long root names 1.000 (one sort stream either way), reported.
-    protected override IReadOnlyDictionary<string, double> ThreadCapPeaks { get; } = new Dictionary<string, double>
-    {
-        ["service operations"] = 0.62,
-    };
+    // 3 runs on 16 cores, 2 on 4 and one on a CI runner (#350), all reported: operations 0.511 to 0.532 locally (64 sort
+    // files against 128), but 0.758 on CI (64 against 85: the run without the cap wrote fewer files there); map 0.439 to
+    // 0.800 (0.478 on CI), trace search 0.823 to 0.879 and long root names 1.000 (one sort stream either way).
+    protected override IReadOnlyDictionary<string, double> ThreadCapPeaks { get; } = new Dictionary<string, double>();
 }
 
 /// <summary>The memory tests, on the ClickHouse of <typeparamref name="TBackend"/>.</summary>
@@ -112,7 +109,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     /// <summary>
     /// The reads whose peak on a server of 16 cores, spilling at 32 MiB, the thread cap must lower on this release (#350),
     /// each with the most its peak with the cap (4 threads) may be as a share of its peak without it (16): the worst of 3
-    /// runs on a 16-core machine and 2 with the server on 4 of its cores (as on CI) × 1.15, rounded up, where that is no
+    /// runs on a 16-core machine, 2 with the server on 4 of its cores and one on a 4-core CI runner × 1.15, rounded up, where that is no
     /// more than 0.8. Those reads must also write at most half the sort files. A read missing here (its worst run × 1.15
     /// over 0.8) is reported, and the cap must only not raise its peak (by a tenth) or its files. Which claims gate is
     /// this pin alone, never a run's measurement; durations are reported.
