@@ -430,8 +430,10 @@ public sealed class ClickHouseSpillSettingsTests
         Assert.Equal([quarter], ClickHouseEventStore.TraceSearchWindowStarts(End.AddHours(-2), End));
         Assert.Empty(ClickHouseEventStore.TraceSearchWindowStarts(End.AddMinutes(-15), End));
         Assert.Empty(ClickHouseEventStore.TraceSearchWindowStarts(End.AddMinutes(-1), End));
-        Assert.Empty(ClickHouseEventStore.TraceSearchWindowStarts(null, DateTimeOffset.MinValue.AddMinutes(15)));
-        Assert.Equal([DateTimeOffset.MinValue.AddMinutes(1)], ClickHouseEventStore.TraceSearchWindowStarts(null, DateTimeOffset.MinValue.AddMinutes(16)));
+        // A window from 1970 or before holds every stored span: the range's.
+        Assert.Empty(ClickHouseEventStore.TraceSearchWindowStarts(null, DateTimeOffset.UnixEpoch.AddMinutes(15)));
+        Assert.Empty(ClickHouseEventStore.TraceSearchWindowStarts(null, DateTimeOffset.MinValue));
+        Assert.Equal([DateTimeOffset.UnixEpoch.AddMinutes(1)], ClickHouseEventStore.TraceSearchWindowStarts(null, DateTimeOffset.UnixEpoch.AddMinutes(16)));
 
         // A page is the range's when it is full and its last trace starts in the window.
         TraceSummary At(DateTimeOffset start) => new("t", start, 1, "root", null, 1, 0, true);
@@ -455,6 +457,7 @@ public sealed class ClickHouseSpillSettingsTests
         var (quarter, hours, day) = (EndMicroseconds.AddMinutes(-15), EndMicroseconds.AddHours(-2), EndMicroseconds.AddDays(-1));
         await using var server = await FakeClickHouse.StartAsync(_ => null);
         var time = new ManualTime();
+        time.Advance(EndMicroseconds.AddDays(1) - time.GetUtcNow());
         using var store = server.Connect(time);
         store.TraceSearchWindows = true;
 
@@ -484,18 +487,22 @@ public sealed class ClickHouseSpillSettingsTests
         await store.ListTracesAsync(new TraceSearch { Limit = 2 }, Ct);
         Assert.Equal(time.GetUtcNow().AddMinutes(-15), WindowStarts(server)[11]);
 
+        // An end ahead of now: the windows end at now.
+        await store.ListTracesAsync(new TraceSearch { Limit = 2, To = End.AddHours(1), Now = End }, Ct);
+        Assert.Equal([quarter, hours, day, null], WindowStarts(server)[15..]);
+
         // A range narrower than a window reads the narrower ones; longest first, the range alone; and so with the
         // windows off.
         await store.ListTracesAsync(new TraceSearch { Limit = 2, From = End.AddMinutes(-30), To = End }, Ct);
-        Assert.Equal([quarter, null], WindowStarts(server)[15..]);
+        Assert.Equal([quarter, null], WindowStarts(server)[19..]);
         await store.ListTracesAsync(new TraceSearch { Limit = 2, To = End, Sort = TraceSort.Duration }, Ct);
         store.TraceSearchWindows = false;
         await store.ListTracesAsync(new TraceSearch { Limit = 2, To = End }, Ct);
-        Assert.Equal([null, null], WindowStarts(server)[17..]);
+        Assert.Equal([null, null], WindowStarts(server)[21..]);
     }
 
     [Fact]
-    public async Task A_heavy_newest_first_trace_search_holds_its_turn_across_its_windows_and_stops_at_a_cancel()
+    public async Task A_heavy_trace_search_reads_its_range_alone_and_a_newest_first_one_stops_its_windows_at_a_cancel()
     {
         await using var server = await FakeClickHouse.StartAsync(_ => null);
         using var store = server.Connect(new ManualTime());
@@ -511,11 +518,13 @@ public sealed class ClickHouseSpillSettingsTests
             return null;
         };
 
-        Assert.Empty(await store.ListTracesAsync(HeavySearch with { To = End }, Ct));
-        Assert.Equal([0, 0, 0, 0], turns);
+        // Heavy: one query, in its turn (each window would analyse the filter again).
+        Assert.Empty(await store.ListTracesAsync(HeavySearch with { To = End, Now = End }, Ct));
+        Assert.Equal([0], turns);
+        Assert.Equal([null], WindowStarts(server));
         Assert.Equal(1, store.HeavyTraceSearchesFree);
 
-        // Cancelled as the second window's query is sent: no other follows, and the turn is given up.
+        // Cancelled as the second window's query is sent: no other follows.
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         var sending = 0;
         store.TraceSearchSent = (_, _) =>
@@ -525,10 +534,9 @@ public sealed class ClickHouseSpillSettingsTests
                 cancel.Cancel();
             }
         };
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.ListTracesAsync(HeavySearch with { To = End }, cancel.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.ListTracesAsync(new TraceSearch { Limit = 2, To = End, Now = End }, cancel.Token));
         Assert.Equal(2, sending);
-        Assert.True(server.Sql.Count <= 6, string.Join(Environment.NewLine, server.Sql));
-        Assert.Equal(1, store.HeavyTraceSearchesFree);
+        Assert.True(server.Sql.Count <= 3, string.Join(Environment.NewLine, server.Sql));
     }
 
     [Fact]

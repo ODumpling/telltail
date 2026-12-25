@@ -296,7 +296,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// a filter; <see cref="FirstCopies"/>), which, with the aggregation by trace, spills to disk past
     /// <see cref="TraceSpillBytes"/>; on a server whose aggregations don't measure their own size, the aggregation spills
     /// by its keys (<see cref="SpillAggregationsByKeys"/>), on one thread. What still grows with the data: the candidate
-    /// ids (a set of every candidate trace's id, which doesn't spill: newest first, the search reads the newest of them
+    /// ids (a set of every candidate trace's id, which doesn't spill: newest first, a light search reads the newest of them
     /// first, <see cref="TraceSearchWindowSteps"/>, and past <see cref="TraceSpillBytes"/> the search is refused,
     /// <see cref="CandidateSetSetting"/>) and, merging a spilled sort, a block and a read buffer per file (the
     /// sorted spans over the limit's share of a thread). (A GROUP BY with argMin, as the service map keeps its copies,
@@ -351,9 +351,11 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         var newestFirst = search.Sort != TraceSort.Duration;
         var order = newestFirst ? "trace_start DESC, trace_id DESC" : "trace_duration DESC, trace_id";
         // Newest first, the candidates are read from the newest window that fills the page (TraceSearchWindowSteps): its
-        // start bounds the candidates alone, the range still decides what matches (is_match).
-        var windows = newestFirst && TraceSearchWindows && search.Limit > 0
-            ? TraceSearchWindowStarts(search.From, search.To ?? search.Now ?? Time.GetUtcNow())
+        // start bounds the candidates alone, the range still decides what matches (is_match). Not for a heavy search:
+        // its query's analysis, up to most of the query timeout, would be paid again for each window.
+        var now = search.Now ?? Time.GetUtcNow();
+        var windows = newestFirst && !heavy && TraceSearchWindows && search.Limit > 0
+            ? TraceSearchWindowStarts(search.From, search.To is { } to && to < now ? to : now)
             : [];
         string Sql(DateTimeOffset? windowStart)
         {
@@ -389,8 +391,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
         try
         {
-            // Each window in turn (the heavy search's turn held throughout), then the whole range: a page of the limit's
-            // traces whose last starts in the window is the whole range's (TraceSearchPageIsFinal).
+            // Each window in turn, then the whole range: a page of the limit's traces whose last starts in the window is
+            // the whole range's (TraceSearchPageIsFinal).
             foreach (var start in windows)
             {
                 var windowed = new ClickHouseParameterCollection();
@@ -446,7 +448,10 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// starts before it too, so a page of the search's limit whose last trace starts in the window is the whole range's
     /// (<see cref="TraceSearchPageIsFinal"/>); otherwise the next, wider window, then the whole range as before. A window
     /// as wide as the range or wider is skipped, and so are the wider ones: at most three queries more. Each holds the ids
-    /// of the traces with a matching span in its window, rather than in the range. Longest first has no such bound.
+    /// of the traces with a matching span in its window, rather than in the range. Longest first has no such bound, and a
+    /// heavy search (<see cref="TraceFilterWeight"/>) reads the range alone: each window would analyse its filter again.
+    /// The windows end at the range's end or now, whichever is earlier: few spans start ahead of now to fill them (and
+    /// any that do are still candidates, a window having no end).
     /// </summary>
     internal static readonly TimeSpan[] TraceSearchWindowSteps = [TimeSpan.FromMinutes(15), TimeSpan.FromHours(2), TimeSpan.FromDays(1)];
 
@@ -458,7 +463,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
     /// <summary>
     /// The starts of the windows (<see cref="TraceSearchWindowSteps"/>) a newest-first search of the range from
-    /// <paramref name="from"/> (null: none) to <paramref name="end"/> (its end, or now without one) reads, narrowest first,
+    /// <paramref name="from"/> (null: none) to <paramref name="end"/> (the earlier of its end and now) reads, narrowest first,
     /// in whole microseconds (as the bound is sent): those after <paramref name="from"/>.
     /// </summary>
     internal static IReadOnlyList<DateTimeOffset> TraceSearchWindowStarts(DateTimeOffset? from, DateTimeOffset end)
@@ -466,7 +471,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         var starts = new List<DateTimeOffset>(TraceSearchWindowSteps.Length);
         foreach (var width in TraceSearchWindowSteps)
         {
-            if (end - DateTimeOffset.MinValue <= width)
+            // A window from 1970 or before holds every stored span (ingest refuses starts before), so it is the range's.
+            if (end - DateTimeOffset.UnixEpoch <= width)
             {
                 break;
             }

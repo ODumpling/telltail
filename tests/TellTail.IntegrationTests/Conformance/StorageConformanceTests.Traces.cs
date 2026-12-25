@@ -976,6 +976,8 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         heavy += ")";
         Predicate Parse(string filter) => TqlParser.Parse(filter, TqlTarget.Spans);
+        // Heavy searches read the range alone (each window would analyse the filter again), in one query or, where the
+        // server refuses the old analyzer, two: not counted here (ClickHouseSpillSettingsTests counts them).
         var searches = new (string Name, TraceSearch Search, int? Queries)[]
         {
             ("dense", new() { Limit = 10, To = T0 }, 1),
@@ -988,6 +990,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             ("within half an hour", new() { Limit = 100, From = T0.AddMinutes(-30), To = T0 }, 2),
             ("starting after straddling roots", new() { Limit = 50, From = T0.AddMinutes(-22), To = T0 }, 2),
             ("no end", new() { Limit = 10 }, 1),
+            ("an end an hour ahead of now", new() { Limit = 10, To = T0.AddHours(1) }, 1),
             ("in scope", new() { Limit = 45, To = T0, Scope = Parse("@Service = 'api'") }, 2),
             ("longest first", new() { Limit = 10, To = T0, Sort = TraceSort.Duration }, 1),
         };
