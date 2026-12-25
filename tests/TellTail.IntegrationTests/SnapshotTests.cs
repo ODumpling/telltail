@@ -372,6 +372,51 @@ public sealed class SnapshotStoreTests : IDisposable
         Assert.Equal(await Answers(store), await Answers(again));
     }
 
+    // #312 council r1: a profile segment's row group size, when cut (SegmentInfo.RowGroupRows), is restored with the catalog;
+    // an uncut one's stays null.
+    [Fact]
+    public async Task A_restore_keeps_which_profile_segments_were_cut_into_smaller_row_groups()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.RowGroupIdBytes = 1_000; // 1,968 frames of 2-bit indices: groups of 2,048 two-frame stacks
+        async Task<SegmentInfo> SealProfilesAsync(string frame, int rows)
+        {
+            var at = Now.AddHours(-1);
+            foreach (var batch in Enumerable.Range(0, rows).Chunk(1_000))
+            {
+                await store.AppendAsync([.. batch.Select(_ => new Core.Profiles.ProfileSample
+                {
+                    Timestamp = at,
+                    EndTime = at,
+                    Service = "checkout",
+                    Type = "cpu",
+                    Unit = "nanoseconds",
+                    Stack = ["main", frame],
+                    Value = 1,
+                    ProfileId = frame,
+                    IngestedAt = at,
+                })], Ct);
+            }
+
+            return (await store.SealProfilesAsync(Ct))!;
+        }
+
+        var cut = await SealProfilesAsync("deep", 5_000);
+        var whole = await SealProfilesAsync("shallow", 1);
+        Assert.Equal((2_048, (int?)null), (cut.RowGroupRows, whole.RowGroupRows));
+        var target = new DirectorySnapshotTarget(_destination);
+        var snapshot = await EventSnapshots.CreateAsync(store, target, Now, "test", Ct);
+
+        await EventSnapshots.RestoreAsync(target, snapshot.Id, _restorePath, null, Ct);
+        using var restored = DuckDbEventStore.Open(_restorePath);
+        var segments = await restored.ListProfileSegmentsAsync(Ct);
+        Assert.Equal(2, segments.Count);
+        Assert.Equal(2_048, Assert.Single(segments, s => s.Id == cut.Id).RowGroupRows);
+        Assert.Null(Assert.Single(segments, s => s.Id == whole.Id).RowGroupRows);
+        var usage = await restored.GetUsageAsync(Ct);
+        Assert.Equal((1, cut.Bytes), (usage.CutProfileSegmentCount, usage.CutProfileSegmentBytes));
+    }
+
     [Fact]
     public async Task A_failed_snapshot_is_never_listed_and_leaves_nothing_behind()
     {

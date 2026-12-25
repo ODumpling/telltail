@@ -70,7 +70,14 @@ public sealed partial class SegmentSealer(
             var segment = await target.Seal(stoppingToken);
             if (segment is not null)
             {
-                LogSealed(segment.Rows, target.Name, segment.Path, segment.Bytes);
+                if (segment.RowGroupRows is { } rowGroupRows)
+                {
+                    LogSealedCut(segment.Rows, target.Name, segment.Path, segment.Bytes, rowGroupRows);
+                }
+                else
+                {
+                    LogSealed(segment.Rows, target.Name, segment.Path, segment.Bytes);
+                }
             }
 
             target.PendingSince = null;
@@ -84,6 +91,11 @@ public sealed partial class SegmentSealer(
 
     [LoggerMessage(LogLevel.Information, "Sealed {Rows} {Signal} into {Path} ({Bytes} bytes)")]
     private partial void LogSealed(long rows, string signal, string path, long bytes);
+
+    // A profile segment whose deep stacks cut its file into row groups below DuckDB's default, which can make it larger
+    // (SegmentInfo.RowGroupRows; counted on the storage page).
+    [LoggerMessage(LogLevel.Information, "Sealed {Rows} {Signal} into {Path} ({Bytes} bytes) in row groups of {RowGroupRows} rows, cut below the default for deep stacks")]
+    private partial void LogSealedCut(long rows, string signal, string path, long bytes, int rowGroupRows);
 
     [LoggerMessage(LogLevel.Error, "Sealing {Signal} failed; retrying in {Delay}")]
     private partial void LogSealFailed(Exception exception, string signal, TimeSpan delay);

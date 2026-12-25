@@ -85,6 +85,39 @@ public sealed class StorageAdminTests : IDisposable
         Assert.Equal(storage.HotBytes + storage.Profiles.TotalBytes, storage.TotalBytes);
     }
 
+    // #312: profile segments written in row groups cut below the default are counted with their bytes (part of the segments'),
+    // and each lists its row group size; one not cut lists none. A viewer sees them too.
+    [Fact]
+    public async Task Counts_profile_segments_cut_into_smaller_row_groups()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        store.RowGroupIdBytes = 1_000; // 1,968 frames of 2-bit indices: groups of 2,048 two-frame stacks
+        var at = DateTimeOffset.UtcNow.AddMinutes(-5);
+        foreach (var batch in Enumerable.Range(0, 5_000).Chunk(1_000))
+        {
+            await store.AppendAsync([.. batch.Select(_ => Profile(at, "deep"))], Ct);
+        }
+
+        var cut = (await store.SealProfilesAsync(Ct))!;
+        await store.AppendAsync([Profile(at, "shallow")], Ct);
+        var whole = (await store.SealProfilesAsync(Ct))!;
+        Assert.Equal((2_048, (int?)null), (cut.RowGroupRows, whole.RowGroupRows));
+
+        foreach (var client in new[] { server.CreateAuthenticatedClient(), server.CreateAuthenticatedClient(Role.Viewer) })
+        {
+            var storage = await Get(client);
+            Assert.Equal((2, 1, cut.Bytes), (storage.Profiles.SegmentCount, storage.Profiles.CutSegmentCount, storage.Profiles.CutSegmentBytes));
+            Assert.Equal(cut.Bytes + whole.Bytes, storage.Profiles.SegmentBytes);
+            Assert.Equal(2_048, Assert.Single(storage.Profiles.Segments, s => s.Id == cut.Id).RowGroupRows);
+            Assert.Null(Assert.Single(storage.Profiles.Segments, s => s.Id == whole.Id).RowGroupRows);
+        }
+
+        // Left out of the JSON where it is null (the uncut segment, and every other signal's).
+        var json = await server.CreateAuthenticatedClient().GetStringAsync("/api/admin/storage", Ct);
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(json, "\"rowGroupRows\""));
+    }
+
     // #303 council: a span segment's trace id filter, written as it's archived and kept local, counts as the spans' sidecar
     // bytes, in their total and the store's.
     [Fact]

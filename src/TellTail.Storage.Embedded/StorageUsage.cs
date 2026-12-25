@@ -73,6 +73,15 @@ public sealed record StorageUsage(
 
     public long ProfileSegmentBytes => ProfileSegments.Sum(s => s.Bytes);
 
+    /// <summary>
+    /// Profile segments written in row groups cut below DuckDB's default for their deep stacks (<see cref="SegmentInfo.RowGroupRows"/>):
+    /// such a file can be larger than one in default row groups. Segments cataloged before this was recorded don't count.
+    /// </summary>
+    public int CutProfileSegmentCount => ProfileSegments.Count(s => s.RowGroupRows is not null);
+
+    /// <summary>The files of <see cref="CutProfileSegmentCount"/>'s segments, without their frames files.</summary>
+    public long CutProfileSegmentBytes => ProfileSegments.Where(s => s.RowGroupRows is not null).Sum(s => s.Bytes);
+
     /// <summary>Profile samples, hot and sealed.</summary>
     public long TotalProfileRows => ProfileHotRows + ProfileSegmentRows;
 

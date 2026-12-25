@@ -716,6 +716,78 @@ public sealed class ProfileFrameIdsTests : IDisposable
         await AssertSortedOnceAsync(Local(segment.Path), 3_200);
     }
 
+    // #312: the catalog records the rows per row group of a profile segment its writer cut below DuckDB's default (a seal's
+    // and a merge's), and nothing for one it didn't; storage usage counts the cut ones and their bytes. It survives a restart,
+    // and a catalog from before the column reads as not cut.
+    [Fact]
+    public async Task The_catalog_records_a_profile_segment_s_row_group_size_only_when_it_is_cut()
+    {
+        var policy = new RetentionPolicy(null, null) { Profiles = TimeSpan.FromDays(10) };
+        var day = Now.AddDays(-2);
+        SegmentInfo merged;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            using var threads = Threads(_dataPath, 4);
+            store.RowGroupIdBytes = 900_000; // 109,090 frames of plain ids: groups of 2,048 stacks of 24
+            await AppendAsync(store, Deep(0, 5_000, 24, 20_000, day));
+            var cut = (await store.SealProfilesAsync(Ct))!;
+            Assert.Equal(2_048, cut.RowGroupRows);
+            var groupRows = await RowGroupRowsAsync(Local(cut.Path));
+            Assert.Equal([2_048, 2_048, 904], groupRows);
+
+            await AppendAsync(store, Deep(5_000, 100, 4, 20_000, day));
+            var whole = (await store.SealProfilesAsync(Ct))!;
+            Assert.Null(whole.RowGroupRows);
+            Assert.Single(await RowGroupRowsAsync(Local(whole.Path)));
+
+            // Over the budget but no more rows than the least row group (2,048): one group either way, so not cut.
+            var small = Path.Combine(_dataPath, "small");
+            using (var smallStore = DuckDbEventStore.Open(small))
+            {
+                smallStore.RowGroupIdBytes = 900_000;
+                await AppendAsync(smallStore, Deep(0, 2_000, 64, 20_000, day)); // 128,000 frames
+                var one = (await smallStore.SealProfilesAsync(Ct))!;
+                Assert.Null(one.RowGroupRows);
+                Assert.Single(await RowGroupRowsAsync(Path.Combine(small, one.Path)));
+                Assert.Equal(0, (await smallStore.GetUsageAsync(Ct)).CutProfileSegmentCount);
+            }
+
+            var usage = await store.GetUsageAsync(Ct);
+            Assert.Equal((2, 1, cut.Bytes), (usage.ProfileSegments.Count, usage.CutProfileSegmentCount, usage.CutProfileSegmentBytes));
+            Assert.Equal(cut.Bytes + whole.Bytes, usage.ProfileSegmentBytes);
+
+            // A merge of both is cut as the deep one was: its output is recorded, the inputs' rows gone.
+            var compaction = await store.CompactAsync(policy, Now, 1_000_000, Ct);
+            Assert.Equal((2, 1), (compaction.SegmentsMerged, compaction.SegmentsWritten));
+            merged = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+            Assert.Equal(2_048, merged.RowGroupRows);
+            Assert.Equal(3, (await RowGroupRowsAsync(Local(merged.Path))).Length);
+            usage = await store.GetUsageAsync(Ct);
+            Assert.Equal((1, merged.Bytes), (usage.CutProfileSegmentCount, usage.CutProfileSegmentBytes));
+        }
+
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            Assert.Equal(2_048, Assert.Single(await store.ListProfileSegmentsAsync(Ct)).RowGroupRows);
+        }
+
+        using (var duck = new DuckDBConnection($"DataSource={Path.Combine(_dataPath, DuckDbEventStore.FileName)}"))
+        {
+            await duck.OpenAsync(Ct);
+            await using var command = duck.CreateCommand();
+            command.CommandText = "ALTER TABLE profile_segments DROP COLUMN row_group_rows";
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+            Assert.Equal((merged.Id, (int?)null), (segment.Id, segment.RowGroupRows));
+            var usage = await store.GetUsageAsync(Ct);
+            Assert.Equal((0, 0L), (usage.CutProfileSegmentCount, usage.CutProfileSegmentBytes));
+        }
+    }
+
     // #303 council, at full size: 8,704 stacks of 1,024 frames, 16,384 distinct, were written as one row group of 17.2 MB, which
     // a read couldn't fit in a 64 MB memory limit.
     [Fact]
