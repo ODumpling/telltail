@@ -98,16 +98,24 @@ public sealed partial class DuckDbEventStore
         await _rollupLock.WaitAsync(cancellationToken);
         try
         {
-            await RetryScanRaceAsync(() => DropOrphanRollupSegmentsAsync(cancellationToken), cancellationToken);
+            // Nothing failing here holds the rest back: the pass goes on, and then fails with the errors (to be logged).
+            var failures = new List<Exception>();
+            try
+            {
+                await RetryScanRaceAsync(() => DropOrphanRollupSegmentsAsync(cancellationToken), cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                failures.Add(new InvalidOperationException($"The files of deleted rollups couldn't be dropped: {ex.Message}", ex));
+            }
+
             var days = await RetryScanRaceAsync(() => SealableRollupDaysAsync(now, sealing, cancellationToken), cancellationToken);
             var budget = RollupFilesPerPass;
             int sealedFiles = 0, merged = 0;
             long rows = 0;
 
             // A day that fails to seal doesn't hold the others back: its key's other days are skipped for the rest of the
-            // pass (taking no room in it), the day isn't tried again for a while, the rest are sealed and compacted, and the
-            // pass then fails with the errors (to be logged).
-            var failures = new List<Exception>();
+            // pass (taking no room in it), the day isn't tried again for a while, the rest are sealed and compacted.
             var failedKeys = new HashSet<Guid>();
             var more = false;
             foreach (var (key, day) in days)
