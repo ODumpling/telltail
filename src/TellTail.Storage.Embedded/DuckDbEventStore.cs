@@ -215,11 +215,12 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             keepAlive = new DuckDBConnection(connectionString);
             keepAlive.Open();
             using var command = keepAlive.CreateCommand();
-            command.CommandText = Schema + SpanSchema + MetricSchema + ProfileSchema + CatalogSchema + ArchiveSchema + RollupSchema;
+            command.CommandText = Schema + SpanSchema + MetricSchema + ProfileSchema + CatalogSchema + ArchiveSchema + RollupSchema + RollupSegmentSchema;
             command.ExecuteNonQuery();
 
             var upgradedProfileRows = UpgradeHotProfileStacks(keepAlive);
             RemoveUncommittedSegmentFiles(keepAlive, dataPath);
+            RemoveUncommittedRollupFiles(keepAlive, dataPath);
 
             command.CommandText = "SELECT count(*) FROM events";
             var hotRows = Convert.ToInt64(command.ExecuteScalar());
@@ -508,6 +509,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         {
             _keepAlive.Dispose();
             _sealLock.Dispose();
+            _rollupLock.Dispose();
             _maintenanceLock.Dispose();
             _snapshotLock.Dispose();
             _reaper.DeleteUnreferenced();
