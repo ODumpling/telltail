@@ -370,6 +370,9 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.Equal(["Tenant A", "Web"], access.GetProperty("policies").EnumerateArray().Select(p => p.GetString()).Order(StringComparer.Ordinal));
         Assert.True(access.GetProperty("filtersRows").GetBoolean());
         Assert.Equal(["@Resource.host.name", "Email", "Tenant"], access.GetProperty("hidden").EnumerateArray().Select(p => p.GetString()));
+        Assert.Equal(
+            ["errors", "serviceMap", "profiles", "httpChecks", "storage", "metrics"],
+            access.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
 
         // An Admin listed by user, or by a role they get later, reads everything.
         await PolicyAsync(new { name = "Admins too", filter = "Tenant = 'none'", userIds = new[] { await AdminIdAsync() } });
@@ -390,8 +393,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
 
         foreach (var path in new[]
         {
-            "/api/errors", "/api/traces/service-map", "/api/traces/services", "/api/traces/services/api/operations", "/api/traces/services/api/latency",
-            "/api/traces/services/api/series", "/api/profiles/types", "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x",
+            "/api/errors", "/api/traces/service-map", "/api/profiles/types", "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x",
             "/api/http-checks", "/api/http-checks/1",
         })
         {
@@ -401,6 +403,70 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         }
 
         Assert.Equal(HttpStatusCode.OK, (await _admin.GetAsync("/api/errors", Ct)).StatusCode);
+    }
+
+    /// <summary>
+    /// What sign-in tells the UI is refused (<see cref="AccessControl.NamedReads"/>) is what the endpoints refuse, whatever
+    /// a policy filters or hides: the names and the endpoints' declarations can't drift apart.
+    /// </summary>
+    [Fact]
+    public async Task What_sign_in_says_is_refused_is_what_the_endpoints_refuse()
+    {
+        await SeedAsync();
+        var routes = new Dictionary<string, string>
+        {
+            ["errors"] = "/api/errors",
+            ["serviceMap"] = "/api/traces/service-map",
+            ["servicePerformance"] = "/api/traces/services",
+            ["profiles"] = "/api/profiles/types",
+            ["httpChecks"] = "/api/http-checks",
+            ["storage"] = "/api/admin/storage",
+            ["metrics"] = "/api/metrics",
+        };
+        Assert.Equal(routes.Keys.Order(StringComparer.Ordinal), AccessControl.NamedReads.Select(r => r.Name).Order(StringComparer.Ordinal));
+
+        // The last can't be applied (its filter no longer parses, as an upgrade could leave one): everything is refused.
+        var policies = new (string Filter, string Hidden, bool Broken)[]
+        {
+            ("Tenant = 'a'", "Email", false), ("", "`peer.service`", false), ("", "`exception.type`", false), ("", "CheckName", false),
+            ("", "Email", false), ("Tenant = 'a'", "Email", true),
+        };
+        for (var i = 0; i < policies.Length; i++)
+        {
+            var user = await CreateUserAsync($"user{i}", Role.Viewer);
+            var (filter, hidden, broken) = policies[i];
+            var id = await PolicyAsync(new { name = $"Policy {i}", filter, hiddenAttributes = new[] { hidden }, roles = Array.Empty<string>(), userIds = new[] { user } });
+            if (broken)
+            {
+                await using var scope = _server.Services.CreateAsyncScope();
+                var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+                (await db.AccessPolicies.SingleAsync(p => p.Id == id, Ct)).Filter = "Tenant = ";
+                await db.SaveChangesAsync(Ct);
+            }
+
+            var client = await SignInAsync($"user{i}");
+
+            var state = await client.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct);
+            var said = state.GetProperty("user").GetProperty("access").GetProperty("refused").EnumerateArray().Select(r => r.GetString()!).ToList();
+            var refused = new List<string>();
+            foreach (var (name, path) in routes)
+            {
+                var status = (await client.GetAsync(path, Ct)).StatusCode;
+                Assert.True(status is HttpStatusCode.OK or HttpStatusCode.Forbidden, $"{filter} / {hidden}: {path} {status}");
+                if (status == HttpStatusCode.Forbidden)
+                {
+                    refused.Add(name);
+                }
+            }
+
+            Assert.True(
+                said.Order(StringComparer.Ordinal).SequenceEqual(refused.Order(StringComparer.Ordinal)),
+                $"{filter} / {hidden}: sign-in says {string.Join(", ", said)}; the endpoints refuse {string.Join(", ", refused)}");
+            if (broken)
+            {
+                Assert.Equal(routes.Count, refused.Count);
+            }
+        }
     }
 
     [Fact]
@@ -467,6 +533,36 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.DoesNotContain(traceId, listed.GetRawText(), StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/traces/{traceId}", Ct)).StatusCode);
         Assert.Contains(traceId, (await _admin.GetFromJsonAsync<JsonElement>($"/api/traces?filter={Uri.EscapeDataString($"@TraceId = '{traceId}'")}", Ct)).GetRawText(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Service_performance_counts_only_the_requests_a_policy_allows()
+    {
+        // checkout's GET /orders/{id} (a server span, failed) over a client span, at 12:00.
+        var traceId = OtlpTraceTests.NewTraceId();
+        (await _server.CreateClient().PostAsync("/v1/traces", OtlpTraceTests.Protobuf(OtlpTraceTests.Request(traceId)), Ct)).EnsureSuccessStatusCode();
+        var policy = await PolicyAsync(new { name = "Orders", filter = "`http.route` = '/orders/{id}'", roles = new[] { Role.Viewer } });
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        const string Window = "from=2026-12-03T11:30:00Z&to=2026-12-03T12:30:00Z";
+
+        async Task<string> ServicesAsync(HttpClient client)
+        {
+            var services = await client.GetFromJsonAsync<ServicePerformanceEndpoints.ServicesDto>($"/api/traces/services?{Window}", Ct);
+            return string.Join(", ", services!.Services.Select(s => $"{s.Name} {s.Current.Requests}/{s.Current.Errors}"));
+        }
+
+        Assert.Equal("checkout 1/1", await ServicesAsync(viewer));
+        var series = await viewer.GetFromJsonAsync<ServicePerformanceEndpoints.SeriesDto>($"/api/traces/services/checkout/series?{Window}", Ct);
+        Assert.Equal(1, series!.Points.Sum(p => p.Stats.Requests));
+
+        // A filter the request doesn't match: nothing counted, though the admin sees it.
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "Orders", filter = "`http.route` = '/other'", roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal("", await ServicesAsync(viewer));
+        var operations = await viewer.GetFromJsonAsync<ServicePerformanceEndpoints.OperationsDto>($"/api/traces/services/checkout/operations?{Window}", Ct);
+        Assert.Equal((0L, 0), (operations!.Total.Current.Requests, operations.Operations.Count));
+        var latency = await viewer.GetFromJsonAsync<ServicePerformanceEndpoints.LatencyDto>($"/api/traces/services/checkout/latency?{Window}", Ct);
+        Assert.Empty(latency!.Buckets);
+        Assert.Equal("checkout 1/1", await ServicesAsync(_admin));
     }
 
     [Fact]
@@ -950,12 +1046,16 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         var (ed, edAccess) = await SignInWithAnswerAsync("ed");
         Assert.Equal(["Tenant A"], edAccess.GetProperty("policies").EnumerateArray().Select(p => p.GetString()));
         Assert.True(edAccess.GetProperty("filtersRows").GetBoolean());
-        Assert.Empty(edAccess.GetProperty("refused").EnumerateArray());
+        // What a row filter can't narrow, and metrics; not service performance, which it narrows.
+        Assert.Equal(
+            ["errors", "serviceMap", "profiles", "httpChecks", "storage", "metrics"],
+            edAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
 
-        // A policy that only hides an attribute the service map is made from: the map is refused, not other unfiltered reads.
+        // A policy that only hides an attribute the service map is made from: the map is refused (and metrics, as to anyone
+        // restricted), not other unfiltered reads.
         var (vic, vicAccess) = await SignInWithAnswerAsync("vic");
         Assert.False(vicAccess.GetProperty("filtersRows").GetBoolean());
-        Assert.Equal(["serviceMap"], vicAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
+        Assert.Equal(["serviceMap", "metrics"], vicAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
         Assert.Equal(HttpStatusCode.Forbidden, (await vic.GetAsync("/api/traces/service-map", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await vic.GetAsync("/api/traces/services", Ct)).StatusCode);
 

@@ -342,7 +342,7 @@ function SpanDetails({ span, logs }: { span: Span; logs: TraceLogs }) {
         </Field>
       </dl>
       {profile && (
-        <IfAllowed need="unfiltered">
+        <IfAllowed need="profiles">
           <Link to="/profiles" search={profile} className={`mt-3 inline-flex items-center gap-1.5 text-xs ${linkClass}`}>
             <Flame className="size-3.5" aria-hidden />
             View profile

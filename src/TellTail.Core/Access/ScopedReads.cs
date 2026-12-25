@@ -203,34 +203,38 @@ public sealed class ScopedProfileQuery(IProfileQuery inner, IAccessScopeSource s
 }
 
 /// <summary>
-/// Service performance through a caller's <see cref="AccessScope"/>: refused to a scope that filters rows (it reads span
-/// names, kinds, statuses and durations, no attributes).
+/// Service performance through a caller's <see cref="AccessScope"/>: only requests within the scope's filter are counted
+/// (the stores apply it, <see cref="ServicePerformanceQuery.Scope"/>). It returns span names and numbers, no attributes,
+/// so hidden attributes take nothing from it.
 /// </summary>
 public sealed class ScopedServicePerformanceQuery(IServicePerformanceQuery inner, IAccessScopeSource source) : IServicePerformanceQuery
 {
-    public async Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default)
-    {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered);
-        return await inner.GetServicesAsync(query, cancellationToken);
-    }
+    public async Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
+        await inner.GetServicesAsync(await ScopeAsync(query, cancellationToken), cancellationToken);
 
-    public async Task<ServiceOperationStats> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default)
-    {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered);
-        return await inner.GetOperationsAsync(query, cancellationToken);
-    }
+    public async Task<ServiceOperationStats> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
+        await inner.GetOperationsAsync(await ScopeAsync(query, cancellationToken), cancellationToken);
 
-    public async Task<IReadOnlyList<LatencyBucket>> GetLatencyHistogramAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default)
-    {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered);
-        return await inner.GetLatencyHistogramAsync(query, cancellationToken);
-    }
+    public async Task<IReadOnlyList<LatencyBucket>> GetLatencyHistogramAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
+        await inner.GetLatencyHistogramAsync(await ScopeAsync(query, cancellationToken), cancellationToken);
 
     public async Task<IReadOnlyList<RequestStatsPoint>> GetRequestSeriesAsync(
-        ServicePerformanceQuery query, TimeSpan step, CancellationToken cancellationToken = default)
+        ServicePerformanceQuery query, TimeSpan step, CancellationToken cancellationToken = default) =>
+        await inner.GetRequestSeriesAsync(await ScopeAsync(query, cancellationToken), step, cancellationToken);
+
+    // The query narrowed to the requests the caller may read.
+    private async Task<ServicePerformanceQuery> ScopeAsync(ServicePerformanceQuery query, CancellationToken cancellationToken)
     {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered);
-        return await inner.GetRequestSeriesAsync(query, step, cancellationToken);
+        ArgumentNullException.ThrowIfNull(query);
+        var scope = await source.GetAsync(cancellationToken);
+        if (!scope.IsRestricted)
+        {
+            return query;
+        }
+
+        scope.Demand(AccessNeed.Scoped);
+        scope.CheckReads(query.Scope);
+        return query with { Scope = scope.RestrictSpans(query.Scope) };
     }
 }
 

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus } from 'lucide-react'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { ConsoleForm, CredentialsFields, TextField } from '@/components/console-forms'
@@ -128,21 +129,29 @@ export function SuperAdminsPage() {
                   <TableCell className="font-medium">
                     {admin.userName}
                     {you && <span className="ml-1 font-normal text-muted-foreground">(you)</span>}
+                    {admin.external && (
+                      <Badge variant="secondary" className="ml-2" title="Signs in with single sign-on: no password, no access tokens">
+                        SSO
+                      </Badge>
+                    )}
                   </TableCell>
                   <TableCell className="text-xs tabular-nums">
                     <time dateTime={admin.createdAt}>{formatDateTime(admin.createdAt)}</time>
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex justify-end gap-2">
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        disabled={busy}
-                        aria-label={`Set password for ${admin.userName}`}
-                        onClick={() => show({ kind: 'password', admin })}
-                      >
-                        Set password
-                      </Button>
+                      {/* Their identity provider signs them in: they have no password here. */}
+                      {!admin.external && (
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          disabled={busy}
+                          aria-label={`Set password for ${admin.userName}`}
+                          onClick={() => show({ kind: 'password', admin })}
+                        >
+                          Set password
+                        </Button>
+                      )}
                       <Button
                         variant="outline"
                         size="xs"

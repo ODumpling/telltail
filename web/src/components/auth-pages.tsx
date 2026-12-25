@@ -8,6 +8,7 @@ import {
   AuthError,
   authStateQuery,
   consoleLogin,
+  consoleSsoHref,
   login,
   oidcLoginHref,
   samlLoginHref,
@@ -48,11 +49,20 @@ export function LoginPage() {
   return auth?.console ? <ConsoleLogin console={auth.console} /> : <UserLogin />
 }
 
-/** Sign-in to the super-admins' console: accounts of its own, with a password only. */
+const consoleSsoErrors = {
+  ...ssoErrors,
+  denied: 'You aren’t in a super-admin group at your identity provider. Ask a super-admin for access.',
+}
+
+/**
+ * Sign-in to the super-admins' console: accounts of its own, with a password, or with the console's own single sign-on
+ * when it is set up (never a tenant's).
+ */
 function ConsoleLogin({ console }: { console: ConsoleState }) {
-  const { redirect } = useSearch({ from: '/login' })
+  const { redirect, error: ssoError } = useSearch({ from: '/login' })
   const queryClient = useQueryClient()
   const navigate = useNavigate()
+  const target = redirect && isConsolePath(redirect) ? redirect : consoleHome
   const mutation = useMutation({
     mutationFn: consoleLogin,
     onSuccess: ({ userName }) => {
@@ -61,11 +71,13 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
         enabled: true,
         setupRequired: false,
         user: null,
-        console: { ...console, user: { userName }, noSuperAdmins: false },
+        console: { ...console, user: { userName, external: false }, noSuperAdmins: false },
       })
-      void navigate({ href: redirect && isConsolePath(redirect) ? redirect : consoleHome, replace: true })
+      void navigate({ href: target, replace: true })
     },
   })
+  const formError =
+    mutation.error instanceof AuthError ? mutation.error.message : mutation.error ? 'Could not reach the server.' : null
   return (
     <AuthCard title="Super-admin sign in" description={`Manage the tenants of ${console.baseDomain}.`}>
       {console.noSuperAdmins && (
@@ -74,11 +86,24 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
           <code className="font-mono">TellTail.Server tenants super-admin add &lt;name&gt;</code>.
         </p>
       )}
+      {console.sso && (
+        <>
+          <Button asChild variant="outline">
+            <a href={consoleSsoHref(console.sso, target)}>Sign in with {console.sso.displayName}</a>
+          </Button>
+          <div className="flex items-center gap-3 text-xs text-muted-foreground">
+            <span className="h-px flex-1 bg-border" />
+            or use your super-admin password
+            <span className="h-px flex-1 bg-border" />
+          </div>
+        </>
+      )}
       <CredentialsForm
         label="Sign in"
         submitLabel="Sign in"
+        autoFocus={!console.sso}
         pending={mutation.isPending}
-        error={mutation.error instanceof AuthError ? mutation.error.message : mutation.error ? 'Could not reach the server.' : null}
+        error={formError ?? (ssoError ? consoleSsoErrors[ssoError] : null)}
         onSubmit={(credentials) => mutation.mutate(credentials)}
       />
     </AuthCard>
