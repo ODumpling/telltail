@@ -588,7 +588,7 @@ public sealed partial class ReportRenderingTests
     [InlineData("| stats count(*) by time(1h), @Service | sort count(*) desc", true)]
     [InlineData("| sort @Timestamp | eval x = 1", true)]
     [InlineData("| stats count(*) as n by @Service, time(1h) | sort n | stats max(n) by @Service, time(1d)", false)]
-    [InlineData("| stats count(*) as n by @Service | sort n desc | limit 3 | stats sum(n) by time(1d) | sort sum(n)", true)]
+    [InlineData("| stats count(*) as n by @Service, time(1h) | sort n desc | limit 3 | stats sum(n) by time(1d) | sort sum(n)", true)]
     [InlineData("| stats count(*) by @Service | where @Service = '| sort x'", false)]
     public void A_sort_orders_the_result_after_the_last_stats(string query, bool ordered) => Assert.Equal(ordered, PanelData.HasOrderBy(query));
 

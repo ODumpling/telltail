@@ -364,7 +364,12 @@ public sealed record ComputedProperty(string Name, Operand Value, TextSpan Span)
     // The attribute reads its definition makes as written out (TqlTree.Reads), recorded with Nodes.
     internal int Reads { get; init; }
 
-    public override string ToString() => Local ?? "$" + Name;
+    // A piped query's column named by its text (a stats aggregate or key, a fields value without as): what that text is
+    // of. Printed to parse again (ToQueryText), the name is that, printed so too: then it parses back to the name the
+    // column gets from its stage printed so (a run of and prints flat, so it parses back as another tree, of another text).
+    internal TqlNode? Written { get; init; }
+
+    public override string ToString() => AndPredicate.PrintingFlat && Written is { } written ? written.ToString()! : Local ?? "$" + Name;
 }
 
 /// <summary>How property names are written in TQL.</summary>

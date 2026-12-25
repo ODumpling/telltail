@@ -865,6 +865,20 @@ public sealed class PipelineTests
         Assert.Null(Rollups.RollupMatcher.Selected(TqlParser.ParseAggregate("| stats count(*) by @Service | stats count(*)")));
     }
 
+    // Printed to parse again, a run of and prints flat and parses back as another tree, of another text: a column named
+    // by such a text, and each name of it, print so too, and the query parses back to the same printing.
+    [Theory]
+    [InlineData("| stats count(*) as n by @Service | stats sum(if n > 1 and (n > 2 and n > 3) then n else 0) | stats max(sum(if n > 1 and (n > 2 and n > 3) then n else 0))")]
+    [InlineData("| stats count(*) as n by @Service | stats sum(if n > 1 and (n > 2 and n > 3) then n else 0) by @Service | stats count(*) by sum(if n > 1 and (n > 2 and n > 3) then n else 0) | where sum(if n > 1 and (n > 2 and n > 3) then n else 0) > 0")]
+    [InlineData("| stats sum(if Bytes > 1 and (Bytes > 2 and Bytes > 3) then 1 else 0) by @Service | fields sum(if Bytes > 1 and (Bytes > 2 and Bytes > 3) then 1 else 0), @Service | stats max(sum(if Bytes > 1 and (Bytes > 2 and Bytes > 3) then 1 else 0))")]
+    public void Names_of_columns_print_to_parse_again(string tql)
+    {
+        var text = TqlParser.ParseAggregate(tql).ToQueryText();
+        var again = TqlParser.ParseAggregate(text);
+        Assert.Equal(text, again.ToQueryText());
+        Assert.Equal(again.ToString(), TqlParser.ParseAggregate(again.ToString()).ToString());
+    }
+
     [Fact]
     public void Later_stats_are_counted_where_they_run()
     {

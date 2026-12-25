@@ -692,8 +692,14 @@ public static partial class TqlParser
                     MayBeLevel = !level && held is not null && ReadsLevel(held),
                     Of = name == text ? null : text,
                 };
-                rows.Fields[name] = new ComputedProperty(names[i] ?? name, column, nodes[i].Span) { Local = name, Nodes = 1 };
-                if (names[i] is null || name == nodes[i].ToString())
+                var byText = names[i] is null || name == nodes[i].ToString();
+                rows.Fields[name] = new ComputedProperty(names[i] ?? name, column, nodes[i].Span)
+                {
+                    Local = name,
+                    Nodes = 1,
+                    Written = byText && names[i] is null ? nodes[i] : null,
+                };
+                if (byText)
                 {
                     // Named by its text (or an as of the same name): an aggregate's names mean what they do here; a key that
                     // keeps a field of the rows before stands for it, and its text means what it did where that was written.
@@ -870,6 +876,7 @@ public static partial class TqlParser
                     ? new ComputedProperty(text, value, value.Span)
                     {
                         Local = text,
+                        Written = value,
                         Nodes = TqlTree.Size(value, recorded: true),
                         Nesting = Depth(value),
                         Reads = TqlTree.Reads(value, recorded: true),
