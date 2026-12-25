@@ -185,7 +185,7 @@ public sealed partial class DuckDbEventStore
         }
     }
 
-    // Each (key, UTC day start) with hot rows the seal may take, oldest day first.
+    // Each (key, UTC day start) with hot rows the seal may take, oldest day first, days that failed to seal before last.
     private async Task<List<(Guid Key, DateTimeOffset Day)>> SealableRollupDaysAsync(DateTimeOffset now, RollupSealing sealing, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);

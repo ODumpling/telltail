@@ -203,8 +203,8 @@ doesn't grow the hot database (or slow its checkpoints and backups):
   (zstd, cataloged in `rollup_segments`), at most 64 files a pass. A rollup's files of one UTC month are then merged while
   they hold at most 1,000,000 rows together. The hot database is checkpointed after, so the room the rows took is free
   for new rows (the file doesn't shrink: see [Storage usage](/operations/storage-usage)). A day that fails to seal is
-  logged and tried again an hour later (a rollup whose days keep failing, all of them), as are a rollup's files that fail
-  to merge; the other rollups go on.
+  logged and tried again an hour later, after the rollup's other days (so its good days still go); a rollup whose days
+  keep failing waits an hour as a whole, as do a rollup's files that fail to merge. The other rollups go on.
 - A query reads the hot rows and the files its range overlaps, in one snapshot: a result is the same wherever the
   buckets are.
 - Late events replace a range as before: the files the range overlaps are loaded back into the hot database first (and
