@@ -27,11 +27,70 @@ public sealed record AndPredicate(Predicate Left, Predicate Right, TextSpan Span
     [ThreadStatic]
     internal static bool PrintingFlat;
 
+    // Set while printing flat the text of a piped query's column named by its text (and its names, see
+    // ComputedProperty.Written): a run prints flat only down its left side, as the parser reads a and b and c, and a right
+    // side of the same operator keeps its parentheses, so the text parses back to the same tree, of the same name (flat,
+    // a and (b and c) and (a and b) and c would print, and so be named, the same).
+    [ThreadStatic]
+    internal static bool PrintingExact;
+
     public override string ToString() => PrintingFlat ? Run(this, and: true) : $"({Left} and {Right})";
+
+    // While printing flat: node printed as PrintingExact says.
+    internal static string Exactly(TqlNode node)
+    {
+        if (!PrintingFlat)
+        {
+            return node.ToString()!;
+        }
+
+        var outer = PrintingExact;
+        PrintingExact = true;
+        try
+        {
+            return node.ToString()!;
+        }
+        finally
+        {
+            PrintingExact = outer;
+        }
+    }
 
     // The run of and (or of or) from this one, its conditions in order in one pair of parentheses.
     internal static string Run(Predicate predicate, bool and)
     {
+        if (PrintingExact)
+        {
+            // Down the left side only (each right side a term, in its own parentheses if a run itself).
+            var spine = new List<Predicate>();
+            var node = predicate;
+            while (true)
+            {
+                if (node is AndPredicate a && and)
+                {
+                    spine.Add(a.Right);
+                    node = a.Left;
+                }
+                else if (node is OrPredicate o && !and)
+                {
+                    spine.Add(o.Right);
+                    node = o.Left;
+                }
+                else if (node is AllVariablePart part)
+                {
+                    node = part.Rest;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            spine.Add(node);
+            spine.Reverse();
+            return "(" + string.Join(and ? " and " : " or ", spine) + ")";
+        }
+
         var terms = new List<Predicate>();
         var pending = new Stack<Predicate>([predicate]);
         while (pending.TryPop(out var next))
@@ -364,7 +423,12 @@ public sealed record ComputedProperty(string Name, Operand Value, TextSpan Span)
     // The attribute reads its definition makes as written out (TqlTree.Reads), recorded with Nodes.
     internal int Reads { get; init; }
 
-    public override string ToString() => Local ?? "$" + Name;
+    // A piped query's stats column named by its text (an aggregate or key without as): what that text is of. Printed to
+    // parse again (ToQueryText), the name is that, printed as its stage prints it (AndPredicate.PrintingExact), so it
+    // parses back to the same tree, and the same name, as the column's own.
+    internal TqlNode? Written { get; init; }
+
+    public override string ToString() => AndPredicate.PrintingFlat && Written is { } written ? AndPredicate.Exactly(written) : Local ?? "$" + Name;
 }
 
 /// <summary>How property names are written in TQL.</summary>
@@ -947,8 +1011,9 @@ public sealed record DurationLiteral(TimeSpan Value, TextSpan Span) : Literal(Sp
 /// </summary>
 /// <remarks>
 /// A piped query (<c>filter | stage | ...</c>, see <see cref="Pipeline"/>) parses to one too: <see cref="Where"/> is its
-/// filter (the text before the first <c>|</c>), <see cref="Aggregates"/> and <see cref="GroupBy"/> its <c>stats</c>
-/// stage's (none without one), <see cref="Limit"/> the fewest rows a <c>limit</c> stage keeps, and
+/// filter (the text before the first <c>|</c>), <see cref="Aggregates"/> and <see cref="GroupBy"/> its first <c>stats</c>
+/// stage's (none without one; a later one's are its own), <see cref="Limit"/> the fewest rows a <c>limit</c> stage of the
+/// result keeps (after the last <c>stats</c>, with one), and
 /// <see cref="Pipeline"/> the stages, which decide the rest (its <see cref="Having"/> and <see cref="OrderBy"/> are
 /// unused).
 /// </remarks>
@@ -1156,6 +1221,12 @@ public enum ColumnType
 /// </summary>
 public sealed record TimeBucket(TimeSpan Width, TextSpan Span) : GroupKey(Span)
 {
+    /// <summary>
+    /// In a piped query's later <c>stats</c>: the time column of the <c>stats</c> before it, whose buckets this one buckets
+    /// again (<see cref="Width"/> a whole number of theirs); null for buckets of <c>@Timestamp</c>.
+    /// </summary>
+    public StatsColumn? Column { get; init; }
+
     public override ColumnType Type => ColumnType.Time;
 
     public override string ToString() => $"time({FormatWidth(Width)})";

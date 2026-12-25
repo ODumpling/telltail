@@ -1102,6 +1102,13 @@ public static partial class TqlParser
                     : Unexpected("Expected an aggregate: count, sum, avg, min, max, percentile, first or last, such as count(*).", name);
             }
 
+            // A piped query's later stats aggregates the rows of the stats before, which have no time. A column's name
+            // (a key of the stats before, named by its text) is only looked up, so it may read first() or last().
+            if (function is AggregateFunction.First or AggregateFunction.Last && _scope is { Events: not null } && !_naming)
+            {
+                throw new TqlException("first() and last() take events in time order; the rows of stats have none.", name.Span);
+            }
+
             var open = Expect(TokenKind.LeftParen, $"Expected '(' after {name.Text}.");
             Operand? argument = null;
             double? percentile = null;
@@ -1170,6 +1177,13 @@ public static partial class TqlParser
             }
 
             RequireNoElement(argument);
+
+            // A column named by its text is looked up, not written: it is a column of the rows or no name, and its
+            // argument's type is what it was where it was written (a later field of the name may be of another).
+            if (_naming)
+            {
+                return argument;
+            }
 
             if (function is AggregateFunction.Count or AggregateFunction.CountDistinct)
             {

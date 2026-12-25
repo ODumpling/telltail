@@ -78,7 +78,7 @@ public sealed class ClickHouseDialect : ISqlDialect
     /// translated, without translating it: a walk of its nodes, each counted the most it can bind (a text character 12, a
     /// number 42, a time 56, an id 52, a property path by its keys, a regular expression's prefix 60, a word search's
     /// terms by their names (their text and pieces are at most the search text again), a piped query's lookup by its
-    /// rows as sent, and 20 for any node besides). Cheap where translating
+    /// rows as sent and the bound of a limit before a later stats as a number, and 20 for any node besides). Cheap where translating
     /// is not (a filter at the term cap: tens of milliseconds and hundreds of MB on ClickHouse), and usually well under
     /// any cap: a translation is then needed only past it.
     /// </summary>
@@ -112,6 +112,9 @@ public sealed class ClickHouseDialect : ISqlDialect
                 // A lookup's rows: their chunks as sent (counted as they were made), each a parameter; once for a table looked up
                 // again by the same column (the same rows, the same parameters).
                 LookupStage { Rows: { } rows } when rowsCounted.Add(rows) => rows.Length + (rows.Chunks.Count * Named),
+
+                // The bound of each limit before a later stats (its top-N), a number.
+                Query.Pipeline p => p.Parts.SkipLast(1).Count(part => part.Limit is not null) * (Named + 26),
                 _ => 0,
             };
             foreach (var child in TqlTree.Children(next))

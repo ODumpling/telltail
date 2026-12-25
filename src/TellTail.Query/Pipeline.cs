@@ -6,35 +6,100 @@ namespace TellTail.Query;
 /// The stages of a piped query, after its filter: <c>@Level = 'Error' | parse @Message 'took (\d+)ms' as ms
 /// | stats avg(to_number(ms)) as avg_ms by @Service | sort avg_ms desc | limit 10</c>. Each stage reads the rows the one
 /// before it gives: events (filtered by <c>where</c>, given fields by <c>eval</c>, <c>parse</c> and <c>lookup</c>) up to a
-/// <c>stats</c> stage, then the rows it gives, one per group. The query runs as one SQL statement (see
+/// <c>stats</c> stage, then the rows it gives, one per group, up to the next <c>stats</c> (at most
+/// <c>TqlParser.MaxStats</c>), which groups those rows in turn. The query runs as one SQL statement (see
 /// <c>SqlTranslator.TranslateAggregate</c>).
 /// </summary>
 /// <remarks>
 /// A field is a <see cref="ComputedProperty"/> with <see cref="ComputedProperty.Local"/> set, standing for its definition
 /// (written out where it is used, as a computed field is); after <c>stats</c>, a column is one whose definition is a
-/// <see cref="StatsColumn"/>, and fields of the events are gone.
+/// <see cref="StatsColumn"/>, and fields of the events (or of the rows before it) are gone. Each <c>stats</c> starts a part
+/// (<see cref="Parts"/>): its rows, which the stages up to the next <c>stats</c> filter, sort and limit; the last part's
+/// are the result's.
 /// </remarks>
 /// <param name="Stages">The stages, in order.</param>
 /// <param name="Columns">The result's columns, in order.</param>
 public sealed record Pipeline(IReadOnlyList<PipeStage> Stages, IReadOnlyList<PipelineColumn> Columns, TextSpan Span) : TqlNode(Span)
 {
-    /// <summary>The <c>stats</c> stage, if there is one.</summary>
+    /// <summary>The first <c>stats</c> stage (the one that groups the events), if there is one.</summary>
     public StatsStage? Stats => Stages.OfType<StatsStage>().FirstOrDefault();
+
+    /// <summary>The <c>stats</c> stages, in order: each after the first groups the rows of the part before it.</summary>
+    public IReadOnlyList<StatsStage> StatsStages => [.. Stages.OfType<StatsStage>()];
+
+    /// <summary>
+    /// The parts of the query, one per <c>stats</c> stage: it and the stages after it, up to the next <c>stats</c>; none
+    /// without one.
+    /// </summary>
+    public IReadOnlyList<PipelinePart> Parts
+    {
+        get
+        {
+            var parts = new List<PipelinePart>();
+            List<PipeStage>? stages = null;
+            foreach (var stage in Stages)
+            {
+                if (stage is StatsStage stats)
+                {
+                    stages = [];
+                    parts.Add(new PipelinePart(stats, stages));
+                }
+                else
+                {
+                    stages?.Add(stage);
+                }
+            }
+
+            return parts;
+        }
+    }
 
     /// <summary>The <c>where</c> conditions on events: those before <c>stats</c> (all of them without one).</summary>
     public IEnumerable<Predicate> EventConditions => Stages.TakeWhile(s => s is not StatsStage).OfType<WhereStage>().Select(w => w.Condition);
 
-    /// <summary>The <c>where</c> conditions on the rows <c>stats</c> gives: those after it.</summary>
-    public IEnumerable<Predicate> RowConditions => Stages.SkipWhile(s => s is not StatsStage).OfType<WhereStage>().Select(w => w.Condition);
+    /// <summary>The <c>where</c> conditions on the rows the last <c>stats</c> gives: those after it.</summary>
+    public IEnumerable<Predicate> RowConditions => Parts.LastOrDefault()?.RowConditions ?? [];
 
     /// <summary>The <c>lookup</c> stages, in order (each joins its table where it is).</summary>
     public IEnumerable<LookupStage> Lookups => Stages.OfType<LookupStage>();
 
-    /// <summary>The row order: the last <c>sort</c> stage's keys (each a value of the rows it sorts); none without one.</summary>
-    public IReadOnlyList<OrderKey> Order => Stages.OfType<SortStage>().LastOrDefault()?.Keys ?? [];
+    /// <summary>
+    /// The result's row order: the last <c>sort</c> stage's keys (each a value of the rows it sorts), of those after the
+    /// last <c>stats</c> when there is one; none without one.
+    /// </summary>
+    public IReadOnlyList<OrderKey> Order => Parts.Count > 0 ? Parts[^1].Order : Stages.OfType<SortStage>().LastOrDefault()?.Keys ?? [];
+
+    /// <summary>
+    /// The sort keys the query runs: those of <see cref="Order"/>, and of each earlier part with a <c>limit</c> (whose rows
+    /// are its first ones before the next <c>stats</c>; a sort without one changes nothing there, so isn't run).
+    /// </summary>
+    public IEnumerable<OrderKey> SortsRun
+    {
+        get
+        {
+            var parts = Parts;
+            return parts.Count == 0 ? Order : [.. parts.SkipLast(1).Where(p => p.Limit is not null).SelectMany(p => p.Order), .. parts[^1].Order];
+        }
+    }
 
     // Without stages (each was a where a variable set to All left out), the stage that gives the same columns.
     public override string ToString() => Stages.Count == 0 ? "fields @Timestamp, @Level, @Message" : string.Join(" | ", Stages);
+}
+
+/// <summary>
+/// A part of a <see cref="Pipeline"/>: a <c>stats</c> stage and the stages after it, up to the next <c>stats</c> (or the
+/// end), which read its rows.
+/// </summary>
+public sealed record PipelinePart(StatsStage Stats, IReadOnlyList<PipeStage> Stages)
+{
+    /// <summary>The <c>where</c> conditions on the part's rows, in order.</summary>
+    public IEnumerable<Predicate> RowConditions => Stages.OfType<WhereStage>().Select(w => w.Condition);
+
+    /// <summary>The part's row order: its last <c>sort</c> stage's keys; none without one.</summary>
+    public IReadOnlyList<OrderKey> Order => Stages.OfType<SortStage>().LastOrDefault()?.Keys ?? [];
+
+    /// <summary>The fewest rows a <c>limit</c> stage of the part keeps; null without one.</summary>
+    public int? Limit => Stages.OfType<LimitStage>().Select(l => (int?)l.Count).Min();
 }
 
 /// <summary>
@@ -90,16 +155,30 @@ public sealed record LookupStage(
 }
 
 /// <summary>
-/// <c>stats aggregate [as name], ... [by key [as name], ...]</c>: one row per group of events, with a column per key then
-/// per aggregate, named by its <c>as</c> name or its text.
+/// <c>stats aggregate [as name], ... [by key [as name], ...]</c>: one row per group of events (or, after another
+/// <c>stats</c>, of its rows), with a column per key then per aggregate, named by its <c>as</c> name or its text.
 /// </summary>
 public sealed record StatsStage(
     IReadOnlyList<Aggregate> Aggregates, IReadOnlyList<string?> AggregateNames, IReadOnlyList<GroupKey> Keys, IReadOnlyList<string?> KeyNames,
     TextSpan Span) : PipeStage(Span)
 {
+    /// <summary>
+    /// The <see cref="StatsColumn.Index"/> of its first column (its keys', then its aggregates', in order): 0 for the first
+    /// <c>stats</c>, after the columns of those before it for a later one.
+    /// </summary>
+    public int Index { get; init; }
+
+    // A column named by its text prints so it parses back to the same tree (see AndPredicate.PrintingExact), as its names do.
     public override string ToString() =>
-        "stats " + string.Join(", ", Aggregates.Select((a, i) => Named(a.ToString(), AggregateNames[i])))
-        + (Keys.Count == 0 ? "" : " by " + string.Join(", ", Keys.Select((k, i) => Named(k.ToString()!, KeyNames[i]))));
+        "stats " + string.Join(", ", Aggregates.Select((a, i) => Named(AggregateNames[i] is null ? AndPredicate.Exactly(a) : a.ToString(), AggregateNames[i])))
+        + (Keys.Count == 0 ? "" : " by " + string.Join(", ", Keys.Select((k, i) => Named(KeyText(k, KeyNames[i] is null), KeyNames[i]))));
+
+    // A key of the time column before, named by its text, keeps its parentheses: by time(1h) buckets that column again.
+    private static string KeyText(GroupKey key, bool byText)
+    {
+        var text = byText ? AndPredicate.Exactly(key) : key.ToString()!;
+        return key is PropertyGroup && text.StartsWith("time(", StringComparison.Ordinal) ? $"({text})" : text;
+    }
 
     internal static string Named(string text, string? name) => name is null ? text : $"{text} as {TqlNames.Name(name)}";
 }
@@ -124,8 +203,9 @@ public sealed record FieldsStage(IReadOnlyList<ComputedProperty> Fields, IReadOn
 }
 
 /// <summary>
-/// A column of the rows a piped query's <c>stats</c> stage gives: a group key's (<see cref="Index"/> from 0, in order)
-/// or an aggregate's (after the keys). Its value is the column's, of the type the key or aggregate gives.
+/// A column of the rows a piped query's <c>stats</c> stage gives: a group key's (in order, from the stage's
+/// <see cref="StatsStage.Index"/>) or an aggregate's (after the keys), <see cref="Index"/> unique in the query. Its value
+/// is the column's, of the type the key or aggregate gives.
 /// </summary>
 public sealed record StatsColumn(int Index, ColumnType Type, string Name, TextSpan Span) : Operand(Span)
 {

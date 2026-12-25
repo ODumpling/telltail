@@ -43,6 +43,29 @@ public sealed class PipelineTests
     [InlineData("| eval distinct = @Service | stats count(distinct), count(distinct distinct)", "| eval distinct = @Service | stats count(distinct), count(distinct distinct)")]
     [InlineData("| eval distinct = Elapsed | stats count(`distinct` - Elapsed), count(`distinct` + 1)", "| eval distinct = Elapsed | stats count(`distinct` - Elapsed), count(`distinct` + 1)")]
     [InlineData("| stats count(*) by @Level as l | where l >= 'warning' and 'Error' > l", "| stats count(*) by @Level as l | where ((l >= 'Warning') and (l < 'Error'))")]
+    [InlineData(
+        "@Level = 'Error' | stats count(*) as n by @Service, time(1h) | stats count(*) as busy_hours by @Service | where busy_hours > 3",
+        "(@Level = 'Error') | stats count(*) as n by @Service, time(1h) | stats count(*) as busy_hours by @Service | where (busy_hours > 3)")]
+    [InlineData("| stats count(*) by @Service | STATS avg(count(*)), max(count(*)) as top, percentile(count(*), 50)", "| stats count(*) by @Service | stats avg(count(*)), max(count(*)) as top, percentile(count(*), 50)")]
+    [InlineData("| stats count(*) as n by time(1h) | stats max(n) as peak by time(1d) | sort time(1d) desc", "| stats count(*) as n by time(1h) | stats max(n) as peak by time(1d) | sort time(1d) desc")]
+    [InlineData("| stats count(*) as n by @Service | sort n desc | limit 3 | stats sum(n) as top3 | stats count(*)", "| stats count(*) as n by @Service | sort n desc | limit 3 | stats sum(n) as top3 | stats count(*)")]
+    [InlineData("| stats count(*) as n by Http.Route | eval k = n * 2 | stats count(distinct k), count(Http.Route) by Http.Route", "| stats count(*) as n by Http.Route | eval k = n * 2 | stats count(distinct k), count(Http.Route) by Http.Route")]
+    [InlineData("| stats count(*) as n by @Service | stats count(*) by n / 10 as tens, n % 2 | where tens > 0", "| stats count(*) as n by @Service | stats count(*) by n / 10 as tens, n % 2 | where (tens > 0)")]
+    [InlineData(
+        "| stats last(@Message) by @Service | stats count(*) by last(@Message) | where last(@Message) <> 'x' | sort last(@Message) | stats count(distinct last(@Message)), max(count(*))",
+        "| stats last(@Message) by @Service | stats count(*) by last(@Message) | where (last(@Message) != 'x') | sort last(@Message) | stats count(distinct last(@Message)), max(count(*))")]
+    [InlineData(
+        "| stats sum(Bytes) by @Service | stats count(*) by sum(Bytes) | stats max(count(*)) by sum(Bytes) | where sum(Bytes) > 0 and max(count(*)) > 1 | stats count(*) by max(count(*)) | where max(count(*)) > 2",
+        "| stats sum(Bytes) by @Service | stats count(*) by sum(Bytes) | stats max(count(*)) by sum(Bytes) | where ((sum(Bytes) > 0) and (max(count(*)) > 1)) | stats count(*) by max(count(*)) | where (max(count(*)) > 2)")]
+    [InlineData(
+        "| eval b = Bytes | stats sum(Bytes), sum(b) by Bytes as Bytes, b as b | stats count(*) by sum(Bytes), sum(b), Bytes | fields sum(Bytes), sum(b), Bytes",
+        "| eval b = Bytes | stats sum(Bytes), sum(b) by Bytes as Bytes, b as b | stats count(*) by sum(Bytes), sum(b), Bytes | fields sum(Bytes), sum(b), Bytes")]
+    [InlineData(
+        "| stats count(Status) by Status | eval Status = Status | fields Status as Status, count(Status) | stats count(*) by count(Status) | where count(Status) > 0",
+        "| stats count(Status) by Status | eval Status = Status | fields Status as Status, count(Status) | stats count(*) by count(Status) | where (count(Status) > 0)")]
+    [InlineData("| eval Status = 1 | eval Status = Status | stats sum(Status) by Status | stats count(*) by Status, sum(Status) | stats max(sum(Status))", "| eval Status = 1 | eval Status = Status | stats sum(Status) by Status | stats count(*) by Status, sum(Status) | stats max(sum(Status))")]
+    [InlineData("| stats count(*) by time(1h) | stats count(time(1h)) by (time(1h)) | stats count(*) by count(time(1h)) | where count(time(1h)) > 0", "| stats count(*) by time(1h) | stats count(time(1h)) by (time(1h)) | stats count(*) by count(time(1h)) | where (count(time(1h)) > 0)")]
+    [InlineData("| eval Bytes = 1 | eval Bytes = Bytes | stats sum(Bytes) by Bytes | stats count(*) by sum(Bytes) | where sum(Bytes) > 0", "| eval Bytes = 1 | eval Bytes = Bytes | stats sum(Bytes) by Bytes | stats count(*) by sum(Bytes) | where (sum(Bytes) > 0)")]
     public void Prints_back_as_it_parses(string tql, string canonical)
     {
         Assert.True(TqlParser.IsPipeline(tql));
@@ -63,6 +86,9 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) by Http.Route as route | fields count(*), route", "count(*):number:aggregate, route:json:group")]
     [InlineData("| stats count(*) by (Http.Route)", "Http.Route:json:group, count(*):number:aggregate")]
     [InlineData("| stats count(*) as n by @Service | eval y = n + 1, z = length(@Service)", "@Service:string:group, n:number:aggregate, y:number:aggregate, z:number:group")]
+    [InlineData("| stats count(*) as n by @Service, Http.Route, @Level | stats sum(n) as total by Http.Route, @Level | eval x = total * 2, y = length(@Level)", "Http.Route:json:group, @Level:string:group, total:number:aggregate, x:number:aggregate, y:number:group")]
+    [InlineData("| stats count(*) as n by time(1h) as t, @Service | stats max(n) by t, n % 2 as odd | stats count(*) by time(1d)", "time(1d):time:group, count(*):number:aggregate")]
+    [InlineData("| stats count(*) as n by @Service | stats count(*), avg(n) | eval avg2 = avg(n)", "count(*):number:aggregate, avg(n):number:aggregate, avg2:number:aggregate")]
     public void Columns_are_named_and_typed(string tql, string columns) =>
         Assert.Equal(
             columns,
@@ -89,8 +115,52 @@ public sealed class PipelineTests
     [InlineData("a = 1 | group by x", "Unexpected 'group'. Start each stage with where, eval")]
     [InlineData("a = 1) | stats count(*)", "Unmatched ')'")]
     [InlineData("(a = 1 | stats count(*))", "Expected ')' or and/or")]
-    [InlineData("| stats count(*) | stats count(*)", "A piped query has one stats stage")]
+    [InlineData("| stats count(*) | stats count(*) | stats count(*) | stats count(*) | stats count(*)", "Too many stats stages (over 4).")]
     [InlineData("| sort a | stats count(*)", "stats can't follow sort or limit")]
+    [InlineData("| limit 3 | stats count(*) | stats count(*)", "stats can't follow sort or limit")]
+    [InlineData("| stats count(*) by @Service | stats count(*) by @Level", "@Level isn't a column of the rows stats gives; name one of @Service, count(*)")]
+    [InlineData("| stats count(*) as n by @Service | stats sum(n) | where n > 1", "n isn't a column of the rows stats gives; name one of sum(n)")]
+    [InlineData("| stats count(*) by @Service | eval x = 1 | stats sum(x) | where x > 1", "x isn't a column of the rows stats gives; name one of sum(x)")]
+    [InlineData("| stats count(*) by @Service | stats max(sum(Bytes))", "sum(Bytes) isn't a column of the rows stats gives")]
+    [InlineData("| stats count(*) by @Service | stats first(@Service)", "first() and last() take events in time order; the rows of stats have none.")]
+    [InlineData("| stats count(*) by @Service | stats count(*) | where last(@Service) = 'x'", "last(@Service) isn't a column of the rows stats gives; name one of count(*)")]
+    [InlineData("| stats count(*) by @Service | stats count(*) by @Service | where max(Bytes) > 1", "max(Bytes) isn't a column of the rows stats gives; name one of @Service, count(*)")]
+    [InlineData("| stats sum(Bytes) by @Service | stats count(*) by sum(Bytes) | where sum(Elapsed) > 1", "sum(Elapsed) isn't a column of the rows stats gives; name one of sum(Bytes), count(*)")]
+    [InlineData(
+        "| eval Status = 'a' | stats sum(if Status > 'warning' then 1 else 0), sum(if Status > 'Warning' then 1 else 0) by @Level as Status | stats count(*) by sum(if Status > 'warning' then 1 else 0), sum(if Status > 'Warning' then 1 else 0) | fields sum(if Status > 'warning' then 1 else 0)",
+        "sum(if (Status > 'Warning') then 1 else 0) reads differently here than where its column was written")]
+    [InlineData(
+        "| stats sum(Bytes) by @Service | eval Bytes = 1 | stats count(*) by sum(Bytes), Bytes | where sum(Bytes) > 0",
+        "sum(Bytes) reads differently here than where its column was written")]
+    [InlineData(
+        "| stats sum(Bytes) by @Service | eval Bytes = @Service | stats count(*) by sum(Bytes) | stats count(*) by sum(Bytes)",
+        "sum(Bytes) reads differently here than where its column was written")]
+    [InlineData(
+        "| eval Status = 'a' | stats sum(if Status > 'warning' then 1 else 0), sum(if Status > 'Warning' then 1 else 0) by Status, @Level | eval Status = @Level | stats count(*) by sum(if Status > 'warning' then 1 else 0), sum(if Status > 'Warning' then 1 else 0) | fields sum(if Status > 'warning' then 1 else 0)",
+        "sum(if (Status > 'Warning') then 1 else 0) reads differently here than where its column was written")]
+    [InlineData(
+        "| stats sum(if Status > 'Warning' then 1 else 0) by Status, @Level as l | eval Status = l | stats count(*) by sum(if Status > 'Warning' then 1 else 0) | where sum(if Status > 'warning' then 1 else 0) > 0",
+        "reads differently here than where its column was written")]
+    [InlineData(
+        "| stats count(Status) by Status | eval Status = 'x' | stats count(*) by count(Status) | where count(Status) > 0",
+        "count(Status) reads differently here than where its column was written")]
+    [InlineData("| stats count(*) by @Service | where sum(@Service) > 1", "sum(@Service) isn't a column of the rows stats gives")]
+    [InlineData(
+        "| stats sum(Bytes) as Bytes by @Service | stats count(*) by Bytes | stats count(*) by max(Bytes)",
+        "max(Bytes) isn't a column of the rows stats gives")]
+    [InlineData("| stats last(@Message) by @Service | stats count(*) by last(@Message) | stats last(count(*))", "first() and last() take events in time order; the rows of stats have none.")]
+    [InlineData("| stats count(*) by @Service | stats count(*) by time(1h)", "time() needs a time column: the stats before didn't group by time(...).")]
+    [InlineData("| stats count(*) by time(1h), @Service | stats count(*) by @Service | stats count(*) by time(1d)", "time() needs a time column: the stats before didn't group by time(...).")]
+    [InlineData("| stats count(*) by time(1h) | stats count(*) by time(90m)", "time(90m) isn't a whole number of the time(1h) buckets before it.")]
+    [InlineData("| stats count(*) by time(1h) | stats count(*) by time(30m)", "time(30m) isn't a whole number of the time(1h) buckets before it.")]
+    [InlineData("| stats count(*) by time(1h) as t | stats count(*) by t, time(1d)", "Group by one time(...) only.")]
+    [InlineData("| stats count(*) by time(1h) as t | stats sum(t)", "t is a time bucket")]
+    [InlineData("| stats count(*) by @Service | stats count(*) | lookup owners on service = 'x'", "lookup gives events fields from a lookup table, so it goes before stats")]
+    [InlineData("| stats count(*) by @Service | stats count(*) | where 'x'", "A string on its own searches event messages")]
+    [InlineData("| stats count(*) by @Service | where 'x' | stats count(*)", "A string on its own searches event messages")]
+    [InlineData("| stats count(*) by @Service | limit 3 | where count(*) > 1 | stats count(*)", "where can't follow limit")]
+    [InlineData("| stats count(*) by @Service | stats count(*) as n by @Service | limit 3 | sort n", "sort can't follow limit")]
+    [InlineData("| stats count(*) by @Level as l | stats count(*) by l | where l >= 'Loud'", "l >= compares severity; use one of 'Verbose', 'Debug'")]
     [InlineData("| limit 5 | where a = 1", "where can't follow limit")]
     [InlineData("| limit 5 | sort a", "sort can't follow limit")]
     [InlineData("| stats count(*) by @Service | where @Level = 'Error'", "@Level isn't a column of the rows stats gives; name one of @Service, count(*)")]
@@ -697,5 +767,150 @@ public sealed class PipelineTests
         var both = (AndPredicate)keyword.Pipeline!.EventConditions.Single();
         Assert.IsType<ComputedProperty>(((ValueComparison)both.Left).Left);
         Assert.IsType<ComputedProperty>(((ValueComparison)both.Right).Left);
+    }
+
+    [Fact]
+    public void Later_stats_number_their_columns_on_and_keep_what_their_keys_hold()
+    {
+        var query = TqlParser.ParseAggregate("| stats count(*) as n by time(1h) as t, @Level as l | stats max(n) as peak by t, l | stats sum(peak) by time(1d), l");
+        var stages = query.Pipeline!.StatsStages;
+
+        // Each stats' columns are numbered on from the last's; the first stats' aggregates and keys are the query's.
+        Assert.Equal([0, 3, 6], stages.Select(s => s.Index));
+        Assert.Equal(["count(*)"], query.Aggregates.Select(a => a.ToString()));
+        Assert.Equal(["time(1h)", "@Level"], query.GroupBy.Select(k => k.ToString()));
+        Assert.Equal(3, ((TimeBucket)stages[2].Keys[0]).Column!.Index);
+        Assert.Null(((TimeBucket)stages[0].Keys[0]).Column);
+
+        // The last stats decides the columns; a time key says its buckets' width, a key of the level stays one.
+        Assert.Equal(["time(1d):time:group:", "l:string:group:", "sum(peak):number:aggregate:"], query.Columns.Select(Describe));
+        var middle = TqlParser.ParseAggregate("| stats count(*) as n by time(1h) as t, @Level as l | stats max(n) as peak by t, l | where l >= 'Warning'");
+        Assert.Equal(["t:time:group:time(1h)", "l:string:group:", "peak:number:aggregate:max(n)"], middle.Columns.Select(Describe));
+        Assert.Contains("coalesce(CASE tql_c4 WHEN 'Verbose' THEN 0", SqlTranslator.TranslateAggregate(middle, DuckDbDialect.Instance, "events", [], "1").Sql, StringComparison.Ordinal);
+
+        static string Describe(ResultColumn c) => $"{c.Name}:{c.Type.ToString().ToLowerInvariant()}:{c.Kind.ToString().ToLowerInvariant()}:{c.Of}";
+    }
+
+    [Fact]
+    public void Sort_and_limit_are_each_parts_own()
+    {
+        var limited = TqlParser.ParseAggregate("| stats count(*) as n by @Service | sort n desc | limit 3 | limit 4 | stats sum(n) as top | limit 5");
+        var parts = limited.Pipeline!.Parts;
+        Assert.Equal([3, 5], parts.Select(p => p.Limit));
+        Assert.Equal(5, limited.Limit);
+        Assert.Empty(limited.Pipeline.Order);
+        Assert.Equal(["n desc"], limited.Pipeline.SortsRun.Select(k => k.ToString()));
+
+        // The result's limit is the last part's; a sort without a limit before a later stats isn't run.
+        Assert.Null(TqlParser.ParseAggregate("| stats count(*) as n by @Service | limit 3 | stats sum(n)").Limit);
+        var unlimited = TqlParser.ParseAggregate("| stats count(*) as n by @Service | sort n | stats sum(n) as s by n | sort s").Pipeline!;
+        Assert.Equal(["s"], unlimited.SortsRun.Select(k => k.ToString()));
+        Assert.DoesNotContain("tql_s1_r", SqlTranslator.TranslateAggregate(TqlParser.ParseAggregate("| stats count(*) as n by @Service | sort n | stats sum(n)"), DuckDbDialect.Instance, "events", [], "1").Sql, StringComparison.Ordinal);
+
+        // Where filters its own part's rows.
+        var filtered = TqlParser.ParseAggregate("| stats count(*) as n by @Service | where n > 1 | stats count(*) as c | where c > 0").Pipeline!;
+        Assert.Equal(["(n > 1)", "(c > 0)"], filtered.Parts.Select(p => p.RowConditions.Single().ToString()));
+        Assert.Equal("(c > 0)", filtered.RowConditions.Single().ToString());
+    }
+
+    [Fact]
+    public void Translates_stats_of_stats_on_duckdb()
+    {
+        var query = TqlParser.ParseAggregate("@Level = 'Error' | stats count(*) as n by @Service, time(1h) | stats count(*) as busy_hours by @Service | where busy_hours > 3");
+        var statement = SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "$limit");
+        Assert.Equal(
+            "SELECT tql_c3 AS tql_o0, tql_c4 AS tql_o1 FROM (SELECT tql_c0 AS tql_c3, count(*) AS tql_c4 FROM (SELECT service AS tql_c0, "
+            + "time_bucket(to_milliseconds($tql1), timestamp, TIMESTAMPTZ '1970-01-01 00:00:00+00') AS tql_c1, count(*) AS tql_c2 FROM events WHERE (level = $tql0) "
+            + "GROUP BY tql_c0, tql_c1) AS tql_s1 GROUP BY tql_c3) AS tql_s WHERE coalesce(list_filter([CAST(tql_c4 AS DOUBLE)], lambda v: isfinite(v))[1] > CAST($tql2 AS DOUBLE), false) "
+            + "ORDER BY list_filter([CAST(tql_c4 AS DOUBLE)], lambda v: isfinite(v))[1] DESC NULLS LAST, tql_c3 ASC NULLS LAST LIMIT $limit",
+            statement.Sql);
+        Assert.Equal(["Error", 3_600_000L, 3.0], statement.Parameters.Select(p => p.Value));
+
+        // A limit before a later stats: that part's first rows in its order (its sort, then its default one).
+        var top = TqlParser.ParseAggregate("| stats count(*) as n by time(1h) as t, @Service | sort n desc | limit 3 | stats max(n) by time(1d)");
+        Assert.Equal(
+            "SELECT tql_c3 AS tql_o0, tql_c4 AS tql_o1 FROM (SELECT time_bucket(to_milliseconds($tql2), tql_c0, TIMESTAMPTZ '1970-01-01 00:00:00+00') AS tql_c3, "
+            + "max(list_filter([CAST(tql_c2 AS DOUBLE)], lambda v: isfinite(v))[1]) AS tql_c4 FROM (SELECT * FROM (SELECT time_bucket(to_milliseconds($tql0), timestamp, "
+            + "TIMESTAMPTZ '1970-01-01 00:00:00+00') AS tql_c0, service AS tql_c1, count(*) AS tql_c2 FROM events GROUP BY tql_c0, tql_c1) AS tql_s1_r "
+            + "ORDER BY list_filter([CAST(tql_c2 AS DOUBLE)], lambda v: isfinite(v))[1] DESC NULLS LAST, tql_c0 ASC, list_filter([CAST(tql_c2 AS DOUBLE)], lambda v: isfinite(v))[1] DESC NULLS LAST, "
+            + "tql_c1 ASC NULLS LAST LIMIT $tql1) AS tql_s1 GROUP BY tql_c3) AS tql_s "
+            + "ORDER BY tql_c3 ASC, list_filter([CAST(tql_c4 AS DOUBLE)], lambda v: isfinite(v))[1] DESC NULLS LAST LIMIT $limit",
+            SqlTranslator.TranslateAggregate(top, DuckDbDialect.Instance, "events", [], "$limit").Sql);
+    }
+
+    [Fact]
+    public void Translates_stats_of_stats_on_clickhouse()
+    {
+        var query = TqlParser.ParseAggregate("@Level = 'Error' | stats count(*) as n by @Service, time(1h) | stats count(*) as busy_hours by @Service | where busy_hours > 3");
+        var statement = SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "{limit:UInt32}");
+        Assert.Equal(
+            "SELECT tql_c3 AS tql_o0, tql_c4 AS tql_o1 FROM (SELECT tql_c0 AS tql_c3, count(*) AS tql_c4 FROM (SELECT service AS tql_c0, "
+            + "toStartOfInterval(timestamp, toIntervalMillisecond({tql1:Int64})) AS tql_c1, count(*) AS tql_c2 FROM events WHERE (level = {tql0:String}) "
+            + "GROUP BY tql_c0, tql_c1) AS tql_s1 GROUP BY tql_c3) AS tql_s WHERE coalesce(arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c4))])[1] > toFloat64({tql2:String}), false) "
+            + "ORDER BY arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c4))])[1] DESC NULLS LAST, tql_c3 ASC NULLS LAST LIMIT {limit:UInt32}",
+            statement.Sql);
+
+        var top = TqlParser.ParseAggregate("| stats count(*) as n by @Service | sort n desc | limit 3 | stats sum(n) as top3");
+        Assert.Equal(
+            "SELECT tql_c2 AS tql_o0 FROM (SELECT sum(arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c1))])[1]) AS tql_c2 FROM (SELECT * FROM "
+            + "(SELECT service AS tql_c0, count(*) AS tql_c1 FROM events GROUP BY tql_c0) AS tql_s1_r ORDER BY arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c1))])[1] DESC NULLS LAST, "
+            + "arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c1))])[1] DESC NULLS LAST, tql_c0 ASC NULLS LAST LIMIT {tql0:Int64}) AS tql_s1) AS tql_s LIMIT 1",
+            SqlTranslator.TranslateAggregate(top, ClickHouseDialect.Instance, "events", [], "1").Sql);
+    }
+
+    [Fact]
+    public void A_query_of_more_than_one_stats_isnt_read_from_a_rollup()
+    {
+        Assert.NotNull(Rollups.RollupMatcher.Selected(TqlParser.ParseAggregate("| stats count(*) by @Service")));
+        Assert.Null(Rollups.RollupMatcher.Selected(TqlParser.ParseAggregate("| stats count(*) by @Service | stats count(*)")));
+    }
+
+    // Printed to parse again, a run of and prints flat and parses back as another tree, of another text: a column named
+    // by such a text, and each name of it, print so too, and the query parses back to the same printing.
+    [Theory]
+    [InlineData("| stats count(*) as n by @Service | stats sum(if n > 1 and (n > 2 and n > 3) then n else 0) | stats max(sum(if n > 1 and (n > 2 and n > 3) then n else 0))")]
+    [InlineData("| stats count(*) as n by @Service | stats sum(if n > 1 and (n > 2 and n > 3) then n else 0) by @Service | stats count(*) by sum(if n > 1 and (n > 2 and n > 3) then n else 0) | where sum(if n > 1 and (n > 2 and n > 3) then n else 0) > 0")]
+    [InlineData("| stats sum(if Bytes > 1 and (Bytes > 2 and Bytes > 3) then 1 else 0) by @Service | fields sum(if Bytes > 1 and (Bytes > 2 and Bytes > 3) then 1 else 0), @Service | stats max(sum(if Bytes > 1 and (Bytes > 2 and Bytes > 3) then 1 else 0))")]
+    [InlineData("| stats count(*) as n by @Service | stats sum(if n > 1 and (n > 2 and n > 3) then n else 0), sum(if (n > 1 and n > 2) and n > 3 then n else 0) | stats max(sum(if n > 1 and (n > 2 and n > 3) then n else 0)), max(sum(if (n > 1 and n > 2) and n > 3 then n else 0))")]
+    [InlineData("| stats count(*) as n by @Service | stats count(if n > 1 or (n > 2 or n > 3) then 1 else null) by @Service | stats count(*) by count(if n > 1 or (n > 2 or n > 3) then 1 else null) | where count(if n > 1 or (n > 2 or n > 3) then 1 else null) > 0 | sort count(if n > 1 or (n > 2 or n > 3) then 1 else null)")]
+    public void Names_of_columns_print_to_parse_again(string tql) => Prints_to_parse_again(tql);
+
+    // A run longer than the parentheses a query may nest still prints flat, down its left side.
+    [Fact]
+    public void Long_runs_in_names_of_columns_print_flat()
+    {
+        var run = string.Join(" and ", Enumerable.Range(0, TqlParser.MaxDepth + 10).Select(i => $"n > {i}"));
+        Prints_to_parse_again($"| stats count(*) as n by @Service | stats sum(if {run} then 1 else 0) by @Service | stats max(sum(if {run} then 1 else 0))");
+    }
+
+    private static void Prints_to_parse_again(string tql)
+    {
+        var query = TqlParser.ParseAggregate(tql);
+        var text = query.ToQueryText();
+        var again = TqlParser.ParseAggregate(text);
+        Assert.Equal(query.ToString(), again.ToString());
+        Assert.Equal(text, again.ToQueryText());
+    }
+
+    [Fact]
+    public void Later_stats_are_counted_where_they_run()
+    {
+        // Their aggregates and keys, and each sort run (not one before a later stats without a limit), count.
+        var one = TqlParser.ParseAggregate("| stats count(*) as n by @Service");
+        var two = TqlParser.ParseAggregate("| stats count(*) as n by @Service | stats sum(n), max(n) by n % 2 as odd");
+        var sorted = TqlParser.ParseAggregate("| stats count(*) as n by @Service | sort n | stats sum(n), max(n) by n % 2 as odd");
+        var limited = TqlParser.ParseAggregate("| stats count(*) as n by @Service | sort n | limit 2 | stats sum(n), max(n) by n % 2 as odd");
+        // sum(n) and max(n) 3 each, n % 2 5; the columns odd, sum(n), max(n) for @Service, n (2 each).
+        Assert.Equal(one.Size() + 3 + 3 + 5 + 2, two.Size());
+        Assert.Equal(two.Size(), sorted.Size());
+        Assert.Equal(two.Size() + 3, limited.Size());
+        Assert.True(ClickHouseDialect.UrlLengthBound(two) > ClickHouseDialect.UrlLengthBound(one));
+
+        // Opus r1: the bound counts each top-N's limit too, which the SQL binds.
+        foreach (var query in new[] { two, limited, TqlParser.ParseAggregate("| stats count(*) as n | limit 1 | stats sum(n) as s | limit 1 | stats count(*) | limit 1 | stats count(*)") })
+        {
+            var statement = SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1");
+            Assert.True(ClickHouseDialect.UrlLengthBound(query) >= ClickHouseDialect.UrlLength(statement.Parameters));
+        }
     }
 }
