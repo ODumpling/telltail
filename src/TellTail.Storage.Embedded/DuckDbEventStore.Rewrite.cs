@@ -468,7 +468,10 @@ public sealed partial class DuckDbEventStore
 
             File.Move(tempPath, path);
             var bytes = new FileInfo(path).Length;
-            return new WrittenSegment(relativePath, bytes, shredded, await WriteBloomAsync(connection, signal, relativePath, cancellationToken), format, framesPath);
+            return new WrittenSegment(relativePath, bytes, shredded, await WriteBloomAsync(connection, signal, relativePath, cancellationToken), format, framesPath)
+            {
+                RowGroupRows = rowGroupRows,
+            };
         }
         catch
         {
@@ -557,6 +560,9 @@ public sealed partial class DuckDbEventStore
     /// decodes them into: 8,192 rows of 1,024-frame stacks, written plain, took a 128 MiB buffer per reading thread, too
     /// much for a 64 MB <c>memory_limit</c>. Under 16 MiB, a page takes a 16 MiB buffer. A row group holds whole runs of
     /// 2,048 rows, so one whose single run is over this (stacks of more than about 950 frames each, written plain) is too.
+    /// That floor is kept as it is (#312): 2,048 stacks of 1,000 frames, written plain, make a chunk of about 16.46 MB,
+    /// over this target but still under the 16 MiB (16,777,216-byte) buffer; only stacks of more than about 1,020 frames
+    /// each, written plain, take the next one (32 MiB).
     /// </summary>
     internal const long MaxRowGroupIdBytes = 16_000_000;
 
@@ -665,7 +671,8 @@ public sealed partial class DuckDbEventStore
     /// about <paramref name="budget"/> bytes of stacks (<see cref="RowGroupFrames"/> frames, as many as
     /// <paramref name="distinctFrames"/> allow, counted only when the segment's frames might not fit at some count, not when
     /// they fit whatever it is):
-    /// <c>null</c> (DuckDB's default) when the whole segment holds no more, as most do. Else a multiple of 2,048 rows that
+    /// <c>null</c> (DuckDB's default) when the whole segment holds no more, as most do, or has no more rows than the size
+    /// (one row group either way, as a segment of up to 2,048 rows of deep stacks). Else a multiple of 2,048 rows that
     /// fits that many times the densest run of 2,048 rows in the file's order: exact, ties in that order having the same
     /// stack (<see cref="ProfileSignal"/>'s sort key). Deep stacks gathered in one part of a segment (one service's, say) set
     /// the size for the whole file. A run of 2,048 rows over the budget gets a 2,048-row group, DuckDB's least, over it.
@@ -719,7 +726,8 @@ public sealed partial class DuckDbEventStore
             size -= RowGroupGranularity;
         }
 
-        return (size >= DefaultRowGroupRows ? null : (int)size, false);
+        // A file of no more rows than the size is one row group either way: not cut (SegmentInfo.RowGroupRows stays null).
+        return (size >= DefaultRowGroupRows || rowCount <= size ? null : (int)size, false);
     }
 
     /// <summary>
@@ -1081,11 +1089,12 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// Catalogs the segment file whose rows <paramref name="source"/> reads (parameters: <see cref="AddRegisterParameters"/>),
-    /// with its <see cref="Signal.StackBytes"/> and frames file when the signal has them.
+    /// with its <see cref="Signal.StackBytes"/>, frames file and row group size (<see cref="SegmentInfo.RowGroupRows"/>) when
+    /// the signal has them.
     /// </summary>
     private static string RegisterSegmentSql(Signal signal, string source) =>
         $"""
-        INSERT INTO {signal.Catalog} ({SegmentColumns}{(signal.StackBytes is null ? "" : ", stack_bytes")}{(signal.FramesTable is null ? "" : ", frames")})
+        INSERT INTO {signal.Catalog} ({SegmentColumns}{(signal.StackBytes is null ? "" : ", stack_bytes")}{(signal.FramesTable is null ? "" : ", frames, row_group_rows")})
         SELECT $id, $path, min({signal.Time}), max({signal.Time}), count(*), $bytes,
                coalesce(list(DISTINCT service ORDER BY service) FILTER (WHERE service IS NOT NULL), []),
                {signal.Levels},
@@ -1093,7 +1102,7 @@ public sealed partial class DuckDbEventStore
                map([]::VARCHAR[], []::VARCHAR[]),
                map($shredded_paths, $shredded_types),
                $bloom,
-               $format{(signal.StackBytes is null ? "" : ",\n       " + signal.StackBytes)}{(signal.FramesTable is null ? "" : ",\n       $frames")}
+               $format{(signal.StackBytes is null ? "" : ",\n       " + signal.StackBytes)}{(signal.FramesTable is null ? "" : ",\n       $frames, $row_group_rows::INTEGER")}
         FROM {source}
         """;
 
@@ -1110,6 +1119,7 @@ public sealed partial class DuckDbEventStore
         if (signal.FramesTable is not null)
         {
             command.Parameters.Add(new DuckDBParameter("frames", (object?)written.Frames ?? DBNull.Value));
+            command.Parameters.Add(new DuckDBParameter("row_group_rows", (object?)written.RowGroupRows ?? DBNull.Value));
         }
     }
 
@@ -1123,7 +1133,8 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// A segment file <see cref="WriteSegmentFileAsync"/> wrote, uncataloged: its path, size, shredded attributes, bloom
-    /// sidecar, format and frames file (all paths relative).
+    /// sidecar, format and frames file (all paths relative), and a profile segment's row group size when cut
+    /// (<see cref="SegmentInfo.RowGroupRows"/>).
     /// </summary>
     private sealed record WrittenSegment(
         string RelativePath, long Bytes, IReadOnlyList<ShreddedProperty> Shredded, string? Bloom, int Format, string? Frames)
@@ -1131,6 +1142,9 @@ public sealed partial class DuckDbEventStore
         /// <summary>Every file written.</summary>
         public IEnumerable<string> Files =>
             new[] { RelativePath, Bloom, Frames }.OfType<string>();
+
+        /// <summary>Profile segments: the rows per row group asked for, when cut below DuckDB's default; else <c>null</c>.</summary>
+        public int? RowGroupRows { get; init; }
     }
 
     /// <summary>One committed rewrite: the segments replaced and the one replacing them (<c>null</c> if no row was kept).</summary>

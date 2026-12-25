@@ -14,7 +14,8 @@ namespace TellTail.IntegrationTests;
 /// <summary>
 /// That a spill limit lowers what a ClickHouse query holds in memory (#317), not only that it writes parts to disk. The
 /// conformance spill reruns check results and spill counters on a few spans; these need more rows than every backend
-/// should seed, so they run on ClickHouse alone: the oldest release the conformance suite runs on here.
+/// should seed, so they run on ClickHouse alone: the oldest release the conformance suite runs on here. The store runs as
+/// on a server of 16 cores, whatever this one's (#350): the reads that spill at 32 MiB on 4 threads, as on a CI runner.
 /// </summary>
 public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ClickHouseSpillMemoryTests<ClickHouseBackend>(fixture)
 {
@@ -25,6 +26,15 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : Clic
     protected override bool UsageByEventTypeStaysFlat => false;
 
     protected override (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling => (false, true);
+
+    // 3 runs on 16 cores, 2 on 4 and one on a CI runner (#350): operations 0.457 to 0.465, map 0.543 to 0.639 (0.62 to
+    // 0.64 on 4, 0.553 on CI), long root names 0.432 to 0.449; trace search 0.664 to 0.811, reported.
+    protected override IReadOnlyDictionary<string, double> ThreadCapPeaks { get; } = new Dictionary<string, double>
+    {
+        ["service operations"] = 0.54,
+        ["service map"] = 0.74,
+        ["trace search, long root names"] = 0.52,
+    };
 }
 
 /// <summary>The same on a current ClickHouse release (see <see cref="CurrentClickHouseBackend"/>; #320).</summary>
@@ -37,6 +47,11 @@ public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend f
     protected override bool UsageByEventTypeStaysFlat => true;
 
     protected override (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling => (true, false);
+
+    // 3 runs on 16 cores, 2 on 4 and one on a CI runner (#350), all reported: operations 0.511 to 0.532 locally (64 sort
+    // files against 128), but 0.758 on CI (64 against 85: the run without the cap wrote fewer files there); map 0.439 to
+    // 0.800 (0.478 on CI), trace search 0.823 to 0.879 and long root names 1.000 (one sort stream either way).
+    protected override IReadOnlyDictionary<string, double> ThreadCapPeaks { get; } = new Dictionary<string, double>();
 }
 
 /// <summary>The memory tests, on the ClickHouse of <typeparamref name="TBackend"/>.</summary>
@@ -46,6 +61,9 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     // The limit of the runs that spill: well below what the queries hold without one. (A sort's limit is divided among
     // the query's threads, one per core by default, so its files are smaller on a larger server.)
     private const long SpillBytes = 32L * 1024 * 1024;
+
+    // The threads (cores) of the large server the tests stand for (#350): the cap's numbers were measured against it.
+    private const int LargeServerThreads = 16;
 
     // The limit of the runs that don't spill: more than the server has.
     private const long NoSpillBytes = 64L * 1024 * 1024 * 1024;
@@ -88,6 +106,16 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     /// </summary>
     protected abstract (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling { get; }
 
+    /// <summary>
+    /// The reads whose peak on a server of 16 cores, spilling at 32 MiB, the thread cap must lower on this release (#350),
+    /// each with the most its peak with the cap (4 threads) may be as a share of its peak without it (16): the worst of 3
+    /// runs on a 16-core machine, 2 with the server on 4 of its cores and one on a 4-core CI runner × 1.15, rounded up, where that is no
+    /// more than 0.8. Those reads must also write at most half the sort files. A read missing here (its worst run × 1.15
+    /// over 0.8) is reported, and the cap must only not raise its peak (by a tenth) or its files. Which claims gate is
+    /// this pin alone, never a run's measurement; durations are reported.
+    /// </summary>
+    protected abstract IReadOnlyDictionary<string, double> ThreadCapPeaks { get; }
+
     [Fact]
     public async Task A_trace_search_that_spills_peaks_below_the_same_search_without_spilling_and_below_its_shape_before_321()
     {
@@ -120,6 +148,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         Assert.Equal(0, free.Spill.SortParts + free.Spill.AggregationParts);
         store.TraceSpillBytes = SpillBytes;
         var spill = await RunAsync(connectionString, SpillBytes, Search);
+        var uncapped = await UncappedAsync(store, connectionString, Search);
         store.SpilledSortBlockBytes = 16L * 1024 * 1024;
         var defaultBlocks = await RunAsync(connectionString, SpillBytes, Search);
         store.SpilledSortBlockBytes = ClickHouseOptions.DefaultSpilledSortBlockBytes;
@@ -129,6 +158,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         var before = await RunAsync(connectionString, SpillBytes, Search);
 
         AssertSpilled("trace search", free, spill);
+        AssertThreadCap("trace search", free, spill, uncapped);
         AssertSpilled("trace search, 16 MiB blocks", free, defaultBlocks);
         AssertSpilled($"trace search, {(ServerSpilling.LimitByInOrder ? "the window" : "LIMIT 1 BY")} in place of the server's first copies", free, otherShape);
         AssertSpilled("trace search as before #321 (LIMIT 1 BY, aggregations spilling by the query's memory)", free, before);
@@ -174,6 +204,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
 
         store.SpilledSortBlockBytes = 1024 * 1024;
         var spill = await RunAsync(connectionString, SpillBytes, () => store.GetOperationsAsync(query, Ct));
+        var uncapped = await UncappedAsync(store, connectionString, () => store.GetOperationsAsync(query, Ct));
         // Aggregations spilling by the query's memory, on a release whose aggregations don't measure their own (before
         // #321), or in key batches on one that does (which the store doesn't send there: on 26.11 they peaked higher, 394
         // against 303 MiB on 4 cores).
@@ -182,6 +213,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         store.SpillAggregationsByKeys = ServerSpilling.SpillAggregationsByKeys;
 
         AssertSpilled("service operations, 1 MiB blocks", free, spill);
+        AssertThreadCap("service operations", free, spill, uncapped);
         AssertSpilled($"service operations, aggregations spilling by {(ServerSpilling.SpillAggregationsByKeys ? "the query's memory (before #321)" : "their keys")}", free, otherAggregations);
         Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes / 3, $"without spilling: {free.Spill}; with: {spill.Spill}");
         if (ServerSpilling.SpillAggregationsByKeys)
@@ -226,6 +258,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         Assert.Equal(0, free.Spill.SortParts + free.Spill.AggregationParts);
         store.ServiceMapSpillBytes = SpillBytes;
         var spill = await RunAsync(connectionString, SpillBytes, Map);
+        var uncapped = await UncappedAsync(store, connectionString, Map);
         store.SpilledSortBlockBytes = 0;
         var defaultBlocks = await RunAsync(connectionString, SpillBytes, Map);
         store.SpilledSortBlockBytes = ClickHouseOptions.DefaultSpilledSortBlockBytes;
@@ -234,6 +267,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         store.SpillAggregationsByKeys = ServerSpilling.SpillAggregationsByKeys;
 
         AssertSpilled("service map", free, spill);
+        AssertThreadCap("service map", free, spill, uncapped);
         AssertSpilled("service map, default blocks (before #321)", free, defaultBlocks);
         AssertSpilled($"service map, aggregations spilling by {(ServerSpilling.SpillAggregationsByKeys ? "the query's memory (before #321)" : "their keys")}", free, otherAggregations);
         Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes && spill.Spill.MemoryBytes < defaultBlocks.Spill.MemoryBytes * 3 / 4,
@@ -269,11 +303,13 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         var free = await RunAsync(connectionString, NoSpillBytes, Search);
         store.TraceSpillBytes = SpillBytes;
         var spill = await RunAsync(connectionString, SpillBytes, Search);
+        var uncapped = await UncappedAsync(store, connectionString, Search);
         (store.LimitByInOrder, store.SpillAggregationsByKeys) = (true, false);
         var before = await RunAsync(connectionString, SpillBytes, Search);
         (store.LimitByInOrder, store.SpillAggregationsByKeys) = ServerSpilling;
 
         AssertSpilled("trace search, long root names", free, spill);
+        AssertThreadCap("trace search, long root names", free, spill, uncapped);
         AssertSpilled("trace search, long root names, as before #321", free, before);
         Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes, $"without spilling: {free.Spill}; with: {spill.Spill}");
         if (ServerSpilling.SpillAggregationsByKeys)
@@ -721,6 +757,46 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         Assert.True(spill.Spill.SortParts > 0, spill.Spill.ToString());
     }
 
+    // The read again as on a server of LargeServerThreads cores without the cap (#350): the store's cap at that many, on
+    // a server of more, sends max_threads = LargeServerThreads, as such a server runs a query by default. A query's
+    // streams, and so its spilled sort's files, follow max_threads, not the cores, so this stands for 16 cores on any.
+    private static async Task<(string Result, ClickHouseQueryLog.Spill Spill)> UncappedAsync<T>(ClickHouseEventStore store, string connectionString, Func<Task<T>> read)
+    {
+        var (spillThreads, serverThreads) = (store.SpillThreads, store.ServerThreads);
+        (store.SpillThreads, store.ServerThreads) = (LargeServerThreads, LargeServerThreads + 1);
+        try
+        {
+            return await RunAsync(connectionString, SpillBytes, read);
+        }
+        finally
+        {
+            (store.SpillThreads, store.ServerThreads) = (spillThreads, serverThreads);
+        }
+    }
+
+    // The read on a server of LargeServerThreads cores with the cap (at SpillBytes, 4 threads) against without it (#350),
+    // as ThreadCapPeaks has it for this release.
+    private void AssertThreadCap(
+        string query, (string Result, ClickHouseQueryLog.Spill Spill) free, (string Result, ClickHouseQueryLog.Spill Spill) capped,
+        (string Result, ClickHouseQueryLog.Spill Spill) uncapped)
+    {
+        ClickHouseQueryLog.Note($"ClickHouse {query}, peak memory on {LargeServerThreads} threads with the cap and without it, at a {SpillBytes / (1024 * 1024)} MiB limit",
+            $"{capped.Spill} | {uncapped.Spill} | memory {Ratio(capped.Spill.MemoryBytes, uncapped.Spill.MemoryBytes)}, duration {Ratio(capped.Spill.DurationMs, uncapped.Spill.DurationMs)}");
+        Assert.Equal(free.Result, uncapped.Result);
+        Assert.Equal((ClickHouseEventStore.MinSpillThreads, LargeServerThreads), (capped.Spill.Threads, uncapped.Spill.Threads));
+        var peaks = $"with the cap: {capped.Spill}; without: {uncapped.Spill}";
+        if (ThreadCapPeaks.TryGetValue(query, out var share))
+        {
+            Assert.True(2 * capped.Spill.SortParts <= uncapped.Spill.SortParts, peaks);
+            Assert.True(capped.Spill.MemoryBytes < uncapped.Spill.MemoryBytes * share, $"expected a peak under {share} of the read's without the cap; {peaks}");
+        }
+        else
+        {
+            Assert.True(capped.Spill.SortParts <= uncapped.Spill.SortParts, peaks);
+            Assert.True(capped.Spill.MemoryBytes <= uncapped.Spill.MemoryBytes * 11 / 10, peaks);
+        }
+    }
+
     // Runs the read and returns its result (as JSON) and its query_log row, found by its spill limit.
     private static async Task<(string Result, ClickHouseQueryLog.Spill Spill)> RunAsync<T>(string connectionString, long spillBytes, Func<Task<T>> read)
     {
@@ -733,7 +809,12 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     private async Task<(ClickHouseEventStore Store, string ConnectionString)> OpenAsync()
     {
         var connectionString = fixture.ConnectionString("s" + Guid.NewGuid().ToString("N"));
-        return (await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connectionString }, Ct), connectionString);
+        var store = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connectionString }, Ct);
+        // The store found the server's threads (#350), and runs as on a server of LargeServerThreads cores, whatever this
+        // one's: its reads that spill at SpillBytes are capped at 4 threads (on a server of 4 cores, as before).
+        Assert.True(store.ServerThreads > 0, store.ServerSpilling);
+        store.ServerThreads = LargeServerThreads;
+        return (store, connectionString);
     }
 
     private static async Task SeedAsync(ClickHouseEventStore store, IEnumerable<Span> spans)
