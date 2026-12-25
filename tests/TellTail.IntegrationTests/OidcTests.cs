@@ -113,10 +113,11 @@ public sealed class OidcTests : IAsyncDisposable
         Assert.Equal(
             [
                 ("auth.login", "user", "b@corp.test", "Single sign-on"),
+                ("user.groups_change", "system", "single sign-on", "Groups: +2 −0 (OIDC sign-in); added: telltail-editors, telltail-admins"),
                 ("user.role_change", "system", "single sign-on", "Role: Viewer → Admin (role mapping)"),
                 ("user.link", "system", "single sign-on", "Linked by verified email"),
             ],
-            (await Audit(admin, "")).Take(3));
+            (await Audit(admin, "")).Take(4));
         Assert.Equal(
             [("auth.login", "anonymous", "a@corp.test", "Single sign-on refused: unknown user and auto-provisioning is off")],
             await Audit(admin, "outcome=failure"));
@@ -139,6 +140,74 @@ public sealed class OidcTests : IAsyncDisposable
         // Claim gone: back to the default role.
         await SignInAsync(server, Identity("u1", "c@corp.test", verified: true));
         Assert.Equal("Viewer", (await Users(admin)).Single(u => u.UserName == "c@corp.test").Role);
+    }
+
+    [Fact]
+    public async Task Every_value_of_the_role_claim_is_stored_as_the_users_groups_at_every_sign_in()
+    {
+        // No role mapping: groups are still recorded, for access policies.
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        await SignInAsync(server, Identity("u1", "h@corp.test", verified: true, groups: ["ops", "staff", "ops"]));
+        var user = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "h@corp.test");
+        Assert.Equal(["ops", "staff"], user.Groups);
+        Assert.Equal("OIDC", user.GroupsProvider);
+        Assert.NotNull(user.GroupsUpdatedAt);
+
+        await SignInAsync(server, Identity("u1", "h@corp.test", verified: true, groups: ["ops"]));
+        await SignInAsync(server, Identity("u1", "h@corp.test", verified: true, groups: ["ops"]));
+        user = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "h@corp.test");
+        Assert.Equal(["ops"], user.Groups);
+
+        // Audited when the set changes only.
+        Assert.Equal(
+            [
+                ("user.groups_change", "system", "single sign-on", "Groups: +0 −1 (OIDC sign-in); removed: staff"),
+                ("user.groups_change", "system", "single sign-on", "Groups: +2 −0 (OIDC sign-in); added: ops, staff"),
+            ],
+            await Audit(admin, "action=user.groups_change"));
+    }
+
+    [Fact]
+    public async Task Groups_the_provider_left_out_of_the_token_leave_the_recorded_ones_as_they_were()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        await SignInAsync(server, Identity("u1", "o@corp.test", verified: true, groups: ["ops"]));
+        var before = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "o@corp.test");
+
+        // Too many groups for the token: a distributed claim points elsewhere for them (group overage).
+        var overage = Identity("u1", "o@corp.test", verified: true);
+        overage["_claim_names"] = new Dictionary<string, string> { ["groups"] = "src1" };
+        overage["_claim_sources"] = new Dictionary<string, object> { ["src1"] = new Dictionary<string, string> { ["endpoint"] = "https://graph.example/groups" } };
+        await SignInAsync(server, overage);
+        var hasGroups = Identity("u1", "o@corp.test", verified: true);
+        hasGroups["hasgroups"] = true;
+        await SignInAsync(server, hasGroups);
+
+        var after = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "o@corp.test");
+        Assert.Equal(["ops"], after.Groups);
+        Assert.Equal(before.GroupsUpdatedAt, after.GroupsUpdatedAt);
+    }
+
+    [Fact]
+    public async Task Group_overage_says_nothing_of_another_role_claim_so_its_values_are_still_recorded()
+    {
+        var server = Server(("AutoProvision", "true"), ("RoleClaim", "roles"));
+        var admin = server.CreateAuthenticatedClient();
+
+        // The groups claim overflowed, the roles claim (the one TellTail reads) didn't.
+        var identity = Identity("u1", "r@corp.test", verified: true);
+        identity["roles"] = new[] { "Log.Reader" };
+        identity["hasgroups"] = true;
+        identity["_claim_names"] = new Dictionary<string, string> { ["groups"] = "src1" };
+        identity["_claim_sources"] = new Dictionary<string, object> { ["src1"] = new Dictionary<string, string> { ["endpoint"] = "https://graph.example/groups" } };
+        await SignInAsync(server, identity);
+
+        var user = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "r@corp.test");
+        Assert.Equal(["Log.Reader"], user.Groups);
+        Assert.NotNull(user.GroupsUpdatedAt);
     }
 
     [Fact]

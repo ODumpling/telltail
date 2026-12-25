@@ -13,6 +13,7 @@ function policy(overrides: Partial<AccessPolicy>): AccessPolicy {
     filter: "Tenant = 'a'",
     hiddenAttributes: ['Email'],
     roles: ['Viewer'],
+    groups: [],
     userIds: [],
     apiKeyIds: [],
     createdAt: '2026-12-03T10:00:00Z',
@@ -25,7 +26,8 @@ function policy(overrides: Partial<AccessPolicy>): AccessPolicy {
 
 const users: User[] = [
   { id: 'u-admin', userName: 'admin', role: 'Admin', disabled: false },
-  { id: 'u-vic', userName: 'vic', role: 'Viewer', disabled: false },
+  { id: 'u-vic', userName: 'vic', role: 'Viewer', disabled: false, sso: true, groups: ['contractors', 'staff'], groupsUpdatedAt: '2026-12-20T10:00:00Z', groupsProvider: 'OIDC' },
+  { id: 'u-eve', userName: 'eve', role: 'Editor', disabled: false, ldap: true, groups: ['staff'], groupsUpdatedAt: '2026-12-21T10:00:00Z', groupsProvider: 'LDAP' },
 ]
 
 type Handler = (init: RequestInit | undefined) => Response
@@ -65,7 +67,7 @@ describe('Settings > Access policies', () => {
     stubApi({
       'GET /api/access-policies': () =>
         Response.json([
-          policy({ userIds: ['u-vic', 'gone'], description: 'Support for tenant a' }),
+          policy({ userIds: ['u-vic', 'gone'], groups: ['contractors'], description: 'Support for tenant a' }),
           policy({ id: 2, name: 'Broken', filter: 'Tenant = ', roles: [], problem: 'Its filter no longer parses: Expected a value.' }),
         ]),
     })
@@ -77,7 +79,7 @@ describe('Settings > Access policies', () => {
     expect(within(rows[1]).getByText('Tenant A')).toBeInTheDocument()
     expect(within(rows[1]).getByText("Tenant = 'a'")).toBeInTheDocument()
     expect(within(rows[1]).getByText('Email')).toBeInTheDocument()
-    expect(within(rows[1]).getByText('Viewers, vic, 1 more')).toBeInTheDocument()
+    expect(within(rows[1]).getByText('Viewers, group “contractors”, vic, 1 more')).toBeInTheDocument()
     expect(within(rows[2]).getByRole('alert')).toHaveTextContent('Its filter no longer parses')
     expect(screen.getByRole('link', { name: 'Access policies' })).toHaveAttribute('aria-current', 'page')
   })
@@ -124,10 +126,45 @@ describe('Settings > Access policies', () => {
       filter: "Tenant = 'a'",
       hiddenAttributes: ['Email', '`a,b`', '@Resource.host.name'],
       roles: ['Viewer'],
+      groups: [],
       userIds: ['u-vic'],
       apiKeyIds: [],
     })
     expect(await screen.findByText('Tenant A')).toBeInTheDocument()
+  })
+
+  it('lists groups as chips, suggesting the groups users were last seen in', async () => {
+    const user = userEvent.setup()
+    let sent: unknown
+    stubApi({
+      'GET /api/access-policies': () => Response.json([policy({ groups: ['CN=Ops,DC=corp,DC=example,DC=com'] })]),
+      'PUT /api/access-policies/1': (init) => {
+        sent = JSON.parse(String(init?.body))
+        return Response.json(policy({}))
+      },
+    })
+
+    renderApp('/settings/access-policies')
+    await user.click(await screen.findByRole('button', { name: 'Edit Tenant A' }))
+    const form = screen.getByRole('form', { name: 'Edit Tenant A' })
+    const input = within(form).getByLabelText('Groups (optional)')
+    // Distinct groups of every user, sorted.
+    const suggestions = [...document.querySelectorAll(`datalist#${CSS.escape(input.getAttribute('list')!)} option`)].map((o) => o.getAttribute('value'))
+    expect(suggestions).toEqual(['contractors', 'staff'])
+
+    await user.type(input, ' contractors {enter}')
+    await user.type(input, 'contractors{enter}')
+    await user.click(within(form).getByRole('button', { name: 'Remove group CN=Ops,DC=corp,DC=example,DC=com' }))
+    expect(within(within(form).getByRole('list', { name: 'Listed groups' })).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['contractors'])
+    // Several lines pasted after some typing: the typed part is kept, joined to the first line.
+    await user.type(input, 'sta')
+    await user.paste('ff\nauditors')
+    expect(input).toHaveValue('')
+    // Typed and not added: saving adds it rather than dropping it.
+    await user.type(input, 'temps')
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(sent).toMatchObject({ groups: ['contractors', 'staff', 'auditors', 'temps'] }))
   })
 
   it('saves with the version read and says when someone changed it meanwhile', async () => {

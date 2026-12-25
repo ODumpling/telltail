@@ -418,7 +418,7 @@ public static class UserEndpoints
     internal static AuditActor Actor(TellTailUser user) => new(AuditActorType.User, user.Id, user.UserName);
 
     private static UserSummary ToDto(TellTailUser user, string? role, SignIns signIns = default) =>
-        new(user.Id, user.UserName!, role, user.Disabled, signIns.Sso, signIns.Ldap, signIns.Windows);
+        new(user.Id, user.UserName!, role, user.Disabled, signIns.Sso, signIns.Ldap, signIns.Windows, user.Groups, user.GroupsUpdatedAt, user.GroupsProvider);
 
     /// <summary>Which kinds of sign-in a user's external logins (by provider) are.</summary>
     private static SignIns SignInsOf(IEnumerable<string> providers)
@@ -454,9 +454,20 @@ public static class UserEndpoints
 
     /// <summary>
     /// <see cref="Sso"/>: the user signs in through an OIDC or SAML identity provider; <see cref="Ldap"/>: with a directory
-    /// account; <see cref="Windows"/>: with Windows integrated sign-in.
+    /// account; <see cref="Windows"/>: with Windows integrated sign-in. <see cref="Groups"/>: the groups their last such
+    /// sign-in (<see cref="GroupsProvider"/>, at <see cref="GroupsUpdatedAt"/>) said they are in, which access policies match.
     /// </summary>
-    public sealed record UserSummary(string Id, string UserName, string? Role, bool Disabled, bool Sso, bool Ldap, bool Windows);
+    public sealed record UserSummary(
+        string Id,
+        string UserName,
+        string? Role,
+        bool Disabled,
+        bool Sso,
+        bool Ldap,
+        bool Windows,
+        IReadOnlyList<string> Groups,
+        DateTimeOffset? GroupsUpdatedAt,
+        string? GroupsProvider);
 
     public sealed record CreateUserRequest(string? UserName, string? Password, string? Role);
 
