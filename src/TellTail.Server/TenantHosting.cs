@@ -115,7 +115,7 @@ internal sealed class TenantApps(TenantOptions options, TenantStorage storage, T
         {
             try
             {
-                await ConsoleOidc.CreateFirstKeyAsync(console.Services, storage, cancellationToken);
+                await ConsoleOidc.CreateFirstKeyAsync(console.Services, registry, storage, cancellationToken);
             }
             catch
             {

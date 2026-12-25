@@ -136,6 +136,23 @@ describe('Super-admins’ console: sign-in', () => {
     expect(screen.getByLabelText('User name')).not.toHaveFocus()
   })
 
+  it('goes back only to its own pages after single sign-on', async () => {
+    const sso = { displayName: 'Corp SSO', loginUrl: '/api/console/oidc/login' }
+    stubConsole({
+      'GET /api/auth/state': () =>
+        Response.json({
+          enabled: true,
+          setupRequired: false,
+          user: null,
+          console: { user: null, baseDomain: 'logs.example.com', noSuperAdmins: false, sso },
+        }),
+    })
+    renderApp('/login?redirect=%2Ftenants%2F..%2Fevents')
+
+    const button = await screen.findByRole('link', { name: 'Sign in with Corp SSO' })
+    expect(button).toHaveAttribute('href', '/api/console/oidc/login?returnUrl=%2Ftenants')
+  })
+
   it('isn’t there on any other host', async () => {
     const fetchMock = stubConsole({ 'GET /api/auth/state': () => signedIn() })
     const { router } = renderApp('/tenants')

@@ -61,12 +61,15 @@ internal static class Tenancy
     /// Has the console's single sign-on (<c>Tenants:Console:Oidc</c>) talk to <paramref name="provider"/>: the console starts with
     /// the server, so its hook is set as the server's services are made.
     /// </summary>
-    public static void UseConsoleOidc(this IServiceCollection services, FakeOidcProvider provider) =>
+    public static void UseConsoleOidc(this IServiceCollection services, FakeOidcProvider provider, Action<IServiceCollection>? more = null) =>
         services.AddSingleton(sp =>
         {
             var apps = ActivatorUtilities.CreateInstance<TenantApps>(sp);
             apps.ConfigureConsoleServices = console =>
+            {
                 console.Configure<OpenIdConnectOptions>(ConsoleOidc.Scheme, o => o.BackchannelHttpHandler = provider);
+                more?.Invoke(console);
+            };
             return apps;
         });
 

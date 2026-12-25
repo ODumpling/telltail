@@ -339,7 +339,9 @@ public sealed class TenantConsoleTests : IAsyncDisposable
     private readonly FakeOidcProvider _provider = new();
 
     /// <summary>A server whose console signs in with <see cref="FakeOidcProvider"/> members of <see cref="Group"/>.</summary>
-    private TellTailFactory SsoServer(params (string Key, string Value)[] more)
+    private TellTailFactory SsoServer(params (string Key, string Value)[] more) => SsoServer(console: null, more);
+
+    private TellTailFactory SsoServer(Action<IServiceCollection>? console, params (string Key, string Value)[] more)
     {
         var settings = Tenancy.Settings(
         [
@@ -353,7 +355,7 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         ]);
         return TellTailFactory.With(settings, services =>
         {
-            services.UseConsoleOidc(_provider);
+            services.UseConsoleOidc(_provider, console);
             services.Configure<OpenIdConnectOptions>(OidcAuthentication.Scheme, o => o.BackchannelHttpHandler = _provider);
         });
     }
@@ -416,8 +418,13 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         var password = await anonymous.PostAsJsonAsync("/api/console/session", new { userName = "dana-2", password = "" }, Ct);
         Assert.Equal(HttpStatusCode.Unauthorized, password.StatusCode);
 
-        // Off-site places to go back to end at the console's home.
-        foreach (var offSite in new[] { "//evil.test/x", "https://evil.test", "/\\evil.test", "/api/tenants", "/events", "/tenantsx", "/tenants\\..\\x" })
+        // Places outside the console's pages to go back to end at its home.
+        string[] outside =
+        [
+            "//evil.test/x", "https://evil.test", "/\\evil.test", "/api/tenants", "/events", "/tenantsx", "/tenants\\..\\x", "/tenants/../events",
+            "/tenants/%2e%2E/api/tenants", "/tenants/./x",
+        ];
+        foreach (var offSite in outside)
         {
             Assert.Equal("/tenants", (await SsoAsync(server, Person("u1", "dana", Group), returnUrl: offSite)).Callback.Headers.Location!.OriginalString);
         }
@@ -522,6 +529,39 @@ public sealed class TenantConsoleTests : IAsyncDisposable
             var code = _provider.IssueCode(Person("u1", "dana", Group), authorize["nonce"]!, authorize["code_challenge"]!);
             return (string.Join("; ", start.Headers.GetValues("Set-Cookie").Select(c => c.Split(';')[0])), $"code={code}&state={Uri.EscapeDataString(authorize["state"]!)}");
         }
+    }
+
+    [Fact]
+    public async Task A_sign_in_that_cant_be_finished_goes_back_to_the_sign_in_page()
+    {
+        // A registry the console's sign-in can't use (no tables): finding the super-admin throws.
+        var broken = Directory.CreateTempSubdirectory("telltail-broken-registry-").FullName;
+        try
+        {
+            await using (var server = SsoServer(console => console.AddSingleton(
+                new TenantRegistry(new TenantStorage(new ConfigurationBuilder().Build(), broken), TimeProvider.System))))
+            {
+                var (_, callback) = await SsoAsync(server, Person("u1", "dana", Group));
+                Assert.Equal("/login?error=failed", callback.Headers.Location!.OriginalString);
+                Assert.False(callback.Headers.TryGetValues("Set-Cookie", out var cookies) && cookies.Any(c => c.StartsWith(SuperAdminAuthentication.CookieName + "=", StringComparison.Ordinal)));
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(broken, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Too_many_single_sign_ons_go_back_to_the_sign_in_page_to_say_so()
+    {
+        await using var server = SsoServer(("Auth:LoginAttemptsPerMinute", "1"));
+        await server.ConsoleAsync();
+        var browser = server.At(Tenancy.ConsoleHost);
+        Assert.Equal(HttpStatusCode.Redirect, (await browser.GetAsync("/api/console/oidc/login", Ct)).StatusCode);
+        var busy = await browser.GetAsync("/api/console/oidc/login", Ct);
+        Assert.Equal((HttpStatusCode.SeeOther, "/login?error=busy"), (busy.StatusCode, busy.Headers.Location!.OriginalString));
     }
 
     [Theory]

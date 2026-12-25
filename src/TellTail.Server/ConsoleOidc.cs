@@ -49,8 +49,15 @@ internal static class ConsoleOidc
     /// Makes the key ring's first key while no other node is: two nodes each making one would refuse each other's sign-ins
     /// until they next read the ring.
     /// </summary>
-    public static async Task CreateFirstKeyAsync(IServiceProvider console, TenantStorage storage, CancellationToken cancellationToken)
+    public static async Task CreateFirstKeyAsync(IServiceProvider console, TenantRegistry registry, TenantStorage storage, CancellationToken cancellationToken)
     {
+        // Once there is a key, nodes have nothing to race for (Data Protection reads the ring again for a key it doesn't
+        // know), and a start needn't wait for another node's turn, such as its migrations.
+        if (registry.ConsoleKeys().Count > 0)
+        {
+            return;
+        }
+
         await using var turn = storage.Postgres is { } postgres ? await Cluster.TakeStartupTurnAsync(postgres, cancellationToken) : null;
         console.GetRequiredService<IDataProtectionProvider>().CreateProtector("TellTail.Console.Startup").Protect([0]);
     }
@@ -142,8 +149,20 @@ internal static class ConsoleOidc
         && RedirectHttpResult.IsLocalUrl(target)
         && target.StartsWith(Home, StringComparison.Ordinal)
         && (target.Length == Home.Length || target[Home.Length] is '/' or '?' or '#')
+        && StaysPut(target)
             ? target
             : Home;
+
+    /// <summary>
+    /// Whether the browser resolves <paramref name="target"/>'s path as written: no <c>\</c>, and no <c>.</c> or <c>..</c>
+    /// segment (<c>%2e</c> too), which would take <c>/tenants/../events</c> out of the console's pages.
+    /// </summary>
+    private static bool StaysPut(string target)
+    {
+        var path = target.Split('?', '#')[0];
+        return !path.Contains('\\', StringComparison.Ordinal)
+            && !path.Split('/').Select(segment => Uri.UnescapeDataString(segment)).Any(segment => segment is "." or "..");
+    }
 
     /// <summary>Finds or makes the super-admin of a validated identity, if a super-admin group has them, and signs them in.</summary>
     internal sealed class SignIn(TenantRegistry registry, SuperAdminAudit audit, TenantOptions tenants, Microsoft.Extensions.Options.IOptions<AuthOptions> auth, ILogger<SignIn> logger)
