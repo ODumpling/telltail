@@ -420,14 +420,31 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
 
         // Only half given up: what was copied is gone, the state that says it was copied isn't.
         var clickHouseServer = new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(after["Storage:ClickHouse:ConnectionString"]) { Database = "default" };
+        (int, string) refusal;
         using (var clickHouse = new ClickHouse.Driver.ClickHouseClient(clickHouseServer.ConnectionString))
         {
-            await clickHouse.ExecuteNonQueryAsync($"DROP DATABASE {stores.Tenant.DatabaseName} SYNC", cancellationToken: Ct);
+            // First its mark is gone, then it says another tenant's: that one isn't to be dropped on the command's word.
+            var database = stores.Tenant.DatabaseName;
+            await clickHouse.ExecuteNonQueryAsync($"RENAME TABLE {database}.{TenantStorage.OwnerTable} TO {database}.away", cancellationToken: Ct);
+            refusal = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+            Assert.True(refusal is (1, var unmarked) && unmarked.Contains("isn't marked as its own any more", StringComparison.Ordinal), refusal.Item2);
+            Assert.Equal((true, (bool?)null), await storage.ClickHouseMarkAsync(stores.Tenant, Ct));
+
+            await clickHouse.ExecuteNonQueryAsync($"CREATE TABLE {database}.{TenantStorage.OwnerTable} (id String) ENGINE = MergeTree ORDER BY id", cancellationToken: Ct);
+            await clickHouse.ExecuteNonQueryAsync($"INSERT INTO {database}.{TenantStorage.OwnerTable} (id) VALUES ('{Guid.NewGuid():N}')", cancellationToken: Ct);
+            refusal = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+            Assert.True(
+                refusal is (1, var others) && others.Contains("is marked as another tenant's. Nothing is done", StringComparison.Ordinal)
+                && !others.Contains("drop it", StringComparison.Ordinal),
+                refusal.Item2);
+            Assert.Equal((true, (bool?)false), await storage.ClickHouseMarkAsync(stores.Tenant, Ct));
+
+            await clickHouse.ExecuteNonQueryAsync($"DROP DATABASE {database} SYNC", cancellationToken: Ct);
         }
 
         var (refused, said) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
         Assert.True(refused == 1 && said.Contains("isn't there any more", StringComparison.Ordinal), said);
-        Assert.False(await storage.IsOwnClickHouseAsync(stores.Tenant, Ct));
+        Assert.Equal((false, (bool?)null), await storage.ClickHouseMarkAsync(stores.Tenant, Ct));
 
         File.Delete(EventMigrationState.PathIn(stores.DataPath));
         var (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");

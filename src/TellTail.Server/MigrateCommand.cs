@@ -595,13 +595,22 @@ public static class MigrateCommand
                         Final: true);
                 }
 
-                if (!await storage.IsOwnClickHouseAsync(stores.Tenant, cancellationToken))
+                var copied = $"An earlier run copied its events to the ClickHouse database {stores.Tenant.DatabaseName} ({EventMigrationState.FileName} in its folder), ";
+                switch (await storage.ClickHouseMarkAsync(stores.Tenant, cancellationToken))
                 {
-                    return new(
-                        $"An earlier run copied its events to the ClickHouse database {stores.Tenant.DatabaseName} ({EventMigrationState.FileName} in its folder), "
-                        + "and that database isn't there any more, or isn't marked as its own. To copy them again, delete that file (and drop that database, if it "
-                        + "is still there), then run this again.",
-                        Final: true);
+                    case (false, _):
+                        return new(copied + "and that database isn't there any more. To copy them again, delete that file, then run this again.", Final: true);
+                    case (true, null):
+                        return new(
+                            copied + $"and that database isn't marked as its own any more ({TenantStorage.OwnerTable}). If nothing but this move put data there, drop "
+                            + "it and delete that file, then run this again.",
+                            Final: true);
+                    case (true, false):
+                        // Not dropped on our word: it may hold another tenant's data.
+                        return new(
+                            copied + "and that database is marked as another tenant's. Nothing is done: check that Storage:ClickHouse:ConnectionString names the "
+                            + "server this move began on, and how that database came to be another tenant's, before dropping anything.",
+                            Final: true);
                 }
 
                 // Cut over by a run that stopped before the registry recorded it. A server on the old settings doesn't start it

@@ -546,9 +546,15 @@ internal sealed partial class TenantStorage
         return true;
     }
 
-    /// <summary>Whether the tenant's ClickHouse database is there, marked as its own.</summary>
-    public async Task<bool> IsOwnClickHouseAsync(Tenant tenant, CancellationToken cancellationToken) =>
-        (await OwnerOfClickHouseAsync(tenant.DatabaseName, cancellationToken)).Owner == Id(tenant);
+    /// <summary>
+    /// Whether the tenant's ClickHouse database is there, and whose its mark says it is: its own (true), nobody's (null) or
+    /// another tenant's (false).
+    /// </summary>
+    public async Task<(bool Exists, bool? Own)> ClickHouseMarkAsync(Tenant tenant, CancellationToken cancellationToken)
+    {
+        var (exists, owner) = await OwnerOfClickHouseAsync(tenant.DatabaseName, cancellationToken);
+        return (exists, owner is null ? null : owner == Id(tenant));
+    }
 
     private static void RequireToMoveInto(Tenant tenant, string? owner, string what)
     {
