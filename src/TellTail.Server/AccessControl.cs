@@ -22,7 +22,7 @@ public enum DataAccess
     /// </summary>
     Scoped,
 
-    /// <summary>Reads what a row filter can't narrow (error groups, profiles, storage totals): refused (403) to a caller whose policy filters rows.</summary>
+    /// <summary>Reads what a row filter can't narrow (profiles, storage totals): refused (403) to a caller whose policy filters rows.</summary>
     Unfiltered,
 
     /// <summary>Reads what no access policy applies to (metrics): refused to any caller a policy restricts.</summary>
@@ -54,7 +54,7 @@ public static class AccessControl
     /// </summary>
     public static readonly IReadOnlyList<(string Name, AccessNeed Need, IReadOnlyList<string> Sources)> NamedReads =
     [
-        ("errors", AccessNeed.Unfiltered, AccessScope.ErrorGroupSources),
+        ("errors", AccessNeed.Scoped, AccessScope.ErrorGroupSources),
         ("serviceMap", AccessNeed.Scoped, ScopedTraceQuery.ServiceMapAttributes),
         ("servicePerformance", AccessNeed.Scoped, []),
         ("profiles", AccessNeed.Unfiltered, []),

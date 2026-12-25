@@ -22,7 +22,7 @@ export function IfAllowed({ need, children }: { need: AccessNeed; children: Reac
 }
 
 // Reads a row filter narrows: refused only for a hidden attribute they are made from (or a policy that can't be applied).
-const narrowedByRowFilters: AccessNeed[] = ['servicePerformance', 'serviceMap']
+const narrowedByRowFilters: AccessNeed[] = ['servicePerformance', 'serviceMap', 'errors']
 
 /**
  * Renders `children` only when the user's access policies allow what the page `need`s (`accessAllows`); others get a

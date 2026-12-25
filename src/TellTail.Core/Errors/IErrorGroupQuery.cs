@@ -1,3 +1,5 @@
+using TellTail.Query;
+
 namespace TellTail.Core.Errors;
 
 /// <summary>
@@ -40,6 +42,12 @@ public sealed record ErrorGroupSearch
 
     /// <summary>Only these groups (any when null).</summary>
     public IReadOnlyList<string>? Fingerprints { get; init; }
+
+    /// <summary>Only the events this matches (a caller's access scope); every event when null.</summary>
+    public Predicate? EventScope { get; init; }
+
+    /// <summary>Only the spans this matches (a caller's access scope); every span when null.</summary>
+    public Predicate? SpanScope { get; init; }
 
     /// <summary>Most groups to return, clamped to [1, <see cref="MaxLimit"/>].</summary>
     public int Limit
@@ -94,6 +102,12 @@ public sealed record ErrorGroupTrendQuery
     public string? Service { get; init; }
 
     public string? Environment { get; init; }
+
+    /// <summary>Only the events this matches (a caller's access scope); every event when null.</summary>
+    public Predicate? EventScope { get; init; }
+
+    /// <summary>Only the spans this matches (a caller's access scope); every span when null.</summary>
+    public Predicate? SpanScope { get; init; }
 
     /// <summary>The buckets the range holds (the last one may be partial).</summary>
     public int Buckets => (int)Math.Ceiling((To - From) / Bucket);

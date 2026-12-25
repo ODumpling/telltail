@@ -131,4 +131,35 @@ public abstract partial class StorageConformanceTests<TBackend>
             trend.Select(b => (b.Fingerprint, b.Index, b.Count)).OrderBy(b => b.Item1 == placing ? 0 : 1).ThenBy(b => b.Item2));
         Assert.Empty(await store.ErrorGroupTrendAsync(new ErrorGroupTrendQuery { Fingerprints = [], From = E0, To = E0.AddHours(1), Bucket = TimeSpan.FromMinutes(1) }, Ct));
     }
+
+    [Fact]
+    public async Task Scoped_error_groups_count_only_allowed_occurrences()
+    {
+        var data = await ErrorDataAsync();
+        var store = data.Server.Services.GetRequiredService<StoreReads>().ErrorGroups;
+        var placing = GroupOf(PlaceFailed);
+        var span = (await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct)).Single(s => s.ErrorGroup is not null);
+        IErrorGroupQuery Scoped(string filter, params string[] hidden) =>
+            new ScopedErrorGroupQuery(store, new FixedAccessScope(AccessScope.Of([new AccessRule(1, "Scope", filter, hidden)])));
+        var range = new ErrorGroupSearch { From = E0, To = E0.AddHours(1) };
+        var trend = new ErrorGroupTrendQuery { Fingerprints = [placing, span.ErrorGroup!], From = E0, To = E0.AddHours(1), Bucket = TimeSpan.FromMinutes(15) };
+
+        // The orders service's events: placing's two (billing's left out), first seen at its first allowed one.
+        var orders = Scoped("@Service = 'orders'");
+        var place = Assert.Single((await orders.ListErrorGroupsAsync(range, Ct)).Groups);
+        Assert.Equal((placing, 2L, 2L, E0, E0.AddMinutes(50)), (place.Fingerprint, place.Count, place.Events, place.FirstSeen, place.LastSeen));
+        Assert.Equal(["orders"], place.Services);
+        Assert.Equal([(placing, 0, 1L), (placing, 3, 1L)], (await orders.ErrorGroupTrendAsync(trend, Ct)).Select(b => (b.Fingerprint, b.Index, b.Count)).OrderBy(b => b.Item2));
+
+        // A scope on an attribute only spans have: the span's group, from the spans' half alone.
+        var routed = Scoped("has(`http.route`)");
+        var pay = Assert.Single((await routed.ListErrorGroupsAsync(range, Ct)).Groups);
+        Assert.Equal((span.ErrorGroup, 1L, 0L, null as Guid?), (pay.Fingerprint, pay.Count, pay.Events, pay.SampleEventId));
+        Assert.Equal([(span.ErrorGroup!, 1, 1L)], (await routed.ErrorGroupTrendAsync(trend, Ct)).Select(b => (b.Fingerprint, b.Index, b.Count)));
+
+        // Nothing allowed: no groups. Hiding what groups are made from: refused, row filter or not.
+        Assert.Empty((await Scoped("@Service = 'nobody'").ListErrorGroupsAsync(range, Ct)).Groups);
+        await Assert.ThrowsAsync<AccessDeniedException>(() => Scoped("@Service = 'orders'", "`exception.message`").ListErrorGroupsAsync(range, Ct));
+        await Assert.ThrowsAsync<AccessDeniedException>(() => Scoped("", "`exception.type`").ErrorGroupTrendAsync(trend, Ct));
+    }
 }

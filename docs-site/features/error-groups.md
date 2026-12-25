@@ -26,6 +26,8 @@ Open a group for its trend in detail, its counts, the latest event with its stac
 
 The list reads at most the 1000 most recently seen groups in the range; when there were more it says so, and a shorter range shows the rest.
 
+A user whose [access policies](/operations/access-policies) filter rows sees only the groups with occurrences they may read, counted from those, and each titled from the newest of them (search matches that title and the fingerprint; a list reads at most 10 traces for the titles of groups of spans, and the rest read `Error group <fingerprint>`). A group's status is shared: they see it as everyone does, and an Editor among them changes it only for a group with an occurrence they may read.
+
 ## Resolve and ignore
 
 Editors and Admins change a group's status, from the list or the group's page; Viewers see it. Each change is in the [audit log](/operations/security#audit-log) (`error_group.status`, naming the group by type and fingerprint, never its message).

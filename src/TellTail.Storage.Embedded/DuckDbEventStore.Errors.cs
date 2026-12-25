@@ -2,6 +2,8 @@ using System.Globalization;
 using DuckDB.NET.Data;
 using TellTail.Core.Errors;
 using TellTail.Core.Events;
+using TellTail.Query;
+using TellTail.Query.Sql;
 
 namespace TellTail.Storage.Embedded;
 
@@ -19,7 +21,7 @@ public sealed partial class DuckDbEventStore : IErrorGroupQuery
         // One snapshot for the catalogs and the hot tables: a seal committing meanwhile can't hide or double rows.
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        var occurrences = await OccurrencesAsync(connection, command, search.From, search.To, search.Service, search.Environment, search.Fingerprints, cancellationToken);
+        var occurrences = await OccurrencesAsync(connection, command, search.From, search.To, search.Service, search.Environment, search.Fingerprints, search.EventScope, search.SpanScope, cancellationToken);
         // The sample trace is the trace and span of one row: concatenated, so ties on time can't mix two rows.
         command.CommandText =
             $"""
@@ -69,7 +71,7 @@ public sealed partial class DuckDbEventStore : IErrorGroupQuery
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        var occurrences = await OccurrencesAsync(connection, command, query.From, query.To, query.Service, query.Environment, query.Fingerprints, cancellationToken);
+        var occurrences = await OccurrencesAsync(connection, command, query.From, query.To, query.Service, query.Environment, query.Fingerprints, query.EventScope, query.SpanScope, cancellationToken);
         command.CommandText =
             $"""
             SELECT error_group, (epoch_us(seen) - $from_us) // $bucket_us AS bucket, count(*)
@@ -109,7 +111,7 @@ public sealed partial class DuckDbEventStore : IErrorGroupQuery
     /// </summary>
     private async Task<string> OccurrencesAsync(
         DuckDBConnection connection, DuckDBCommand command, DateTimeOffset from, DateTimeOffset to, string? service, string? environment,
-        IReadOnlyList<string>? fingerprints, CancellationToken cancellationToken)
+        IReadOnlyList<string>? fingerprints, Predicate? eventScope, Predicate? spanScope, CancellationToken cancellationToken)
     {
         var range = new EventSearch { From = from, To = to };
         var segments = await FetchAsync(await ListSegmentsToSearchAsync(connection, range, cancellationToken), cancellationToken);
@@ -153,13 +155,30 @@ public sealed partial class DuckDbEventStore : IErrorGroupQuery
 
         AddTimeParameters(command, from, to);
         var where = string.Join(" AND ", conditions);
+        // A caller's scope, on each half: the relations have every column (the JSON whole, also in shredded segments).
+        string Scope(Predicate? scope, string prefix, TqlTarget target)
+        {
+            if (scope is null)
+            {
+                return "";
+            }
+
+            var translated = SqlTranslator.Translate(scope, DuckDbDialect.Instance, prefix, target);
+            foreach (var parameter in translated.Parameters)
+            {
+                command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+            }
+
+            return $" AND ({translated.Sql})";
+        }
+
         return
             $"""
             (SELECT error_group, timestamp AS seen, service, id, trace_id, span_id FROM {events}
-             WHERE timestamp >= $from AND timestamp < $to AND {where}
+             WHERE timestamp >= $from AND timestamp < $to AND {where}{Scope(eventScope, "escope", TqlTarget.Events)}
              UNION ALL
              SELECT error_group, start AS seen, service, NULL::UUID AS id, trace_id, span_id FROM {spans}
-             WHERE start >= $from AND start < $to AND {where}) AS o
+             WHERE start >= $from AND start < $to AND {where}{Scope(spanScope, "sscope", TqlTarget.Spans)}) AS o
             """;
     }
 }
