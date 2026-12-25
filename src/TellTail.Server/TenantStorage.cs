@@ -471,6 +471,10 @@ internal sealed class TenantStorage
         return true;
     }
 
+    /// <summary>Whether the tenant's ClickHouse database is there, marked as its own.</summary>
+    public async Task<bool> IsOwnClickHouseAsync(Tenant tenant, CancellationToken cancellationToken) =>
+        (await OwnerOfClickHouseAsync(tenant.DatabaseName, cancellationToken)).Owner == Id(tenant);
+
     private static void RequireToMoveInto(Tenant tenant, string? owner, string what)
     {
         if (owner != Id(tenant))

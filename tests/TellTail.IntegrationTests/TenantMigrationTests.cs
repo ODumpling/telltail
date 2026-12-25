@@ -222,6 +222,80 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
     }
 
     [Fact]
+    public async Task A_tenant_in_use_or_being_deleted_isnt_moved_and_the_audit_log_says_why()
+    {
+        await MakeAsync("acme", "globex");
+        var after = After();
+        Assert.Equal(0, (await Migrate(after, "registry", "--to", "postgres")).ExitCode);
+
+        // A server on the old settings still has acme's metadata open.
+        var acme = Assert.Single(Directory.GetDirectories(Path.Combine(_data, "tenants"), "acme-*"));
+        await using (var open = new SqliteConnection($"Data Source={Path.Combine(acme, "telltail.db")};Pooling=False"))
+        {
+            await open.OpenAsync(Ct);
+            await using var write = open.CreateCommand();
+            write.CommandText = "BEGIN IMMEDIATE";
+            await write.ExecuteNonQueryAsync(Ct);
+            var (inUse, why) = await Migrate(after, "metadata", "--to", "postgres", "--tenant", "acme");
+            Assert.True(inUse == 1 && why.Contains("is in use", StringComparison.Ordinal), why);
+        }
+
+        await PostgresAsync(after, $"""UPDATE {PostgresTenantRegistryDbContext.Schema}."Tenants" SET "State" = 'Deleting' WHERE "Slug" = 'globex'""");
+        var (deleting, said) = await Migrate(after, "metadata", "--to", "postgres", "--all-tenants");
+        Assert.True(deleting == 1 && said.Contains("It is being deleted", StringComparison.Ordinal) && said.Contains("Moved: acme.", StringComparison.Ordinal), said);
+
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(after!).Build();
+        var registry = new TenantRegistry(new TenantStorage(configuration, _data), TimeProvider.System);
+        var failed = (await registry.AuditAsync(null, 100, Ct)).Where(e => e.Action == TenantAuditActions.TenantMigrate && e.Outcome == AuditOutcome.Failure).ToList();
+        Assert.Equal(["acme", "globex"], failed.Select(e => e.TargetId).Order());
+        Assert.Contains("is in use", failed.Single(e => e.TargetId == "acme").Details, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_cutover_not_recorded_whose_database_is_gone_isnt_recorded_until_copied_again()
+    {
+        await MakeAsync("acme");
+        var after = After(metadata: false);
+
+        // Cut over, but not recorded; then its database is dropped.
+        var registryFile = Path.Combine(_data, "tenants", "registry.db");
+        await SqliteAsync(registryFile, "CREATE TRIGGER refuse BEFORE UPDATE ON Tenants BEGIN SELECT RAISE(ABORT, 'on purpose'); END");
+        var (failed, why) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(failed == 1 && why.Contains("on purpose", StringComparison.Ordinal), why);
+        await SqliteAsync(registryFile, "DROP TRIGGER refuse");
+        var storage = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), _data);
+        var tenant = (await new TenantRegistry(storage, TimeProvider.System).FindAsync("acme", Ct))!;
+        var clickHouseServer = new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(after["Storage:ClickHouse:ConnectionString"]) { Database = "default" };
+        using (var clickHouse = new ClickHouse.Driver.ClickHouseClient(clickHouseServer.ConnectionString))
+        {
+            await clickHouse.ExecuteNonQueryAsync($"DROP DATABASE {tenant.DatabaseName} SYNC", cancellationToken: Ct);
+        }
+
+        var (refused, said) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(refused == 1 && said.Contains("isn't there any more", StringComparison.Ordinal), said);
+        Assert.Equal("Embedded", (await new TenantRegistry(storage, TimeProvider.System).FindAsync("acme", Ct))!.StorageProvider);
+
+        // Told to, it copies again.
+        File.Delete(Path.Combine(storage.Of(tenant).DataPath, "migration", "clickhouse.json"));
+        var (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(exitCode == 0, output);
+        await using var server = TellTailFactory.WithDataPath(_data, after);
+        await server.SuperAdminAsync();
+        await AssertServedAsync(server, "acme");
+    }
+
+    private static async Task SqliteAsync(string file, string sql)
+    {
+        await using var connection = new SqliteConnection($"Data Source={file};Pooling=False");
+        await connection.OpenAsync(Ct);
+        await using var command = connection.CreateCommand();
+#pragma warning disable CA2100 // the test's own text
+        command.CommandText = sql;
+#pragma warning restore CA2100
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+
+    [Fact]
     public async Task The_registry_isnt_copied_over_one_that_lists_tenants_or_from_one_in_use()
     {
         await MakeAsync("acme");

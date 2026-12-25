@@ -102,6 +102,13 @@ public static class MigrateCommand
             return 1;
         }
 
+        // Not made here, where tenants were never set up (only the registry in Postgres is made by anything that asks).
+        if (storage.Postgres is null && !File.Exists(Path.Combine(storage.Root, SqliteTenantRegistryDbContext.FileName)))
+        {
+            await (arguments.Tenant is { } none ? error.WriteLineAsync($"There is no tenant {none}: this server has no tenants.") : output.WriteLineAsync("There are no tenants."));
+            return arguments.Tenant is null ? 0 : 1;
+        }
+
         await using var held = await LockAsync(storage, error);
         if (held is null)
         {
@@ -137,7 +144,7 @@ public static class MigrateCommand
                 break;
             }
 
-            results.Add((tenant, await MoveTenantAsync(tenant, events, storage, registry, arguments.UnknownFrames, output, error, cancellationToken)));
+            results.Add((tenant, await MoveTenantAsync(tenant, events, arguments.Tenant is not null, storage, registry, arguments.UnknownFrames, output, error, cancellationToken)));
         }
 
         if (arguments.AllTenants)
@@ -170,7 +177,7 @@ public static class MigrateCommand
     }
 
     private static async Task<Moved> MoveTenantAsync(
-        Tenant tenant, bool events, TenantStorage storage, TenantRegistry registry, UnknownFrameNames unknownFrames, TextWriter output, TextWriter error,
+        Tenant tenant, bool events, bool named, TenantStorage storage, TenantRegistry registry, UnknownFrameNames unknownFrames, TextWriter output, TextWriter error,
         CancellationToken cancellationToken)
     {
         var (what, data) = events ? ("events", TenantData.Events) : ("metadata", TenantData.Metadata);
@@ -178,7 +185,8 @@ public static class MigrateCommand
         await output.WriteLineAsync($"{tenant.Slug}:");
         if (from == to)
         {
-            await output.WriteLineAsync($"  Its {what} {(events ? "are" : "is")} in {to} already.");
+            // Named, it is refused: something isn't as its caller thinks.
+            await (named ? error : output).WriteLineAsync($"  Its {what} {(events ? "are" : "is")} in {to} already.");
             return Moved.AlreadyThere;
         }
 
@@ -216,7 +224,7 @@ public static class MigrateCommand
                     : await MoveMetadataAsync(stores, storage, output, cancellationToken);
                 if (failure is null && !await registry.SetProviderAsync(tenant.Id, data, from, to, CancellationToken.None))
                 {
-                    failure = "Copied, but its entry in the registry was changed meanwhile (it is being deleted, or is gone), so it isn't recorded as moved.";
+                    failure = $"Copied, but its entry in the registry was changed meanwhile (it is being deleted, or is gone), so it isn't recorded as moved. If it is gone, drop the database {stores.Tenant.DatabaseName} this made.";
                 }
             }
             catch (OperationCanceledException)
@@ -230,7 +238,7 @@ public static class MigrateCommand
 
             if (failure is not null)
             {
-                await error.WriteLineAsync($"  Not moved: {failure} Run the same command again once that is solved: it goes on from there.");
+                await error.WriteLineAsync($"  Not moved: {failure}" + (failure.Contains("Run the same command again", StringComparison.Ordinal) ? "" : " Run the same command again once that is solved: it goes on from there."));
             }
         }
 
@@ -267,18 +275,19 @@ public static class MigrateCommand
             return $"There is no metadata database at {file}.";
         }
 
-        // The server may run while this does, on its new settings, where the tenant doesn't start; on its old ones it does.
-        if (TenantCommand.InUse(file))
+        // The server may run while this does, on its new settings, where the tenant doesn't start; on its old ones it does. Held
+        // until the copy is done: nothing else writes to the file meanwhile (a server on its old settings starting the tenant).
+        var held = TenantCommand.OpenExclusive(file);
+        if (held is null)
         {
             return $"{file} is in use: is the server still running with Metadata:Provider=Sqlite? Stop it, or start it with its new settings, first.";
         }
 
-        var again = await storage.PreparePostgresAsync(stores.Tenant, cancellationToken);
-        await output.WriteLineAsync($"  Copying its metadata from {file} to the Postgres database {stores.Tenant.DatabaseName}{(again ? ", again (an earlier run didn't finish)" : "")} ...");
         try
         {
-            await using var source = new SqliteMetadataDbContext(
-                new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(SqliteMetadataDbContext.ConnectionString(stores.DataPath)).Options);
+            var again = await storage.PreparePostgresAsync(stores.Tenant, cancellationToken);
+            await output.WriteLineAsync($"  Copying its metadata from {file} to the Postgres database {stores.Tenant.DatabaseName}{(again ? ", again (an earlier run didn't finish)" : "")} ...");
+            await using var source = new SqliteMetadataDbContext(new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(held).Options);
             await using var postgres = new PostgresMetadataDbContext(
                 new DbContextOptionsBuilder<PostgresMetadataDbContext>().UseNpgsql(stores.Postgres).Options);
 
@@ -290,7 +299,7 @@ public static class MigrateCommand
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
+            await held.DisposeAsync();
             TenantStorage.ReleaseFiles(stores);
         }
 
@@ -311,6 +320,12 @@ public static class MigrateCommand
             if (!ClickHouseMigration.SameTarget(state.ConnectionString, stores.ClickHouse!))
             {
                 return $"Its events were moved to another ClickHouse database ({EventMigrationState.FileName} in its folder): which of them holds them isn't clear.";
+            }
+
+            if (!await storage.IsOwnClickHouseAsync(stores.Tenant, cancellationToken))
+            {
+                return $"Its events were copied to the ClickHouse database {stores.Tenant.DatabaseName} by an earlier run ({EventMigrationState.FileName} in its folder), "
+                    + "and that database isn't there any more, or isn't marked as its own. To copy them again, delete that file.";
             }
 
             await output.WriteLineAsync($"  Its events were copied and verified by an earlier run, which stopped before recording it.");
@@ -340,9 +355,65 @@ public static class MigrateCommand
                 await output.WriteLineAsync("  An earlier run didn't finish: this one goes on from there.");
             }
 
-            return await RunEventsAsync(stores.DataPath, stores.ClickHouse, cutover: true, unknownFrames, output, error, cancellationToken, store) == 0
+            // What it says last on failure is why: the audit log has that too.
+            var said = new LastLine(error);
+            return await RunEventsAsync(stores.DataPath, stores.ClickHouse, cutover: true, unknownFrames, output, said, cancellationToken, store) == 0
                 ? null
-                : "The copy didn't finish (see above).";
+                : said.Text ?? "The copy didn't finish.";
+        }
+    }
+
+    /// <summary>Writes on to <paramref name="inner"/>, and keeps the last line that wasn't empty.</summary>
+    private sealed class LastLine(TextWriter inner) : TextWriter
+    {
+        private readonly System.Text.StringBuilder _line = new();
+
+        public string? Text { get; private set; }
+
+        public override System.Text.Encoding Encoding => inner.Encoding;
+
+        public override void Write(char value)
+        {
+            inner.Write(value);
+            if (value == '\n')
+            {
+                if (_line.ToString().Trim() is { Length: > 0 } line)
+                {
+                    Text = line;
+                }
+
+                _line.Clear();
+            }
+            else
+            {
+                _line.Append(value);
+            }
+        }
+
+        public override void Write(string? value)
+        {
+            foreach (var c in value ?? "")
+            {
+                Write(c);
+            }
+        }
+
+        public override void WriteLine(string? value)
+        {
+            Write(value);
+            Write(CoreNewLine);
+        }
+
+        public override Task WriteLineAsync(string? value)
+        {
+            WriteLine(value);
+            return Task.CompletedTask;
+        }
+
+        public override Task WriteAsync(string? value)
+        {
+            Write(value);
+            return Task.CompletedTask;
         }
     }
 
@@ -651,7 +722,10 @@ public static class MigrateCommand
         catch (VerificationFailedException e)
         {
             await WriteDaysAsync(error, e.Days);
-            await error.WriteLineAsync($"{e.Summary} {e.Recovery}");
+            await error.WriteLineAsync($"{e.Summary} " + (tenantStore is null ? e.Recovery
+                : e.Retryable ? "Run the same command again: the check copies rows ClickHouse lacks."
+                : "Rows stored twice or differently in ClickHouse aren't fixed by a retry: keep the tenant on the embedded store (the server's old settings), "
+                  + $"or start its move over: drop its ClickHouse database and delete {EventMigrationState.FileName} in its folder, then run this again."));
             return 1;
         }
         catch (EventMigrationException e)

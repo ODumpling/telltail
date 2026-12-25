@@ -122,7 +122,11 @@ TellTail.Server migrate metadata --to postgres --all-tenants
 - Only once its data is copied (and, for events, verified) is the move recorded in the registry; then the server starts it. One cut off before that is done again by running the same command: its metadata is copied again, its events go on from `migration/clickhouse.json` in its folder.
 - A tenant whose data is there already is refused when named with `--tenant`, and skipped with `--all-tenants`. `--all-tenants` goes on past a tenant that fails, prints what was moved, skipped and failed, and exits with `1` if any failed.
 - Each move, done or failed, is in the console's audit log as `tenant.migrate`.
-- What was copied from stays (`hot.duckdb` and `segments/` in the tenant's folder, `telltail.db` there): the command says what can be deleted. Keep the folder itself, which holds the tenant's mark and cookie keys.
+- What was copied from stays (`hot.duckdb` and `segments/` in the tenant's folder, `telltail.db` there): the command says what can be deleted. Keep the folder itself, which holds the tenant's mark and (outside scaled mode) its cookie keys.
+
+### Events
+
+Move the default tenant's events first, as [above](#events-to-clickhouse) (the copy while the server runs, then `--cutover` with it stopped). Then set `Storage__Provider=ClickHouse` and `Storage__ClickHouse__ConnectionString` for the server, start it, and run `migrate events --to clickhouse --all-tenants`: each tenant starts as soon as its events are moved (and, if it waits for that too, its metadata).
 
 ### Metadata and the registry
 
@@ -130,7 +134,7 @@ The tenant registry (tenants, super-admins, the console's audit log) is kept whe
 
 1. Move the default tenant's metadata: `migrate metadata --to postgres` ([above](#metadata-to-postgresql)).
 2. Set `Metadata__Provider=Postgres` and `Metadata__ConnectionString` for the server.
-3. `migrate registry --to postgres` copies the registry from `<data>/tenants/registry.db` into the schema `telltail_tenants` of that database: tenants, super-admins, their access tokens and the audit log (not their sessions: super-admins sign in again), then renames the file to `registry.db.migrated`. It refuses a database whose registry lists tenants already, unless you pass `--overwrite`.
+3. `migrate registry --to postgres` copies the registry from `<data>/tenants/registry.db` into the schema `telltail_tenants` of that database: tenants, super-admins, their access tokens and the audit log (not their sessions: super-admins sign in again), then renames the file to `registry.db.migrated`. It refuses a database whose registry lists tenants already, unless you pass `--overwrite`, which replaces everything there (super-admins and audit log too); one without tenants is replaced without asking.
 4. `migrate metadata --to postgres --all-tenants` (this step may also run once the server is started).
 5. Start the server.
 
