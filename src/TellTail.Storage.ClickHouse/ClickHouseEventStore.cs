@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
@@ -43,6 +44,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     private readonly HttpClient _http;
     private readonly ClickHouseClient _client;
     private readonly ClickHouseClient _killer;
+    private IReadOnlyDictionary<string, string> _querySettings = new Dictionary<string, string>(StringComparer.Ordinal);
 
     private ClickHouseEventStore(string connectionString, Action<HttpRequestMessage>? sending = null, TimeSpan? timeout = null)
     {
@@ -71,10 +73,12 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             ServicePerformanceSpillBytes = options.ServicePerformanceSpillBytes,
             ServiceMapSpillBytes = options.ServiceMapSpillBytes,
             SpilledSortBlockBytes = options.SpilledSortBlockBytes,
+            QuerySettings = options.QuerySettings,
             SpillThreads = options.SpillThreads,
         };
         try
         {
+            await store.CheckQuerySettingsAsync(cancellationToken);
             await store.ReadServerSpillingAsync(cancellationToken);
         }
         catch
@@ -85,6 +89,113 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
         return store;
     }
+
+    /// <summary>
+    /// The operator's settings for reads (<see cref="ClickHouseOptions.QuerySettings"/>), a name in capitals in lower case
+    /// and others as written, a profile first; the store's
+    /// own settings for a read win over them (<see cref="ReadSettings"/>). Set as the store opens; settable so tests set
+    /// them on a store they connect.
+    /// </summary>
+    internal IReadOnlyDictionary<string, string> QuerySettings
+    {
+        get => _querySettings;
+        // A profile first: ClickHouse applies a request's settings in order, and a profile sets everything it names where
+        // it comes, so after them (configuration lists keys sorted) it would undo the operator's explicit ones. Dictionaries
+        // built and only added to keep their order, which every copy of these (OperatorSettings, ReadSettings) is.
+        // A name in capitals (an environment variable's, often) in lower case, as ClickHouse's own are; others as written,
+        // since ClickHouse's names are case-sensitive and a user-defined one (custom_TenantId) may mix cases.
+        set => _querySettings = value.OrderBy(s => s.Key.Equals(ProfileSetting, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ToDictionary(s => s.Key.Any(char.IsAsciiLetterLower) ? s.Key : s.Key.ToLowerInvariant(), s => s.Value, StringComparer.Ordinal);
+    }
+
+    private const string ProfileSetting = "profile";
+
+    // Errors of the moment, not of the settings, which the open-time check (CheckQuerySettingsAsync) passes on as they
+    // are: TIMEOUT_EXCEEDED, TOO_SLOW, TOO_MANY_SIMULTANEOUS_QUERIES, NO_FREE_CONNECTION, SOCKET_TIMEOUT, NETWORK_ERROR,
+    // MEMORY_LIMIT_EXCEEDED, QUERY_WAS_CANCELLED.
+    private static readonly int[] TransientErrors = [159, 160, 202, 203, 209, 210, 241, 394];
+
+    /// <summary>
+    /// MEMORY_LIMIT_EXCEEDED for the user's or the server's memory ("Memory limit (for user) exceeded", "(total)", "User
+    /// memory limit", the overcommit tracker), not the query's own cap ("(for query)", "Query memory limit").
+    /// </summary>
+    public static bool OthersMemory(string message) =>
+        message.Contains("(total)", StringComparison.OrdinalIgnoreCase) || message.Contains("for user", StringComparison.OrdinalIgnoreCase)
+        || message.Contains("user memory", StringComparison.OrdinalIgnoreCase) || message.Contains("overcommit", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Reads, under <see cref="QuerySettings"/>, the overflow modes and <c>limit</c>/<c>offset</c> in force (a profile's
+    /// among them), so a setting the server doesn't know, or that the user's profile doesn't let it change, or one that
+    /// would make reads stop short without an error, fails the store as it opens rather than every read. Skipped without
+    /// <see cref="QuerySettings"/>: the user's own settings are then the operator's to answer for, as before.
+    /// </summary>
+    internal async Task CheckQuerySettingsAsync(CancellationToken cancellationToken)
+    {
+        if (_querySettings.Count == 0)
+        {
+            return;
+        }
+
+        var settings = $"{ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.QuerySettings)} ({string.Join(", ", _querySettings.Keys)})";
+        List<string> cutting;
+        try
+        {
+            // A read under them, which also says whether they (a profile among them) make reads stop short without an
+            // error, as ClickHouseOptions.Validate refuses for the ones named outright.
+            cutting = await ReadAsync(
+                "SELECT name, value FROM system.settings WHERE ((endsWith(name, '_overflow_mode') OR endsWith(name, '_overflow_mode_leaf')) AND value != 'throw') "
+                + "OR (name IN ('limit', 'offset') AND value != '0') OR (name IN ('additional_table_filters', 'additional_result_filter') AND trim(value) NOT IN ('', '{}', '[]')) ORDER BY name",
+                null,
+                async reader =>
+                {
+                    var found = new List<string>();
+                    while (await reader.ReadAsync(cancellationToken))
+                    {
+                        found.Add($"{reader.GetString(0)}={reader.GetString(1)}");
+                    }
+
+                    return found;
+                },
+                cancellationToken);
+        }
+        catch (Exception ex) when ((ex as ClickHouseServerException ?? (ex as QueryTimeoutException)?.InnerException as ClickHouseServerException) is { } e
+            && OwnCapsFor(e).ToList() is [_, ..] limits)
+        {
+            // Of the moment, unless the operator's own cap is why: a max_memory_usage or max_execution_time a read can't
+            // run under at all (or a profile's). ReadAsync has made an execution timeout a QueryTimeoutException already.
+            throw new InvalidOperationException(
+                $"ClickHouse stopped a read under {settings}, which may be too low ({string.Join(", ", limits)}): {e.Message.Split('\n')[0].Trim()}", e);
+        }
+        catch (ClickHouseServerException e) when (!TransientErrors.Contains(ServerErrorCode(e)))
+        {
+            // Blamed on the operator's settings when ClickHouse names one (or its value: a profile); otherwise it may be
+            // one of the store's own a constrained user can't change, which only shows now that a read is checked.
+            var message = e.Message.Split('\n')[0].Trim();
+            var named = _querySettings.Any(s => message.Contains(s.Key, StringComparison.OrdinalIgnoreCase)
+                || (s.Key == ProfileSetting && message.Contains(s.Value, StringComparison.OrdinalIgnoreCase)));
+            throw new InvalidOperationException(
+                named ? $"ClickHouse refused {settings}: {message}" : $"ClickHouse refused a read under {settings} and the store's own settings: {message}", e);
+        }
+
+        if (cutting.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"Reads under {settings} would stop short without an error ({string.Join(", ", cutting)}, from a profile or the user's settings): leave overflow modes at throw, limit and offset at 0, and additional_table_filters and additional_result_filter unset or empty.");
+        }
+    }
+
+    // The operator's settings that may be why a read failed with e: the query's own memory cap (not the user's or the
+    // server's memory) or its execution time, set outright or by a profile. None for any other error.
+    private IEnumerable<string> OwnCapsFor(ClickHouseServerException e)
+    {
+        var code = ServerErrorCode(e);
+        string[] caps = code == MemoryLimitExceeded && !OthersMemory(e.Message) ? [QueryMemorySetting]
+            : (code == TimeoutExceeded && e.Message.Contains("Timeout exceeded: elapsed", StringComparison.Ordinal)) || code == TooSlow ? [ExecutionTimeSetting]
+            : [];
+        return caps.Length == 0 ? [] : _querySettings.Keys.Where(k => caps.Contains(k) || k == ProfileSetting);
+    }
+
+    private const int TooSlow = 160;
 
     /// <summary>A store on <paramref name="connectionString"/> without touching the server (tests).</summary>
     internal static ClickHouseEventStore Connect(string connectionString) => new(connectionString);
@@ -517,13 +628,22 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// connection may drop), the server is told to stop the query through <paramref name="killer"/> (a client whose own
     /// timeout leaves the kill time): dropping the HTTP request alone leaves it running. A <paramref name="client"/> on
     /// <see cref="ClickHouseHttp.CreateClient"/> also reads the response body with <paramref name="cancellationToken"/>,
-    /// so a body that stalls ends the read, and closes its connection, when the token cancels. <paramref name="settings"/>
-    /// are set for this query on top of the read settings.
+    /// so a body that stalls ends the read, and closes its connection, when the token cancels. It sends the store's own
+    /// read settings, and <paramref name="settings"/> on top; not a store's <see cref="QuerySettings"/> (tests).
     /// </summary>
-    internal static async Task<T> ReadAsync<T>(
+    internal static Task<T> ReadAsync<T>(
         ClickHouseClient client, ClickHouseClient killer, string sql, ClickHouseParameterCollection? parameters,
         Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null,
-        IReadOnlyDictionary<string, object>? settings = null)
+        IReadOnlyDictionary<string, object>? settings = null) =>
+        ReadWithAsync(client, killer, sql, parameters, StoreSettings(settings), read, cancellationToken, queryId);
+
+    /// <summary>
+    /// <see cref="ReadAsync{T}(ClickHouseClient, ClickHouseClient, string, ClickHouseParameterCollection?, Func{DbDataReader, Task{T}}, CancellationToken, string?, IReadOnlyDictionary{string, object}?)"/>
+    /// with <paramref name="custom"/>, the read's settings as sent.
+    /// </summary>
+    private static async Task<T> ReadWithAsync<T>(
+        ClickHouseClient client, ClickHouseClient killer, string sql, ClickHouseParameterCollection? parameters, Dictionary<string, object> custom,
+        Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId)
     {
         var id = queryId ?? Guid.NewGuid().ToString();
         var killed = 0;
@@ -539,7 +659,6 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         // run, and disposing the registration then drops it.
         using var registration = cancellationToken.Register(Kill);
         ClickHouseHttp.ReadBodiesWith(cancellationToken);
-        var custom = ReadSettings(settings);
         (sql, parameters) = WithinFieldLimit(sql, parameters, ParameterBudget(client.Settings, custom));
         try
         {
@@ -556,9 +675,11 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     /// <summary>
     /// <see cref="ReadAsync{T}(ClickHouseClient, ClickHouseClient, string, ClickHouseParameterCollection?, Func{DbDataReader, Task{T}}, CancellationToken, string?, IReadOnlyDictionary{string, object}?)"/>
-    /// with this store's clients. A read the connection string's own <c>Timeout</c> cuts off (when it is shorter than
+    /// with this store's clients and read settings (<see cref="ReadSettings"/>, with <paramref name="settings"/>, the
+    /// read's own, on top). A read the connection string's own <c>Timeout</c> cuts off (when it is shorter than
     /// <c>Query:Timeout</c>; the driver's default is 100 s) is killed like any other, and is a
-    /// <see cref="QueryTimeoutException"/> (a 503 at the query endpoints), not the HTTP client's cancellation.
+    /// <see cref="QueryTimeoutException"/> (a 503 at the query endpoints), not the HTTP client's cancellation. So is
+    /// one ClickHouse stops at an operator's <c>max_execution_time</c> (<see cref="ClickHouseOptions.QuerySettings"/>).
     /// </summary>
     internal async Task<T> ReadAsync<T>(
         string sql, ClickHouseParameterCollection? parameters, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null,
@@ -566,13 +687,39 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     {
         try
         {
-            return await ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId, settings);
+            return await ReadWithAsync(_client, _killer, sql, parameters, ReadSettings(settings), read, cancellationToken, queryId);
         }
         catch (TaskCanceledException e) when (e.InnerException is TimeoutException && !cancellationToken.IsCancellationRequested)
         {
             throw new QueryTimeoutException(_http.Timeout, e);
         }
+        catch (ClickHouseServerException e) when (ServerErrorCode(e) == TimeoutExceeded && e.Message.Contains("Timeout exceeded: elapsed", StringComparison.Ordinal)
+            && !cancellationToken.IsCancellationRequested)
+        {
+            throw new QueryTimeoutException(QueryExecutionTimeLimit ?? OperatorExecutionTimeLimit() ?? _http.Timeout, e);
+        }
     }
+
+    // TIMEOUT_EXCEEDED, which ClickHouse also uses for some other waits (locks, connections); the one for
+    // max_execution_time says "Timeout exceeded: elapsed".
+    private const int TimeoutExceeded = 159;
+
+    /// <summary>
+    /// <paramref name="exception"/>'s ClickHouse error code: the driver's or, for an error ClickHouse sent after the
+    /// response had started (rows already on their way, so the driver's code is 0), the one in its message
+    /// (<c>Code: 159. DB::Exception: ...</c>). 0 if neither says.
+    /// </summary>
+    public static int ServerErrorCode(ClickHouseServerException exception) =>
+        exception.ErrorCode != 0 ? exception.ErrorCode
+        : ErrorCodeInMessage().Match(exception.Message) is { Success: true } match ? int.Parse(match.Groups[1].ValueSpan, CultureInfo.InvariantCulture)
+        : 0;
+
+    [GeneratedRegex(@"Code: (\d+)\. DB::Exception")]
+    private static partial Regex ErrorCodeInMessage();
+
+    /// <summary>The operator's <c>max_execution_time</c>, when the store's settings couldn't be read as it opened.</summary>
+    private TimeSpan? OperatorExecutionTimeLimit() =>
+        _querySettings.TryGetValue(ExecutionTimeSetting, out var value) ? Seconds(value) : null;
 
     // A filter at the length limit can name attributes hundreds of times (a = b or a = b or ..., a + a + ...), and
     // each one is a long JSON walk in SQL: about 1.8 MB of SQL at worst (a % a % ... = b), twice
@@ -581,8 +728,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // trace search filter (#210). A new dictionary per query: the client may keep or change the one it is given. A
     // query's own settings (extra) are added, and override these where they set the same one.
     // Selected signals and the filter with them are capped together (SignalFilter.MaxCombinedSize) to stay well within
-    // these (#206).
-    private static Dictionary<string, object> ReadSettings(IReadOnlyDictionary<string, object>? extra = null)
+    // these (#206). Writes that read (a rollup's INSERT ... SELECT) send these, without the operator's QuerySettings.
+    private static Dictionary<string, object> StoreSettings(IReadOnlyDictionary<string, object>? extra = null)
     {
         var settings = new Dictionary<string, object>
         {
@@ -603,6 +750,36 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             {
                 settings[name] = value;
             }
+        }
+
+        return settings;
+    }
+
+    /// <summary>The operator's <see cref="QuerySettings"/> as the driver takes them; null for none.</summary>
+    private Dictionary<string, object>? OperatorSettings() =>
+        _querySettings.Count == 0 ? null : _querySettings.ToDictionary(s => s.Key, s => (object)s.Value, StringComparer.Ordinal);
+
+    /// <summary>
+    /// The settings a read sends: the operator's (<see cref="QuerySettings"/>), then the store's own for every read, then
+    /// <paramref name="extra"/>, the read's own; a later one wins where they name the same setting.
+    /// </summary>
+    private Dictionary<string, object> ReadSettings(IReadOnlyDictionary<string, object>? extra = null)
+    {
+        var own = StoreSettings(extra);
+        if (_querySettings.Count == 0)
+        {
+            return own;
+        }
+
+        var settings = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (var (name, value) in _querySettings)
+        {
+            settings[name] = value;
+        }
+
+        foreach (var (name, value) in own)
+        {
+            settings[name] = value;
         }
 
         return settings;

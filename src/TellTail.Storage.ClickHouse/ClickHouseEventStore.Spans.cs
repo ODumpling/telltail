@@ -415,15 +415,16 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
             return await ReadTraceSummariesAsync(Sql(null), parameters, settings, oldAnalyzer, cancellationToken);
         }
-        catch (ClickHouseServerException e) when (heavy && e.ErrorCode == MemoryLimitExceeded)
+        catch (ClickHouseServerException e) when (heavy && ServerErrorCode(e) == MemoryLimitExceeded && !OthersMemory(e.Message))
         {
             // Analysing the filter alone can take most of a GiB (HeavyTraceFilterSql), and the candidates are every trace
             // with a span in range, whose ids ClickHouse holds in memory: a server with less to give a query refuses it,
-            // which a 400 says rather than a server error.
+            // which a 400 says rather than a server error. Not the user's or the server's memory used up by other queries
+            // too: that passes on, a 503 busy at the query endpoints (QueryLimits).
             throw new QueryTooLargeException(
                 "The filter is too large for ClickHouse to run over this time range within the memory it gives one query. Shorten the filter or narrow the time range, then try again.");
         }
-        catch (ClickHouseServerException e) when (e.ErrorCode == SetSizeLimitExceeded)
+        catch (ClickHouseServerException e) when (ServerErrorCode(e) == SetSizeLimitExceeded)
         {
             // The candidate trace ids passed CandidateSetSetting (TraceSpillBytes): a bounded refusal, a 400, rather than
             // a set that grows with the traces in range.

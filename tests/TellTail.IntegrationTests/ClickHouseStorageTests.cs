@@ -379,6 +379,234 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     }
 
     [Fact]
+    public async Task Query_settings_go_with_reads_not_writes_and_the_stores_own_win()
+    {
+        var options = new ClickHouseOptions
+        {
+            ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")),
+            QuerySettings =
+            {
+                ["MAX_THREADS"] = "3", ["max_execution_time"] = "120", ["max_query_size"] = "1000", ["max_memory_usage"] = "3000000000",
+                ["SQL_TenantId"] = "acme", // a user-defined setting (this server's prefix), case kept
+                ["additional_table_filters"] = "{}", // empty: filters nothing, so the startup check lets it be
+            },
+        };
+        using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
+
+        // The memory cap spilling is sized against is read under them, and so are the threads: the spill thread cap
+        // (at least 4) is sent only where the user's max_threads is higher, so an operator's 3 stays in charge.
+        Assert.Equal(3_000_000_000, store.QueryMemoryLimit);
+        Assert.Equal(3, store.ServerThreads);
+        Assert.True(store.SpillThreadCap(512L * 1024 * 1024) > store.ServerThreads);
+        var sent = await store.ReadAsync(
+            "SELECT toString(getSetting('max_threads')), toString(getSetting('max_execution_time')), toString(getSetting('max_query_size')), toString(getSetting('SQL_TenantId'))", null,
+            async r =>
+            {
+                Assert.True(await r.ReadAsync(Ct));
+                return (r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3));
+            },
+            Ct);
+        Assert.Equal(("3", "120", ClickHouseEventStore.MaxReadQuerySize.ToString(CultureInfo.InvariantCulture), "acme"), sent);
+
+        // As the requests carry them: on a search, not on an insert.
+        var requests = new List<(string Path, string Query)>();
+        using var hooked = ClickHouseEventStore.Connect(options.ConnectionString + ";Compression=false", request =>
+        {
+            lock (requests)
+            {
+                requests.Add((request.RequestUri!.AbsolutePath, request.RequestUri.Query));
+            }
+        });
+        hooked.QuerySettings = options.QuerySettings;
+        await hooked.AppendAsync([Event(DateTimeOffset.UtcNow)], Ct);
+        var inserts = requests.Count;
+        Assert.Single(await hooked.SearchAsync(new EventSearch(), Ct));
+        Assert.All(requests.Take(inserts), r => Assert.DoesNotContain("max_threads", r.Query, StringComparison.Ordinal));
+        Assert.Contains(requests.Skip(inserts), r => r.Query.Contains("max_threads=3", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void The_query_settings_reach_the_store()
+    {
+        var store = fixture.Server(out _, new Dictionary<string, string>
+        {
+            ["Storage:ClickHouse:QuerySettings:max_threads"] = "2",
+            ["Storage:ClickHouse:QuerySettings:priority"] = "5",
+        }).Services.GetRequiredService<ClickHouseEventStore>();
+
+        Assert.Equal([("max_threads", "2"), ("priority", "5")], store.QuerySettings.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => (s.Key, s.Value)));
+    }
+
+    [Fact]
+    public async Task A_read_stopped_at_the_operators_execution_time_is_a_query_timeout_and_one_past_its_memory_cap_too_large()
+    {
+        var options = new ClickHouseOptions
+        {
+            ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")),
+            QuerySettings = { ["max_execution_time"] = "1", ["max_memory_usage"] = "20000000" },
+        };
+        using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
+        static async Task<int> Drain(System.Data.Common.DbDataReader reader)
+        {
+            while (await reader.ReadAsync(Ct))
+            {
+            }
+
+            return 0;
+        }
+
+        // max_execution_time: as Query:Timeout (503 query_timeout), saying how long it was, whether ClickHouse stops it
+        // before any rows (the driver has its code) or after some were sent (the code is only in the message).
+        foreach (var sql in new[]
+        {
+            "SELECT sum(sleepEachRow(0.5)) FROM numbers(20) SETTINGS max_block_size = 1",
+            "SELECT sleepEachRow(0.5) FROM numbers(20) SETTINGS max_block_size = 1",
+        })
+        {
+            var timedOut = await Assert.ThrowsAsync<QueryTimeoutException>(() => store.ReadAsync(sql, null, Drain, Ct));
+            Assert.Equal(TimeSpan.FromSeconds(1), timedOut.Timeout);
+            Assert.Equal(TimeSpan.FromSeconds(1), store.QueryExecutionTimeLimit);
+            Assert.Equal(159, ClickHouseEventStore.ServerErrorCode(Assert.IsType<ClickHouseServerException>(timedOut.InnerException)));
+        }
+
+        // max_memory_usage: the store passes it on (its spill retries look for it), the query endpoints answer it as too large.
+        var memory = await Assert.ThrowsAsync<ClickHouseServerException>(
+            () => store.ReadAsync("SELECT groupArray(number) FROM numbers(10000000)", null, Drain, Ct));
+        Assert.Equal(241, ClickHouseEventStore.ServerErrorCode(memory));
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(), services => services.ReadEventsWith(_ => new Refusing(memory)));
+        var refused = await server.CreateAuthenticatedClient().GetAsync("/api/events", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        var problem = await refused.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal((QueryLimits.RangeCode, "Query too large"), (problem.GetProperty("code").GetString(), problem.GetProperty("title").GetString()));
+        Assert.DoesNotContain("groupArray", problem.GetProperty("detail").GetString(), StringComparison.Ordinal);
+
+        // The user's memory (other queries' too) used up: busy, try again, not too large.
+        var userOptions = new ClickHouseOptions
+        {
+            ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")),
+            QuerySettings = { ["max_memory_usage_for_user"] = "20000000" },
+        };
+        using var userStore = await ClickHouseEventStore.OpenAsync(userOptions, Ct);
+        var userMemory = await Assert.ThrowsAsync<ClickHouseServerException>(
+            () => userStore.ReadAsync("SELECT groupArray(number) FROM numbers(10000000)", null, Drain, Ct));
+        Assert.Equal(241, ClickHouseEventStore.ServerErrorCode(userMemory));
+        await using var busyServer = TellTailFactory.With(new Dictionary<string, string>(), services => services.ReadEventsWith(_ => new Refusing(userMemory)));
+        var busy = await busyServer.CreateAuthenticatedClient().GetAsync("/api/events", Ct);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, busy.StatusCode);
+        Assert.Equal(QueryLimits.BusyCode, (await busy.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("code").GetString());
+        Assert.Equal(TimeSpan.FromSeconds(5), busy.Headers.RetryAfter?.Delta);
+    }
+
+    private sealed class Refusing(Exception failure) : IEventQuery
+    {
+        public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+            Task.FromException<IReadOnlyList<LogEvent>>(failure);
+
+        public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default) =>
+            Task.FromException<AggregateResult>(failure);
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            Task.FromException<PropertyCatalog>(failure);
+    }
+
+    [Fact]
+    public async Task A_profile_in_the_query_settings_doesnt_undo_the_explicit_ones()
+    {
+        var database = "q" + Guid.NewGuid().ToString("N");
+        var profile = "p370_" + Guid.NewGuid().ToString("N")[..8];
+        using (var admin = new ClickHouseClient(fixture.ConnectionString("default")))
+        {
+            await admin.ExecuteNonQueryAsync($"CREATE SETTINGS PROFILE {profile} SETTINGS max_threads = 7, max_execution_time = 99", null, null, Ct);
+        }
+
+        // In configuration's order: the explicit setting sorts before the profile.
+        var options = new ClickHouseOptions { ConnectionString = fixture.ConnectionString(database), QuerySettings = { ["max_threads"] = "2", ["profile"] = profile } };
+        using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
+        var sent = await store.ReadAsync(
+            "SELECT toString(getSetting('max_threads')), toString(getSetting('max_execution_time'))", null,
+            async r =>
+            {
+                Assert.True(await r.ReadAsync(Ct));
+                return (r.GetString(0), r.GetString(1));
+            },
+            Ct);
+
+        Assert.Equal(("2", "99"), sent);
+        Assert.Equal(TimeSpan.FromSeconds(99), store.QueryExecutionTimeLimit);
+
+        // A profile that makes reads stop short without an error fails the store, as naming the setting outright does.
+        var cutting = "p370_" + Guid.NewGuid().ToString("N")[..8];
+        using (var admin = new ClickHouseClient(fixture.ConnectionString("default")))
+        {
+            await admin.ExecuteNonQueryAsync($"CREATE SETTINGS PROFILE {cutting} SETTINGS group_by_overflow_mode = 'any', additional_result_filter = '1 = 1'", null, null, Ct);
+        }
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => ClickHouseEventStore.OpenAsync(
+            new ClickHouseOptions { ConnectionString = fixture.ConnectionString(database), QuerySettings = { ["profile"] = cutting } }, Ct));
+        Assert.Contains("group_by_overflow_mode=any", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("additional_result_filter=", refused.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_memory_cap_too_low_for_any_read_names_itself_as_the_store_opens()
+    {
+        var options = new ClickHouseOptions
+        {
+            ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")),
+            // Every allocation tracked, so the tiny read the check makes reaches the cap.
+            QuerySettings = { ["max_memory_usage"] = "1", ["max_untracked_memory"] = "0", ["max_threads"] = "2" },
+        };
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ClickHouseEventStore.OpenAsync(options, Ct));
+
+        Assert.Contains("may be too low (max_memory_usage)", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(241, ClickHouseEventStore.ServerErrorCode(Assert.IsType<ClickHouseServerException>(failure.InnerException)));
+    }
+
+    [Fact]
+    public void Query_settings_that_cut_results_short_or_are_not_names_are_refused()
+    {
+        var options = new ClickHouseOptions
+        {
+            ConnectionString = "Host=localhost",
+            QuerySettings =
+            {
+                ["max_threads"] = "4", ["timeout_overflow_mode"] = "Break", ["group_by_overflow_mode"] = "any", ["read_overflow_mode"] = "throw",
+                ["LIMIT"] = "100", ["max threads"] = "4", ["timeout_overflow_mode_leaf"] = "break", ["additional_result_filter"] = "level != 'Debug'",
+                ["additional_table_filters"] = "{}", ["DATABASE"] = "other", ["param_from"] = "1", ["quota_key"] = "acme", ["stacktrace"] = "1",
+            },
+        };
+
+        var problems = options.Validate().ToList();
+
+        Assert.Contains(problems, p => p.Contains("timeout_overflow_mode=Break", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains("group_by_overflow_mode=any", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains(": limit would cut", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains("timeout_overflow_mode_leaf=break", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains("additional_result_filter would leave rows out", StringComparison.Ordinal));
+        Assert.DoesNotContain(problems, p => p.Contains("additional_table_filters", StringComparison.Ordinal));
+        Assert.DoesNotContain(problems, p => p.Contains("read_overflow_mode", StringComparison.Ordinal) || p.Contains("max_threads", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains("'max threads'", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains(": database is a parameter of ClickHouse's HTTP interface", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains(": param_from is a parameter", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains(": stacktrace is a parameter", StringComparison.Ordinal));
+        Assert.DoesNotContain(problems, p => p.Contains("quota_key", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("no_such_setting_370", "1", "no_such_setting_370")]
+    [InlineData("profile", "no_such_profile_370", "no_such_profile_370")]
+    public async Task A_query_setting_clickhouse_refuses_fails_the_store_as_it_opens(string name, string value, string named)
+    {
+        var options = new ClickHouseOptions { ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")), QuerySettings = { [name] = value } };
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ClickHouseEventStore.OpenAsync(options, Ct));
+
+        Assert.StartsWith("ClickHouse refused Storage:ClickHouse:QuerySettings", failure.Message, StringComparison.Ordinal);
+        Assert.Contains(named, failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_retention_pass_restarts_ttl_merges_a_crash_left_stopped()
     {
         // Stores without a server, whose startup retention pass would change the TTL.

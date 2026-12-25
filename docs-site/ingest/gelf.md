@@ -161,7 +161,7 @@ curl -X POST https://telltail.example.com/ingest/gelf \
 | `401` / `403` | No key, or a key without ingest permission (while `Ingest:RequireApiKey` is `true`) |
 | `413` | Larger than `Ingest:Gelf:HttpMaxMessageSize` (1 MiB), decompressed |
 | `415` | Another `Content-Encoding` |
-| `429` / `503` | The ingest queue is full, or the server is stopping ([back-pressure](/ingest/#delivery-and-back-pressure)) |
+| `429` / `503` | The ingest queue is full or an ingest rate limit is used up, or the server is stopping ([back-pressure](/ingest/#delivery-and-back-pressure)) |
 
 ## Limits and delivery
 

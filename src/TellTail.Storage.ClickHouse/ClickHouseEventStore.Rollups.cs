@@ -559,7 +559,8 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     private const string VersionNow = "toUInt64(intDiv(toUnixTimestamp64Nano(now64(9)), 100)) + toUInt64(621355968000000000)";
 
     // A statement that writes, under a query id of its own: killed on the server when cancelled (or failing on the
-    // client), as reads are (ReadAsync), with the read settings (an INSERT ... SELECT reads a query's worth of SQL).
+    // client), as reads are (ReadAsync), with the store's read settings (an INSERT ... SELECT reads a query's worth of SQL),
+    // not the operator's QuerySettings, which are for reads only.
     private async Task WriteAsync(string sql, ClickHouseParameterCollection parameters, CancellationToken cancellationToken)
     {
         var id = Guid.NewGuid().ToString();
@@ -574,7 +575,7 @@ public sealed partial class ClickHouseEventStore : IRollupStore
 
         using var registration = cancellationToken.Register(Kill);
         ClickHouseHttp.ReadBodiesWith(cancellationToken);
-        var custom = ReadSettings();
+        var custom = StoreSettings();
         var (text, sent) = WithinFieldLimit(sql, parameters, ParameterBudget(_client.Settings, custom));
         try
         {

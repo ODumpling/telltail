@@ -219,9 +219,10 @@ public static class RateChangeEndpoints
     private static async Task<IResult> Analyze(
         IEventQuery events, DateTimeOffset? from, DateTimeOffset? to, DateTimeOffset? baselineFrom, DateTimeOffset? baselineTo,
         string? filter, string? signals, int? limit, SignalService signalService, RateChangeGate gate, RequestAccessScope access,
-        IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
+        IOptions<QueryLimitOptions> limits, TimeProvider time, HttpContext http, CancellationToken cancellationToken)
     {
-        var started = Stopwatch.GetTimestamp();
+        // From when the request's Query:Timeout started, before any wait for a Query:MaxConcurrent turn.
+        var started = QueryLimits.Started(http);
         if (from is not { } fromAt || to is not { } toAt)
         {
             return Invalid("from", "Give the spike window's from and to.");
