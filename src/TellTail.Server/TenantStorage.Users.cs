@@ -33,6 +33,7 @@ internal sealed partial class TenantStorage
     // ClickHouse's errors: ACCESS_DENIED, UNKNOWN_USER, WRONG_PASSWORD, AUTHENTICATION_FAILED.
     private const int AccessDenied = 497;
     private static readonly int[] BadCredentials = [192, 193, 516];
+    private const int UnknownUser = 192;
 
     /// <summary>The system tables a tenant's ClickHouse store reads (ClickHouseEventStore): granted, should the server require it.</summary>
     internal static readonly string[] ClickHouseSystemTables = ["tables", "parts", "mutations", "settings", "server_settings"];
@@ -296,6 +297,15 @@ internal sealed partial class TenantStorage
                 await server.ExecuteNonQueryAsync(
                     $"CREATE ROW POLICY IF NOT EXISTS {user.Name} ON system.processes AS RESTRICTIVE FOR SELECT USING user = currentUser() TO {user.Name}", null, null, cancellationToken);
                 await server.ExecuteNonQueryAsync($"GRANT SELECT(query_id, user, query) ON system.processes TO {user.Name}", null, null, cancellationToken);
+
+                // A node that found the setting off just now may have dropped the policy before the grant: then no grant either,
+                // as without a policy on the table it shows every query. The next start probes again.
+                if (!await ClickHouseHasAsync(
+                    server, "SELECT count() FROM system.row_policies WHERE short_name = {name:String} AND database = 'system' AND table = 'processes'", tenant, cancellationToken))
+                {
+                    await server.ExecuteNonQueryAsync($"REVOKE SELECT ON system.processes FROM {user.Name}", null, null, cancellationToken);
+                    _rowPoliciesLeaveOthers = null;
+                }
             }
             else
             {
@@ -305,7 +315,14 @@ internal sealed partial class TenantStorage
                 foreach (var name in await ClickHouseNamesAsync(
                     server, $"SELECT DISTINCT user_name FROM system.grants WHERE database = 'system' AND table = 'processes' AND match(user_name, '{TenantUserPattern}')", cancellationToken))
                 {
-                    await server.ExecuteNonQueryAsync($"REVOKE SELECT ON system.processes FROM {QuoteClickHouse(name)}", null, null, cancellationToken);
+                    try
+                    {
+                        await server.ExecuteNonQueryAsync($"REVOKE SELECT ON system.processes FROM {QuoteClickHouse(name)}", null, null, cancellationToken);
+                    }
+                    catch (ClickHouseServerException ex) when (ex.ErrorCode == UnknownUser)
+                    {
+                        // Its tenant was deleted meanwhile, on another node.
+                    }
                 }
 
                 foreach (var name in await ClickHouseNamesAsync(
