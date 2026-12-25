@@ -249,6 +249,8 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         Assert.Equal([AuditOutcome.Success, AuditOutcome.Failure, AuditOutcome.Failure, AuditOutcome.Success], details.Select(d => d.Outcome));
         Assert.Equal("events → ClickHouse: there already; its databases handed to its users", details[0].Details);
         Assert.Contains("isn't there, or isn't marked as its own", details[1].Details, StringComparison.Ordinal);
+        Assert.Contains("couldn't be deleted", details[1].Details, StringComparison.Ordinal);
+        Assert.Contains("And its database users couldn't be made", details[1].Details, StringComparison.Ordinal);
         Assert.Contains("Secret must be set", details[2].Details, StringComparison.Ordinal);
         Assert.All(details.Skip(1).Take(2), d => Assert.Contains("; left to do: ", d.Details, StringComparison.Ordinal));
 
