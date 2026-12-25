@@ -27,13 +27,13 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : Clic
 
     protected override (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling => (false, true);
 
-    // 3 runs on 16 cores (#350): operations 0.460 to 0.462, map 0.543 to 0.568, long root names 0.432 to 0.436; trace
-    // search 0.793 to 0.811, reported.
+    // 3 runs on 16 cores and 2 on 4 (#350): operations 0.460 to 0.465, map 0.543 to 0.639 (0.62 to 0.64 on 4), long
+    // root names 0.432 to 0.449; trace search 0.664 to 0.811, reported.
     protected override IReadOnlyDictionary<string, double> ThreadCapPeaks { get; } = new Dictionary<string, double>
     {
-        ["service operations"] = 0.53,
-        ["service map"] = 0.65,
-        ["trace search, long root names"] = 0.50,
+        ["service operations"] = 0.54,
+        ["service map"] = 0.74,
+        ["trace search, long root names"] = 0.52,
     };
 }
 
@@ -48,11 +48,11 @@ public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend f
 
     protected override (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling => (true, false);
 
-    // 3 runs on 16 cores (#350): operations 0.517 to 0.532; map 0.475 to 0.800, trace search 0.823 to 0.879 and long
-    // root names 1.000 (one sort stream either way), reported.
+    // 3 runs on 16 cores and 2 on 4 (#350): operations 0.511 to 0.532; map 0.439 to 0.800 (0.44 on 4), trace search
+    // 0.823 to 0.879 and long root names 1.000 (one sort stream either way), reported.
     protected override IReadOnlyDictionary<string, double> ThreadCapPeaks { get; } = new Dictionary<string, double>
     {
-        ["service operations"] = 0.61,
+        ["service operations"] = 0.62,
     };
 }
 
@@ -111,9 +111,9 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     /// <summary>
     /// The reads whose peak on a server of 16 cores, spilling at 32 MiB, the thread cap must lower on this release (#350),
     /// each with the most its peak with the cap (4 threads) may be as a share of its peak without it (16): the worst of 3
-    /// runs on a 16-core machine × 1.15, where that is no more than 0.8. Those reads must also write at most half the sort
-    /// files. A read missing here (its worst run × 1.15 over 0.8) is reported, and the cap must only not raise its peak
-    /// (by a tenth) or its files. Which claims gate is this pin alone, never a run's measurement; durations are reported.
+    /// runs on a 16-core machine and 2 with the server on 4 of its cores (as on CI) × 1.15, rounded up, where that is no
+    /// more than 0.8. Those reads must also write at most half the sort files. A read missing here (its worst run × 1.15
+    /// over 0.8) is reported, and the cap must only not raise its peak (by a tenth) or its files. Which claims gate is this pin alone, never a run's measurement; durations are reported.
     /// </summary>
     protected abstract IReadOnlyDictionary<string, double> ThreadCapPeaks { get; }
 
@@ -784,9 +784,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         ClickHouseQueryLog.Note($"ClickHouse {query}, peak memory on {LargeServerThreads} threads with the cap and without it, at a {SpillBytes / (1024 * 1024)} MiB limit",
             $"{capped.Spill} | {uncapped.Spill} | memory {Ratio(capped.Spill.MemoryBytes, uncapped.Spill.MemoryBytes)}, duration {Ratio(capped.Spill.DurationMs, uncapped.Spill.DurationMs)}");
         Assert.Equal(free.Result, uncapped.Result);
-        // query_log lists only the settings changed from the server's own: a server of 16 cores runs on 16 by default.
-        Assert.Equal(ClickHouseEventStore.MinSpillThreads, capped.Spill.Threads);
-        Assert.True(uncapped.Spill.Threads is LargeServerThreads or 0, uncapped.Spill.ToString());
+        Assert.Equal((ClickHouseEventStore.MinSpillThreads, LargeServerThreads), (capped.Spill.Threads, uncapped.Spill.Threads));
         var peaks = $"with the cap: {capped.Spill}; without: {uncapped.Spill}";
         if (ThreadCapPeaks.TryGetValue(query, out var share))
         {

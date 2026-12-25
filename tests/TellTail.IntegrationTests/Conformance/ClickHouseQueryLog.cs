@@ -193,7 +193,7 @@ internal static class ClickHouseQueryLog
     /// (<c>prefer_external_sort_block_bytes</c>, 0 for the default), the parts it wrote to disk, its peak memory
     /// (<c>memory_usage</c>), its duration, its aggregation's byte limit (0 if none), and the key count and byte threshold at
     /// which its aggregation becomes two-level (<c>group_by_two_level_threshold</c> and <c>_bytes</c>, 0 if not set: the
-    /// key batches, #321), and the threads it was sent (<c>max_threads</c>, 0 if not set: the cap on a read that spills, #350).
+    /// key batches, #321), and the threads it ran on (<c>max_threads</c>, as sent or the server's own: the cap on a read that spills, #350).
     /// </summary>
     public readonly record struct Spill(long SortBytes, double? SortRatio, long SortBlockBytes, long AggregationParts, long SortParts, long MemoryBytes, long DurationMs, long GroupByBytes, long AggregationKeys, long AggregationKeyBytes, long Threads)
     {
@@ -246,7 +246,9 @@ internal static class ClickHouseQueryLog
                        ProfileEvents['ExternalAggregationWritePart'], ProfileEvents['ExternalSortWritePart'], memory_usage,
                        query_duration_ms, toInt64OrZero(Settings['max_bytes_before_external_group_by']),
                        toInt64OrZero(Settings['group_by_two_level_threshold']), toInt64OrZero(Settings['group_by_two_level_threshold_bytes']),
-                       toInt64OrZero(Settings['max_threads'])
+                       -- The same for max_threads: one the query sent at the server's own (auto(N), its cores) isn't listed.
+                       if(mapContains(Settings, 'max_threads'), toInt64OrZero(Settings['max_threads']),
+                          (SELECT any(toInt64OrZero(extract(value, '[0-9]+'))) FROM system.settings WHERE name = 'max_threads'))
                 FROM system.query_log
                 WHERE type = 'QueryFinish' AND current_database = currentDatabase()
                   AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
