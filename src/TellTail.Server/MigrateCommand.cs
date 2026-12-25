@@ -392,15 +392,28 @@ public static class MigrateCommand
         {
             // Left by an earlier run. Its database made first, then the file (PrepareClickHouseAsync, then OpenAsync): what it
             // copied is there only while that database is, on the server the file names. Checked before anything is made.
-            var state = EventMigrationState.Read(stores.DataPath);
+            EventMigrationState? state;
+            try
+            {
+                state = EventMigrationState.Read(stores.DataPath);
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                return new(
+                    $"{EventMigrationState.PathIn(stores.DataPath)}, left by an earlier run, can't be read. To start its move over, drop its ClickHouse database "
+                    + $"{stores.Tenant.DatabaseName}, if it is there, and delete that file, then run this again.",
+                    Final: true);
+            }
+
             if (state is not null)
             {
                 if (!ClickHouseMigration.SameTarget(state.ConnectionString, stores.ClickHouse!))
                 {
+                    var began = ServerOf(state.ConnectionString);
                     return new(
-                        $"An earlier run moved its events to another ClickHouse database than the server's settings name now ({EventMigrationState.FileName} in its folder). "
-                        + "Set Storage:ClickHouse:ConnectionString back to the server it began on and run this again; or, to start over, drop its database there and "
-                        + "delete that file.",
+                        $"An earlier run moved its events to another ClickHouse server ({began}; {EventMigrationState.FileName} in its folder) than the server's settings "
+                        + $"name now. Set Storage:ClickHouse:ConnectionString back to {began} and run this again; or, to start over, drop its database "
+                        + $"{stores.Tenant.DatabaseName} there and delete that file.",
                         Final: true);
                 }
 
@@ -408,7 +421,8 @@ public static class MigrateCommand
                 {
                     return new(
                         $"An earlier run copied its events to the ClickHouse database {stores.Tenant.DatabaseName} ({EventMigrationState.FileName} in its folder), "
-                        + "and that database isn't there any more, or isn't marked as its own. To copy them again, delete that file, then run this again.",
+                        + "and that database isn't there any more, or isn't marked as its own. To copy them again, delete that file (and drop that database, if it "
+                        + "is still there), then run this again.",
                         Final: true);
                 }
 
@@ -465,6 +479,20 @@ public static class MigrateCommand
                 $"  Its embedded data ({DuckDbEventStore.FileName}, segments/ in {stores.DataPath}) is kept as it was and no longer read or written: "
                 + "delete it when you no longer need it.");
             return null;
+        }
+    }
+
+    /// <summary>Host and port of a ClickHouse connection string, which say nothing secret.</summary>
+    private static string ServerOf(string? connection)
+    {
+        try
+        {
+            var settings = new ClickHouseClientSettings(connection ?? "");
+            return $"{settings.Host}:{settings.Port}";
+        }
+        catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException or KeyNotFoundException)
+        {
+            return "the server it began on";
         }
     }
 
@@ -858,7 +886,8 @@ public static class MigrateCommand
             await error.WriteLineAsync($"{e.Summary} " + (tenantStore is null ? e.Recovery
                 : e.Retryable ? "Run the same command again: the check copies rows ClickHouse lacks."
                 : "Rows stored twice or differently in ClickHouse aren't fixed by a retry. Either way, drop its ClickHouse database and delete "
-                  + $"{EventMigrationState.FileName} in its folder first; then run this again to start its move over, or run it with Storage:Provider=Embedded to keep it there."));
+                  + $"{EventMigrationState.FileName} in its folder first; then run this again to start its move over, or run the server with Storage:Provider=Embedded "
+                  + "(and Metadata:Provider where its metadata is now) to keep it there."));
             return 1;
         }
         catch (EventMigrationException e)
