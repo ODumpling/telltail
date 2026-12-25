@@ -1178,6 +1178,13 @@ public static partial class TqlParser
 
             RequireNoElement(argument);
 
+            // A column named by its text is looked up, not written: it is a column of the rows or no name, and its
+            // argument's type is what it was where it was written (a later field of the name may be of another).
+            if (_naming)
+            {
+                return argument;
+            }
+
             if (function is AggregateFunction.Count or AggregateFunction.CountDistinct)
             {
                 return argument is Property ? argument : RequireKeyType(argument, name);

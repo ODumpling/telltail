@@ -124,6 +124,10 @@ public sealed class PipelineTests
         "| stats sum(Bytes) by @Service | eval Bytes = 1 | stats count(*) by sum(Bytes), Bytes | where sum(Bytes) > 0",
         "sum(Bytes) reads differently here than where its column was written")]
     [InlineData(
+        "| stats sum(Bytes) by @Service | eval Bytes = @Service | stats count(*) by sum(Bytes) | stats count(*) by sum(Bytes)",
+        "sum(Bytes) reads differently here than where its column was written")]
+    [InlineData("| stats count(*) by @Service | where sum(@Service) > 1", "sum(@Service) isn't a column of the rows stats gives")]
+    [InlineData(
         "| stats sum(Bytes) as Bytes by @Service | stats count(*) by Bytes | stats count(*) by max(Bytes)",
         "max(Bytes) isn't a column of the rows stats gives")]
     [InlineData("| stats last(@Message) by @Service | stats count(*) by last(@Message) | stats last(count(*))", "first() and last() take events in time order; the rows of stats have none.")]
