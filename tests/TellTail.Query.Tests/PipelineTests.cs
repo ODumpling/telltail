@@ -64,6 +64,8 @@ public sealed class PipelineTests
         "| stats count(Status) by Status | eval Status = Status | fields Status as Status, count(Status) | stats count(*) by count(Status) | where count(Status) > 0",
         "| stats count(Status) by Status | eval Status = Status | fields Status as Status, count(Status) | stats count(*) by count(Status) | where (count(Status) > 0)")]
     [InlineData("| eval Status = 1 | eval Status = Status | stats sum(Status) by Status | stats count(*) by Status, sum(Status) | stats max(sum(Status))", "| eval Status = 1 | eval Status = Status | stats sum(Status) by Status | stats count(*) by Status, sum(Status) | stats max(sum(Status))")]
+    [InlineData("| stats count(*) by time(1h) | stats count(time(1h)) by (time(1h)) | stats count(*) by count(time(1h)) | where count(time(1h)) > 0", "| stats count(*) by time(1h) | stats count(time(1h)) by (time(1h)) | stats count(*) by count(time(1h)) | where (count(time(1h)) > 0)")]
+    [InlineData("| eval Bytes = 1 | eval Bytes = Bytes | stats sum(Bytes) by Bytes | stats count(*) by sum(Bytes) | where sum(Bytes) > 0", "| eval Bytes = 1 | eval Bytes = Bytes | stats sum(Bytes) by Bytes | stats count(*) by sum(Bytes) | where (sum(Bytes) > 0)")]
     public void Prints_back_as_it_parses(string tql, string canonical)
     {
         Assert.True(TqlParser.IsPipeline(tql));

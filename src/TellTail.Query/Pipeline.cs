@@ -170,7 +170,11 @@ public sealed record StatsStage(
 
     public override string ToString() =>
         "stats " + string.Join(", ", Aggregates.Select((a, i) => Named(a.ToString(), AggregateNames[i])))
-        + (Keys.Count == 0 ? "" : " by " + string.Join(", ", Keys.Select((k, i) => Named(k.ToString()!, KeyNames[i]))));
+        + (Keys.Count == 0 ? "" : " by " + string.Join(", ", Keys.Select((k, i) => Named(KeyText(k), KeyNames[i]))));
+
+    // A key of the time column before, named by its text, keeps its parentheses: by time(1h) buckets that column again.
+    private static string KeyText(GroupKey key) =>
+        key is PropertyGroup && key.ToString() is { } text && text.StartsWith("time(", StringComparison.Ordinal) ? $"({text})" : key.ToString()!;
 
     internal static string Named(string text, string? name) => name is null ? text : $"{text} as {TqlNames.Name(name)}";
 }
