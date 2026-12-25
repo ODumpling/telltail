@@ -37,6 +37,11 @@ internal sealed partial class TenantStorage
     /// <summary>The system tables a tenant's ClickHouse store reads (ClickHouseEventStore): granted, should the server require it.</summary>
     internal static readonly string[] ClickHouseSystemTables = ["tables", "parts", "mutations", "settings", "server_settings"];
 
+    // How long a probe of the ClickHouse server's users_without_row_policies_can_read_rows is taken as known, in ms.
+    private const long RowPolicyProbeLifetime = 5 * 60 * 1000;
+
+    private (bool LeaveOthers, long At)? _rowPoliciesLeaveOthers;
+
     /// <summary>The tenant's user on a database server: <paramref name="purpose"/> is the server's kind, so each has its own password.</summary>
     private DatabaseUser UserOf(Tenant tenant, string purpose)
     {
@@ -288,26 +293,54 @@ internal sealed partial class TenantStorage
             }
             else
             {
-                await server.ExecuteNonQueryAsync($"DROP ROW POLICY IF EXISTS {user.Name} ON system.processes", null, null, cancellationToken);
+                // Policies made while it was on hide everyone's queries now: all tenants' go, not only this one's.
+                foreach (var name in await ClickHouseNamesAsync(
+                    server, "SELECT short_name FROM system.row_policies WHERE database = 'system' AND table = 'processes' AND startsWith(short_name, 'telltail_')", cancellationToken))
+                {
+                    await server.ExecuteNonQueryAsync($"DROP ROW POLICY IF EXISTS {QuoteClickHouse(name)} ON system.processes", null, null, cancellationToken);
+                }
+
                 await server.ExecuteNonQueryAsync($"REVOKE SELECT ON system.processes FROM {user.Name}", null, null, cancellationToken);
             }
         }
 
         // The server doesn't show the setting: a policy for the tenant's user on a one-row table of the tenant's tells, by whether
-        // the server's user still reads the row. A table of its own for each call, as nodes may race.
+        // the server's user still reads the row. A table of its own for each call, as nodes may race; made as the marker table
+        // is (an engine the server's user may use, rows on every replica); the WHERE keeps count() from reading part metadata
+        // past the policy. Known for a few minutes: nodes start many tenants at once, and the setting changes only with a restart.
         async Task<bool> RowPoliciesLeaveOthersAsync()
         {
+            if (_rowPoliciesLeaveOthers is { } known && Environment.TickCount64 - known.At < RowPolicyProbeLifetime)
+            {
+                return known.LeaveOthers;
+            }
+
             var probe = $"{database}.telltail_row_policy_probe_{Guid.NewGuid():N}";
             try
             {
-                await server.ExecuteNonQueryAsync($"CREATE TABLE {probe} (x UInt8) ENGINE = Memory AS SELECT 1", null, null, cancellationToken);
+                await server.ExecuteNonQueryAsync($"CREATE TABLE {probe} (x UInt8) ENGINE = MergeTree ORDER BY tuple()", null, null, cancellationToken);
+                await server.ExecuteNonQueryAsync($"INSERT INTO {probe} VALUES (1)", null, null, cancellationToken);
                 await server.ExecuteNonQueryAsync($"CREATE ROW POLICY {user.Name} ON {probe} AS RESTRICTIVE FOR SELECT USING 1 TO {user.Name}", null, null, cancellationToken);
-                return await CountAsync(server, $"SELECT count() FROM {probe}", new(), cancellationToken) > 0;
+                var leaveOthers = await CountAsync(server, $"SELECT count() FROM {probe} WHERE x = 1", new(), cancellationToken) > 0;
+                _rowPoliciesLeaveOthers = (leaveOthers, Environment.TickCount64);
+                return leaveOthers;
             }
             finally
             {
-                await server.ExecuteNonQueryAsync($"DROP ROW POLICY IF EXISTS {user.Name} ON {probe}", null, null, CancellationToken.None);
-                await server.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {probe}", null, null, CancellationToken.None);
+                // Best effort, keeping the probe's own error: a policy left over goes with the user, a table with the database.
+                await DropProbeAsync($"DROP ROW POLICY IF EXISTS {user.Name} ON {probe}");
+                await DropProbeAsync($"DROP TABLE IF EXISTS {probe}");
+            }
+        }
+
+        async Task DropProbeAsync(string sql)
+        {
+            try
+            {
+                await server.ExecuteNonQueryAsync(sql, null, null, CancellationToken.None);
+            }
+            catch (Exception ex) when (ex is ClickHouseServerException or HttpRequestException or TaskCanceledException)
+            {
             }
         }
 
@@ -351,11 +384,24 @@ internal sealed partial class TenantStorage
     {
         using var server = ClickHouseServer();
 
-        // The policy first, and also without its user (dropped by hand, say). A server's user that may not see users or
-        // policies can't have made any (nor drop one): then there are none of its making.
-        if (await ClickHouseHasAsync(server, "SELECT count() FROM system.row_policies WHERE short_name = {name:String} AND table = 'processes'", tenant, cancellationToken))
+        // The policies first, and also without their user (dropped by hand, say): on system.processes, and any a probe left. A
+        // server's user that may not see users or policies can't have made any (nor drop one): then there are none of its making.
+        var policies = new ClickHouseParameterCollection();
+        policies.AddParameter("name", tenant.DatabaseName);
+        IReadOnlyList<(string Database, string Table)> tables;
+        try
         {
-            await DropAsync($"DROP ROW POLICY IF EXISTS {tenant.DatabaseName} ON system.processes");
+            tables = await ClickHouseRowsAsync(
+                server, "SELECT database, table FROM system.row_policies WHERE short_name = {name:String}", policies, r => (r.GetString(0), r.GetString(1)), cancellationToken);
+        }
+        catch (ClickHouseServerException ex) when (ex.ErrorCode == AccessDenied)
+        {
+            tables = [];
+        }
+
+        foreach (var (database, table) in tables)
+        {
+            await DropAsync($"DROP ROW POLICY IF EXISTS {tenant.DatabaseName} ON {QuoteClickHouse(database)}.{QuoteClickHouse(table)}");
         }
 
         if (await ClickHouseHasAsync(server, "SELECT count() FROM system.users WHERE name = {name:String}", tenant, cancellationToken))
@@ -376,6 +422,22 @@ internal sealed partial class TenantStorage
                     ex);
             }
         }
+    }
+
+    private static async Task<IReadOnlyList<string>> ClickHouseNamesAsync(ClickHouseClient server, string sql, CancellationToken cancellationToken) =>
+        await ClickHouseRowsAsync(server, sql, new(), r => r.GetString(0), cancellationToken);
+
+    private static async Task<IReadOnlyList<T>> ClickHouseRowsAsync<T>(
+        ClickHouseClient server, string sql, ClickHouseParameterCollection parameters, Func<System.Data.Common.DbDataReader, T> row, CancellationToken cancellationToken)
+    {
+        var rows = new List<T>();
+        using var reader = await server.ExecuteReaderAsync(sql, parameters, null, cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rows.Add(row(reader));
+        }
+
+        return rows;
     }
 
     /// <summary>Whether the query, given the tenant's user's name, counts any; false when the server's user may not look.</summary>

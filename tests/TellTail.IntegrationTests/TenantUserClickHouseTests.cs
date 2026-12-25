@@ -77,6 +77,31 @@ public sealed class StrictTenantUserClickHouseTests(StrictTenantUserClickHouseBa
     public Task Other_users_still_see_a_tenants_queries_running() => TenantQueries.OthersSeeAsync(backend);
 
     [Fact]
+    public async Task Policies_made_while_the_setting_was_on_are_dropped_as_a_tenant_starts()
+    {
+        using var server = backend.Client("default");
+        var leftover = $"telltail_leftover_{Guid.NewGuid():N}"[..30];
+        await server.ExecuteNonQueryAsync($"CREATE USER {leftover} IDENTIFIED WITH no_password", null, null, Ct);
+        try
+        {
+            await server.ExecuteNonQueryAsync(
+                $"CREATE ROW POLICY {leftover} ON system.processes AS RESTRICTIVE FOR SELECT USING user = currentUser() TO {leftover}", null, null, Ct);
+            // Hidden from the server's user now: even the query that counts them.
+            Assert.Equal(0L, await TenantQueries.CountAsync(server, "SELECT count() FROM system.processes"));
+
+            backend.NewTenantStore();
+
+            Assert.Equal(0L, await TenantQueries.CountAsync(server, $"SELECT count() FROM system.row_policies WHERE short_name = '{leftover}'"));
+            Assert.True(await TenantQueries.CountAsync(server, "SELECT count() FROM system.processes") > 0);
+        }
+        finally
+        {
+            await server.ExecuteNonQueryAsync($"DROP ROW POLICY IF EXISTS {leftover} ON system.processes", null, null, Ct);
+            await server.ExecuteNonQueryAsync($"DROP USER IF EXISTS {leftover}", null, null, Ct);
+        }
+    }
+
+    [Fact]
     public async Task A_tenants_user_gets_no_row_policy_nor_running_queries_and_its_cancelled_reads_still_end()
     {
         var (database, connectionString, slow) = await TenantQueries.SlowTableAsync(backend);
