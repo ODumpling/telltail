@@ -192,6 +192,25 @@ public sealed class OidcTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Group_overage_says_nothing_of_another_role_claim_so_its_values_are_still_recorded()
+    {
+        var server = Server(("AutoProvision", "true"), ("RoleClaim", "roles"));
+        var admin = server.CreateAuthenticatedClient();
+
+        // The groups claim overflowed, the roles claim (the one TellTail reads) didn't.
+        var identity = Identity("u1", "r@corp.test", verified: true);
+        identity["roles"] = new[] { "Log.Reader" };
+        identity["hasgroups"] = true;
+        identity["_claim_names"] = new Dictionary<string, string> { ["groups"] = "src1" };
+        identity["_claim_sources"] = new Dictionary<string, object> { ["src1"] = new Dictionary<string, string> { ["endpoint"] = "https://graph.example/groups" } };
+        await SignInAsync(server, identity);
+
+        var user = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "r@corp.test");
+        Assert.Equal(["Log.Reader"], user.Groups);
+        Assert.NotNull(user.GroupsUpdatedAt);
+    }
+
+    [Fact]
     public async Task Role_mapping_never_demotes_the_last_enabled_admin()
     {
         var server = Server(("AutoProvision", "true"), ("Roles:Admin:0", "admins"));

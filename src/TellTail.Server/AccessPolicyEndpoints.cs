@@ -138,8 +138,8 @@ public static class AccessPolicyEndpoints
         List(parts, "Unhid", before.HiddenAttributes.Except(after.HiddenAttributes, StringComparer.Ordinal));
         List(parts, "Added roles", after.Roles.Except(before.Roles, StringComparer.Ordinal));
         List(parts, "Removed roles", before.Roles.Except(after.Roles, StringComparer.Ordinal));
-        List(parts, "Added groups", after.Groups.Except(before.Groups, StringComparer.Ordinal));
-        List(parts, "Removed groups", before.Groups.Except(after.Groups, StringComparer.Ordinal));
+        Groups(parts, "Added groups", [.. after.Groups.Except(before.Groups, StringComparer.Ordinal)]);
+        Groups(parts, "Removed groups", [.. before.Groups.Except(after.Groups, StringComparer.Ordinal)]);
         Count(parts, "users", after.UserIds.Except(before.UserIds, StringComparer.Ordinal).Count(), before.UserIds.Except(after.UserIds, StringComparer.Ordinal).Count());
         Count(parts, "API keys", after.ApiKeyIds.Except(before.ApiKeyIds).Count(), before.ApiKeyIds.Except(after.ApiKeyIds).Count());
         return parts.Count == 0 ? "No change" : string.Join("; ", parts);
@@ -150,6 +150,15 @@ public static class AccessPolicyEndpoints
             if (list.Count > 0)
             {
                 parts.Add($"{label}: {string.Join(", ", list)}");
+            }
+        }
+
+        // Up to 100 DNs of 512 characters each: within a share of the entry, so the counts after them are kept.
+        static void Groups(List<string> parts, string label, List<string> names)
+        {
+            if (names.Count > 0)
+            {
+                parts.Add($"{label}: {ExternalSignIn.AuditedNames(names, budget: 400)}");
             }
         }
 

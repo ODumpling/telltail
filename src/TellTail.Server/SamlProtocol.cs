@@ -525,7 +525,9 @@ internal sealed class SamlServiceProvider(
         var groups = Values(Options.RoleAttribute).Distinct(StringComparer.Ordinal).ToArray();
 
         var expires = new[] { conditionsEnd, confirmation.SubjectConfirmationData.NotOnOrAfter ?? conditionsEnd }.Max();
+        // Group overage: Microsoft Entra ID sends a link in place of its groups claim (not of another, such as its roles).
         var omitted = groups.Length == 0
+            && (Options.RoleAttribute == "groups" || Options.RoleAttribute.EndsWith("/claims/groups", StringComparison.OrdinalIgnoreCase))
             && attributes.Any(a => a.Name.EndsWith("/claims/groups.link", StringComparison.OrdinalIgnoreCase) || a.Name == "groups.link");
         var identity = new SamlIdentity(requestId, provider.EntityId, nameId.Value, format, userName, email, groups, omitted);
         return new SamlValidation(identity, assertion.Id.Value, new DateTimeOffset(DateTime.SpecifyKind(expires, DateTimeKind.Utc)) + Options.ClockSkew, null);

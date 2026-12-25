@@ -58,6 +58,13 @@ public sealed partial class AccessControlTests
             .Select(e => e.GetProperty("details").GetString()).ToList();
         Assert.Equal("Added groups: auditors; Removed groups: CN=Smith\\, Ops,DC=corp, S-1-5-21-1-2-3-1107", entries[0]);
         Assert.Equal("No filter; hidden: (none); roles: (none); groups: 3; users: 0; API keys: 0", entries[1]);
+
+        // Long lists of names stay within their share of the entry, so the counts after them are kept.
+        var dns = Enumerable.Range(0, 100).Select(i => $"CN=Group {i:D3},OU={new string('o', 400)},DC=corp").ToArray();
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{id}", new { name = "Groups", groups = dns, userIds = new[] { await CreateUserAsync("vic", Role.Viewer) } }, Ct)).EnsureSuccessStatusCode();
+        var details = (await _admin.GetFromJsonAsync<JsonElement>("/api/audit?action=access_policy", Ct)).GetProperty("entries")[0].GetProperty("details").GetString()!;
+        Assert.Contains("(99 more)", details);
+        Assert.EndsWith("Removed groups: contractors, auditors; Added 1 users", details);
     }
 
     [Fact]

@@ -190,6 +190,40 @@ public sealed class SamlTests : IAsyncDisposable
     }
 
     [Fact]
+    public void The_sign_in_url_carries_every_listed_group_even_beyond_its_budget()
+    {
+        var listed = Enumerable.Range(0, 100).Select(i => $"listed-{i:D3}-{new string('l', 40)}").ToList();
+        var others = Enumerable.Range(0, 10).Select(i => $"other-{i}").ToList();
+
+        var kept = SamlAuthentication.TicketGroups([.. others, .. listed], listed);
+
+        Assert.Equal(listed, kept);
+    }
+
+    [Fact]
+    public async Task A_groups_link_in_place_of_the_groups_keeps_those_recorded_but_says_nothing_of_another_role_attribute()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        await SignInAsync(server, id => Valid(id) with { NameId = "o", Attributes = new() { [Groups] = ["ops"] } });
+        var before = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "o");
+
+        // Too many groups for the assertion (group overage): a link to them instead.
+        await SignInAsync(server, id => Valid(id) with { NameId = "o", Attributes = new() { ["groups.link"] = ["https://graph.example/groups"] } });
+        var after = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "o");
+        Assert.Equal(["ops"], after.Groups);
+        Assert.Equal(before.GroupsUpdatedAt, after.GroupsUpdatedAt);
+
+        // Roles read from another attribute: the link is about the groups, so an empty role attribute is recorded.
+        var roles = Server(("AutoProvision", "true"), ("RoleAttribute", "role"));
+        var rolesAdmin = roles.CreateAuthenticatedClient();
+        await SignInAsync(roles, id => Valid(id) with { NameId = "r", Attributes = new() { ["groups.link"] = ["https://graph.example/groups"] } });
+        var user = (await rolesAdmin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "r");
+        Assert.Empty(user.Groups);
+        Assert.NotNull(user.GroupsUpdatedAt);
+    }
+
+    [Fact]
     public async Task Default_role_none_refuses_users_no_value_maps()
     {
         var server = Server(("AutoProvision", "true"), ("DefaultRole", "none"), ("Roles:Editor:0", "editors"));

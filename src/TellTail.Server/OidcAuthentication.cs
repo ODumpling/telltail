@@ -298,11 +298,13 @@ public static class OidcAuthentication
 
         /// <summary>
         /// Whether the provider left the role claim out of the token for having too many values (group overage): a
-        /// distributed claim for it (<c>_claim_names</c>), or Microsoft Entra ID's <c>hasgroups</c> or <c>groups.link</c>.
+        /// distributed claim for it (<c>_claim_names</c>), or, when it is the <c>groups</c> claim, Microsoft Entra ID's
+        /// <c>hasgroups</c> or <c>groups.link</c> (which say nothing of another, such as <c>roles</c>).
         /// </summary>
         private bool GroupsOmitted(ClaimsPrincipal principal)
         {
-            if (principal.HasClaim(c => c.Type is "hasgroups" or "groups.link" || c.Type.EndsWith("/claims/groups.link", StringComparison.OrdinalIgnoreCase)))
+            if (Options.RoleClaim == "groups"
+                && principal.HasClaim(c => c.Type is "hasgroups" or "groups.link" || c.Type.EndsWith("/claims/groups.link", StringComparison.OrdinalIgnoreCase)))
             {
                 return true;
             }

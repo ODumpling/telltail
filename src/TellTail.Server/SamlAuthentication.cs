@@ -236,7 +236,7 @@ public static class SamlAuthentication
 
         if (TicketGroupsLength(identity.Groups) > MaxTicketGroupsLength)
         {
-            // Those the role mapping or a policy lists first: what decides the role and the policies always fits.
+            // Those the role mapping or a policy lists are always carried, the rest as far as they fit.
             var policyGroups = await db.AccessPolicies.AsNoTracking().Select(p => p.Groups).ToListAsync(cancellationToken);
             var kept = TicketGroups(identity.Groups, [.. options.Value.Roles.Values.SelectMany(v => v), .. policyGroups.SelectMany(g => g)]);
             logger.LogWarning(
@@ -261,14 +261,23 @@ public static class SamlAuthentication
     private static int TicketGroupsLength(IEnumerable<string> groups) => groups.Sum(g => JsonEncodedText.Encode(g).EncodedUtf8Bytes.Length + 3);
 
     /// <summary>
-    /// The groups that fit in <see cref="MaxTicketGroupsLength"/>: those <paramref name="listed"/> names (the role mapping's
-    /// values and the groups policies list) first, then the others, each kept in the order sent.
+    /// The groups the ticket carries: all those <paramref name="listed"/> names (the role mapping's values and the groups
+    /// policies list), so a policy never stops applying for want of room, then the others as far as they fit in
+    /// <see cref="MaxTicketGroupsLength"/>, each kept in the order sent.
     /// </summary>
     internal static string[] TicketGroups(IReadOnlyList<string> groups, IReadOnlyCollection<string> listed)
     {
         var kept = new HashSet<string>(StringComparer.Ordinal);
         var length = 0;
-        foreach (var group in groups.Where(g => new PolicyGroups.Stored([g]).NamesAny(listed)).Concat(groups))
+        foreach (var group in groups.Where(g => new PolicyGroups.Stored([g]).NamesAny(listed)))
+        {
+            if (kept.Add(group))
+            {
+                length += TicketGroupsLength([group]);
+            }
+        }
+
+        foreach (var group in groups)
         {
             var size = TicketGroupsLength([group]);
             if (!kept.Contains(group) && length + size <= MaxTicketGroupsLength)

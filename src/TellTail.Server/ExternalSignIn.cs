@@ -180,35 +180,38 @@ internal static class ExternalSignIn
         var parts = new List<string> { string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Groups: +{added.Count} −{removed.Count} ({provider} sign-in)") };
         if (added.Count > 0)
         {
-            parts.Add("added: " + Names(added));
+            parts.Add("added: " + AuditedNames(added));
         }
 
         if (removed.Count > 0)
         {
-            parts.Add("removed: " + Names(removed));
+            parts.Add("removed: " + AuditedNames(removed));
         }
 
         return string.Join("; ", parts);
+    }
 
-        // Each side within its share of the entry, so a long list of added DNs never cuts off the removed ones.
-        static string Names(IReadOnlyList<string> names)
+    /// <summary>
+    /// Group names for an audit entry within <paramref name="budget"/> characters and <see cref="AuditedGroupNames"/> names,
+    /// then how many more: each list of an entry within its share, so a long one never cuts off what follows.
+    /// </summary>
+    internal static string AuditedNames(IReadOnlyList<string> names, int budget = AuditedNamesLength)
+    {
+        var listed = new List<string>();
+        var length = 0;
+        foreach (var name in names.Take(AuditedGroupNames))
         {
-            var listed = new List<string>();
-            var length = 0;
-            foreach (var name in names.Take(AuditedGroupNames))
+            if (length + name.Length + 2 > budget && listed.Count > 0)
             {
-                if (length + name.Length + 2 > AuditedNamesLength && listed.Count > 0)
-                {
-                    break;
-                }
-
-                listed.Add(name.Length > AuditedNamesLength ? name[..AuditedNamesLength] + "…" : name);
-                length += name.Length + 2;
+                break;
             }
 
-            return string.Join(", ", listed)
-                + (names.Count > listed.Count ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $", … ({names.Count - listed.Count} more)") : "");
+            listed.Add(name.Length > budget ? name[..budget] + "…" : name);
+            length += name.Length + 2;
         }
+
+        return string.Join(", ", listed)
+            + (names.Count > listed.Count ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $", … ({names.Count - listed.Count} more)") : "");
     }
 
     /// <summary>Logs an Identity change <paramref name="provider"/> sign-in made that was refused (failing to <paramref name="action"/> the user).</summary>
