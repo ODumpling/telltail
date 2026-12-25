@@ -57,6 +57,9 @@ public sealed class PipelineTests
     [InlineData(
         "| stats sum(Bytes) by @Service | stats count(*) by sum(Bytes) | stats max(count(*)) by sum(Bytes) | where sum(Bytes) > 0 and max(count(*)) > 1 | stats count(*) by max(count(*)) | where max(count(*)) > 2",
         "| stats sum(Bytes) by @Service | stats count(*) by sum(Bytes) | stats max(count(*)) by sum(Bytes) | where ((sum(Bytes) > 0) and (max(count(*)) > 1)) | stats count(*) by max(count(*)) | where (max(count(*)) > 2)")]
+    [InlineData(
+        "| eval b = Bytes | stats sum(Bytes), sum(b) by Bytes as Bytes, b as b | stats count(*) by sum(Bytes), sum(b), Bytes | fields sum(Bytes), sum(b), Bytes",
+        "| eval b = Bytes | stats sum(Bytes), sum(b) by Bytes as Bytes, b as b | stats count(*) by sum(Bytes), sum(b), Bytes | fields sum(Bytes), sum(b), Bytes")]
     public void Prints_back_as_it_parses(string tql, string canonical)
     {
         Assert.True(TqlParser.IsPipeline(tql));
@@ -126,6 +129,9 @@ public sealed class PipelineTests
     [InlineData(
         "| stats sum(Bytes) by @Service | eval Bytes = @Service | stats count(*) by sum(Bytes) | stats count(*) by sum(Bytes)",
         "sum(Bytes) reads differently here than where its column was written")]
+    [InlineData(
+        "| eval Status = 'a' | stats sum(if Status > 'warning' then 1 else 0), sum(if Status > 'Warning' then 1 else 0) by Status, @Level | eval Status = @Level | stats count(*) by sum(if Status > 'warning' then 1 else 0), sum(if Status > 'Warning' then 1 else 0) | fields sum(if Status > 'warning' then 1 else 0)",
+        "sum(if (Status > 'Warning') then 1 else 0) reads differently here than where its column was written")]
     [InlineData("| stats count(*) by @Service | where sum(@Service) > 1", "sum(@Service) isn't a column of the rows stats gives")]
     [InlineData(
         "| stats sum(Bytes) as Bytes by @Service | stats count(*) by Bytes | stats count(*) by max(Bytes)",

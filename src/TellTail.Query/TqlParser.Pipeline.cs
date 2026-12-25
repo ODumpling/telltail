@@ -693,10 +693,10 @@ public static partial class TqlParser
                     Of = name == text ? null : text,
                 };
                 rows.Fields[name] = new ComputedProperty(names[i] ?? name, column, nodes[i].Span) { Local = name, Nodes = 1 };
-                if (names[i] is null)
+                if (names[i] is null || name == nodes[i].ToString())
                 {
-                    // Named by its text: an aggregate's names mean what they do here; a key that keeps a field of the rows
-                    // before stands for it, and its text means what it did where that was written.
+                    // Named by its text (or an as of the same name): an aggregate's names mean what they do here; a key that
+                    // keeps a field of the rows before stands for it, and its text means what it did where that was written.
                     switch (nodes[i])
                     {
                         case Aggregate:
@@ -949,7 +949,10 @@ public static partial class TqlParser
                 throw new TqlException($"{text} is nested too deeply (over {MaxDepth} levels of arithmetic, if, functions and their conditions, with the fields it uses written out).", span);
             }
 
+            // A new field of a column's name is itself: it no longer keeps a field before, nor was written as that text.
             _scope!.Fields[text] = field;
+            _scope.Kept.Remove(text);
+            _scope.Origins.Remove(text);
             if (pipeline is not null)
             {
                 // (The result's columns are counted at the end: a later fields or stats can choose fewer.)
