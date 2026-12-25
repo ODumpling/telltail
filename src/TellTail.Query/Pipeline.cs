@@ -68,17 +68,25 @@ public sealed record ParseStage(Operand Text, StringLiteral Pattern, IReadOnlyLi
 }
 
 /// <summary>
-/// <c>lookup table on column = value</c>: gives each event the other columns of the lookup table's row whose
-/// <paramref name="KeyColumn"/> holds the value's text (exactly; the first such row), as text fields named after the
-/// columns: null where no row matches, or the cell is empty.
+/// <c>lookup table on column = value [ci]</c>: gives each event the other columns of the lookup table's row whose
+/// <paramref name="KeyColumn"/> holds the value's text (exactly, or ignoring case with <see cref="IgnoreCase"/>; the first
+/// such row), as text fields named after the columns: null where no row matches, or the cell is empty.
 /// </summary>
+/// <param name="Value">The text looked up: a value that isn't text is parsed as its <c>to_text</c> (see <see cref="TqlFunction.ToText"/>).</param>
 /// <param name="Rows">The table's rows, bound into the query; null where the query was parsed without its tables (checked only).</param>
 /// <param name="Join">Which lookup of the query this is, from 0.</param>
 public sealed record LookupStage(
     string Table, string KeyColumn, Operand Value, IReadOnlyList<ComputedProperty> Fields, LookupRows? Rows, int Join, TextSpan Span)
     : PipeStage(Span)
 {
-    public override string ToString() => $"lookup {TqlNames.Name(Table)} on {TqlNames.Name(KeyColumn)} = {Value.ToColumnText()}";
+    /// <summary>
+    /// <c>ci</c>: the key and the value compared lower-cased by the store (one code point at a time, as <c>ci_contains</c>
+    /// does); of rows whose keys differ only by case, the first in the table's order.
+    /// </summary>
+    public bool IgnoreCase { get; init; }
+
+    public override string ToString() =>
+        $"lookup {TqlNames.Name(Table)} on {TqlNames.Name(KeyColumn)} = {Value.ToColumnText()}{(IgnoreCase ? " ci" : "")}";
 }
 
 /// <summary>

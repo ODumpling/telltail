@@ -7,11 +7,12 @@ public static partial class SqlTranslator
     private sealed partial class Context
     {
         // A piped query (see Pipeline) as one statement. The events: the source, each lookup's rows joined on the text of
-        // its value (at most one row a key), filtered by the caller's conditions, the query's filter and the where stages
-        // before stats. Without stats, its columns of those, sorted (by the last sort, then newest first) and limited.
-        // With it, its keys and aggregates (columns tql_c0.., grouped by the keys) in a subquery, whose rows the stages
-        // after it filter (an outer WHERE), sort (by the last sort, then stats' default order) and limit; a field is its
-        // definition written out where it is used, a column of the stats rows read from its alias.
+        // its value (at most one row a key, or a lower-cased key with ci), filtered by the caller's conditions, the query's
+        // filter and the where stages before stats. Without stats, its columns of those, sorted (by the last sort, then
+        // newest first) and limited. With it, its keys and aggregates (columns tql_c0.., grouped by the keys) in a
+        // subquery, whose rows the stages after it filter (an outer WHERE), sort (by the last sort, then stats' default
+        // order) and limit; a field is its definition written out where it is used, a column of the stats rows read from
+        // its alias.
         public SqlStatement Pipeline(AggregateQuery query, Pipeline pipeline, string source, IReadOnlyList<string> conditions, string limit)
         {
             var from = new StringBuilder(source);
@@ -20,9 +21,11 @@ public static partial class SqlTranslator
                 var rows = lookup.Rows ?? throw new InvalidOperationException($"The lookup of {lookup.Table} was parsed without the table's rows.");
                 var name = JoinName(lookup.Join);
                 var chunks = rows.Chunks.Select(c => Bind(c, SqlType.String)).ToList();
-                from.Append(" LEFT JOIN ").Append(dialect.LookupRelation(chunks, rows.Columns.Count, name))
+                // ci: both sides lower-cased by the store (the relation its keys), never in .NET.
+                var value = Text(lookup.Value);
+                from.Append(" LEFT JOIN ").Append(dialect.LookupRelation(chunks, rows.Columns.Count, name, lookup.IgnoreCase))
                     .Append(" ON ").Append(name).Append('.').Append(name).Append("_k = ")
-                    .Append(dialect.LookupKey(Text(lookup.Value).ToString(), Column(BuiltIn.Timestamp).Column));
+                    .Append(dialect.LookupKey((lookup.IgnoreCase ? dialect.ToLower(value) : value).ToString(), Column(BuiltIn.Timestamp).Column));
             }
 
             var where = new List<string>(conditions);
