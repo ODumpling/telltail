@@ -876,7 +876,6 @@ public static partial class TqlParser
                     ? new ComputedProperty(text, value, value.Span)
                     {
                         Local = text,
-                        Written = value,
                         Nodes = TqlTree.Size(value, recorded: true),
                         Nesting = Depth(value),
                         Reads = TqlTree.Reads(value, recorded: true),

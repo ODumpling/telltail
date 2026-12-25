@@ -871,12 +871,25 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) as n by @Service | stats sum(if n > 1 and (n > 2 and n > 3) then n else 0) | stats max(sum(if n > 1 and (n > 2 and n > 3) then n else 0))")]
     [InlineData("| stats count(*) as n by @Service | stats sum(if n > 1 and (n > 2 and n > 3) then n else 0) by @Service | stats count(*) by sum(if n > 1 and (n > 2 and n > 3) then n else 0) | where sum(if n > 1 and (n > 2 and n > 3) then n else 0) > 0")]
     [InlineData("| stats sum(if Bytes > 1 and (Bytes > 2 and Bytes > 3) then 1 else 0) by @Service | fields sum(if Bytes > 1 and (Bytes > 2 and Bytes > 3) then 1 else 0), @Service | stats max(sum(if Bytes > 1 and (Bytes > 2 and Bytes > 3) then 1 else 0))")]
-    public void Names_of_columns_print_to_parse_again(string tql)
+    [InlineData("| stats count(*) as n by @Service | stats sum(if n > 1 and (n > 2 and n > 3) then n else 0), sum(if (n > 1 and n > 2) and n > 3 then n else 0) | stats max(sum(if n > 1 and (n > 2 and n > 3) then n else 0)), max(sum(if (n > 1 and n > 2) and n > 3 then n else 0))")]
+    [InlineData("| stats count(*) as n by @Service | stats count(if n > 1 or (n > 2 or n > 3) then 1 else null) by @Service | stats count(*) by count(if n > 1 or (n > 2 or n > 3) then 1 else null) | where count(if n > 1 or (n > 2 or n > 3) then 1 else null) > 0 | sort count(if n > 1 or (n > 2 or n > 3) then 1 else null)")]
+    public void Names_of_columns_print_to_parse_again(string tql) => Prints_to_parse_again(tql);
+
+    // A run longer than the parentheses a query may nest still prints flat, down its left side.
+    [Fact]
+    public void Long_runs_in_names_of_columns_print_flat()
     {
-        var text = TqlParser.ParseAggregate(tql).ToQueryText();
+        var run = string.Join(" and ", Enumerable.Range(0, TqlParser.MaxDepth + 10).Select(i => $"n > {i}"));
+        Prints_to_parse_again($"| stats count(*) as n by @Service | stats sum(if {run} then 1 else 0) by @Service | stats max(sum(if {run} then 1 else 0))");
+    }
+
+    private static void Prints_to_parse_again(string tql)
+    {
+        var query = TqlParser.ParseAggregate(tql);
+        var text = query.ToQueryText();
         var again = TqlParser.ParseAggregate(text);
+        Assert.Equal(query.ToString(), again.ToString());
         Assert.Equal(text, again.ToQueryText());
-        Assert.Equal(again.ToString(), TqlParser.ParseAggregate(again.ToString()).ToString());
     }
 
     [Fact]

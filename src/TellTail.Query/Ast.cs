@@ -27,11 +27,70 @@ public sealed record AndPredicate(Predicate Left, Predicate Right, TextSpan Span
     [ThreadStatic]
     internal static bool PrintingFlat;
 
+    // Set while printing flat the text of a piped query's column named by its text (and its names, see
+    // ComputedProperty.Written): a run prints flat only down its left side, as the parser reads a and b and c, and a right
+    // side of the same operator keeps its parentheses, so the text parses back to the same tree, of the same name (flat,
+    // a and (b and c) and (a and b) and c would print, and so be named, the same).
+    [ThreadStatic]
+    internal static bool PrintingExact;
+
     public override string ToString() => PrintingFlat ? Run(this, and: true) : $"({Left} and {Right})";
+
+    // While printing flat: node printed as PrintingExact says.
+    internal static string Exactly(TqlNode node)
+    {
+        if (!PrintingFlat)
+        {
+            return node.ToString()!;
+        }
+
+        var outer = PrintingExact;
+        PrintingExact = true;
+        try
+        {
+            return node.ToString()!;
+        }
+        finally
+        {
+            PrintingExact = outer;
+        }
+    }
 
     // The run of and (or of or) from this one, its conditions in order in one pair of parentheses.
     internal static string Run(Predicate predicate, bool and)
     {
+        if (PrintingExact)
+        {
+            // Down the left side only (each right side a term, in its own parentheses if a run itself).
+            var spine = new List<Predicate>();
+            var node = predicate;
+            while (true)
+            {
+                if (node is AndPredicate a && and)
+                {
+                    spine.Add(a.Right);
+                    node = a.Left;
+                }
+                else if (node is OrPredicate o && !and)
+                {
+                    spine.Add(o.Right);
+                    node = o.Left;
+                }
+                else if (node is AllVariablePart part)
+                {
+                    node = part.Rest;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            spine.Add(node);
+            spine.Reverse();
+            return "(" + string.Join(and ? " and " : " or ", spine) + ")";
+        }
+
         var terms = new List<Predicate>();
         var pending = new Stack<Predicate>([predicate]);
         while (pending.TryPop(out var next))
@@ -364,12 +423,12 @@ public sealed record ComputedProperty(string Name, Operand Value, TextSpan Span)
     // The attribute reads its definition makes as written out (TqlTree.Reads), recorded with Nodes.
     internal int Reads { get; init; }
 
-    // A piped query's column named by its text (a stats aggregate or key, a fields value without as): what that text is
-    // of. Printed to parse again (ToQueryText), the name is that, printed so too: then it parses back to the name the
-    // column gets from its stage printed so (a run of and prints flat, so it parses back as another tree, of another text).
+    // A piped query's stats column named by its text (an aggregate or key without as): what that text is of. Printed to
+    // parse again (ToQueryText), the name is that, printed as its stage prints it (AndPredicate.PrintingExact), so it
+    // parses back to the same tree, and the same name, as the column's own.
     internal TqlNode? Written { get; init; }
 
-    public override string ToString() => AndPredicate.PrintingFlat && Written is { } written ? written.ToString()! : Local ?? "$" + Name;
+    public override string ToString() => AndPredicate.PrintingFlat && Written is { } written ? AndPredicate.Exactly(written) : Local ?? "$" + Name;
 }
 
 /// <summary>How property names are written in TQL.</summary>
