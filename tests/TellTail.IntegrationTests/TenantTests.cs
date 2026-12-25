@@ -891,6 +891,40 @@ public sealed class TenantTests : IDisposable
     }
 
     [Fact]
+    public async Task A_tenant_past_its_ingest_rate_is_throttled_while_another_ingests_freely()
+    {
+        await using var server = Server(("Tenants:Settings:acme:Ingest:MaxRecordsPerSecond", "1"), ("Tenants:Defaults:Query:MaxConcurrent", "2"));
+        var root = await server.SuperAdminAsync();
+        var acme = await server.CreateTenantAsync(root, "acme");
+        var globex = await server.CreateTenantAsync(root, "globex");
+        var (acmeKey, globexKey) = (await Tenancy.ApiKeyAsync(acme), await Tenancy.ApiKeyAsync(globex));
+
+        // Twenty at one a second: acme's next request waits about nineteen seconds, far longer than this test takes.
+        string[] batch = [.. Enumerable.Range(1, 20).Select(i => $"a{i}")];
+        Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(server.Tenant("acme"), acmeKey, batch));
+        using var next = new HttpRequestMessage(HttpMethod.Post, "/api/ingest/json") { Content = JsonContent.Create(new[] { new { message = "a6" } }) };
+        next.Headers.Authorization = new("Bearer", acmeKey);
+        var refused = await server.Tenant("acme").SendAsync(next, Ct);
+        Assert.Equal(HttpStatusCode.TooManyRequests, refused.StatusCode);
+        Assert.InRange(refused.Headers.RetryAfter!.Delta!.Value, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(20));
+
+        // The other tenant has no limit of its own: its allowance is its own, not acme's.
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(server.Tenant("globex"), globexKey, "g1", "g2", "g3", "g4", "g5"));
+        }
+
+        Assert.Equal(15, (await Tenancy.MessagesAsync(globex)).Count);
+        Assert.Equal(batch.Order(), await Tenancy.MessagesAsync(acme));
+
+        // Each has its own query gate, from the defaults.
+        var (acmeGate, globexGate) = (server.TenantServices("acme").GetRequiredService<QueryGate>(), server.TenantServices("globex").GetRequiredService<QueryGate>());
+        Assert.NotSame(acmeGate, globexGate);
+        Assert.Equal((2, 2), (acmeGate.MaxConcurrent, globexGate.MaxConcurrent));
+        Assert.Equal(0, server.Services.GetRequiredService<QueryGate>().MaxConcurrent);
+    }
+
+    [Fact]
     public async Task What_a_tenant_logs_says_whose_it_is_and_errors_are_counted()
     {
         var logs = new ListLoggerProvider();

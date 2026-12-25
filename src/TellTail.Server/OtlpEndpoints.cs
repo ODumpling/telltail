@@ -292,6 +292,13 @@ public static class OtlpEndpoints
         return buffer.GetBuffer().AsMemory(0, (int)buffer.Length);
     }
 
+    /// <summary>Whether <paramref name="path"/> is under one of the OTLP/HTTP prefixes.</summary>
+    internal static bool IsOtlpPath(PathString path) => path.StartsWithSegments(Prefix) || path.StartsWithSegments(ProfilesPrefix);
+
+    /// <summary>An OTLP/HTTP error for a request of <paramref name="contentType"/> (protobuf when it is neither OTLP encoding).</summary>
+    internal static IResult Error(string? contentType, int statusCode, string message) =>
+        Error(OtlpPayload.FromContentType(contentType) ?? OtlpEncoding.Protobuf, statusCode, message);
+
     private static OtlpResult Error(OtlpEncoding encoding, int statusCode, string message) =>
         new(new Google.Rpc.Status { Code = GrpcCode(statusCode), Message = message }, encoding, statusCode);
 

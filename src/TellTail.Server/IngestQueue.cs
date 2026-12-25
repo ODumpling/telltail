@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -26,6 +27,12 @@ public enum EnqueueResult
 
     /// <summary>The store holds <c>Storage:MaxBytes</c> already (<see cref="StorageQuota"/>); nothing is accepted until there is room.</summary>
     OverLimit,
+
+    /// <summary>
+    /// <see cref="IngestOptions.MaxRecordsPerSecond"/> is used up (<see cref="IngestQueue.Records"/>); retry after its
+    /// <see cref="IngestRateLimit.RetryAfter"/>. Handled like <see cref="Full"/>.
+    /// </summary>
+    Throttled,
 }
 
 /// <summary>
@@ -60,6 +67,8 @@ public sealed partial class IngestQueue
         _metrics = metrics;
         _logger = logger;
         _time = time;
+        Records = options.Value.MaxRecordsPerSecond > 0 ? new IngestRateLimit(options.Value.MaxRecordsPerSecond, time) : null;
+        Bytes = options.Value.MaxBytesPerSecond > 0 ? new IngestRateLimit(options.Value.MaxBytesPerSecond, time) : null;
         _eventFingerprintFailed = ex => FingerprintFailed("logs", ex);
         _spanFingerprintFailed = ex => FingerprintFailed("traces", ex);
         _patternFailed = PatternFailed;
@@ -74,8 +83,22 @@ public sealed partial class IngestQueue
     /// <summary>Most events the queue holds (<see cref="IngestOptions.QueueCapacity"/>).</summary>
     public int Capacity => _capacity;
 
+    /// <summary><see cref="IngestOptions.MaxRecordsPerSecond"/>, checked and taken from by <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/>; null when off.</summary>
+    public IngestRateLimit? Records { get; }
+
+    /// <summary><see cref="IngestOptions.MaxBytesPerSecond"/>, checked and taken from on the HTTP and gRPC ingest endpoints (<see cref="IngestRateLimits"/>); null when off.</summary>
+    public IngestRateLimit? Bytes { get; }
+
     /// <summary>
-    /// Queues <paramref name="events"/> (stored together, all or none) unless the queue is full or closed.
+    /// <c>Retry-After</c> for a request a rate limit refused: the longer of the two limits' waits, so a client that waits
+    /// as told isn't refused again by the other.
+    /// </summary>
+    internal string RateRetryAfterHeader() =>
+        ((int)Math.Max(Records?.RetryAfter().TotalSeconds ?? 0, Bytes?.RetryAfter().TotalSeconds ?? 0)).ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// Queues <paramref name="events"/> (stored together, all or none) unless the queue is full or closed, the storage
+    /// limit is reached or the record rate limit is used up (<see cref="Records"/>, from which accepted ones are taken).
     /// <paramref name="committed"/> completes once they are durably stored, or faults if storing failed. Every ingest path
     /// comes through here, so this is where events get their log pattern (<see cref="EventPatterns"/>) and error group
     /// (<see cref="ErrorFingerprints"/>): once they are accepted, so a request retried while the queue is full isn't worked
@@ -115,9 +138,23 @@ public sealed partial class IngestQueue
             return EnqueueResult.OverLimit;
         }
 
+        // Shutting down: closed, not throttled, so inputs stop rather than wait.
+        if (_completed)
+        {
+            return EnqueueResult.Closed;
+        }
+
+        // Taken in one step with the check (TryTake), so requests arriving together can't all get in on one small
+        // balance, and given back if the queue doesn't take them after all.
+        if (Records is { } rate && !rate.TryTake(count))
+        {
+            return EnqueueResult.Throttled;
+        }
+
         if (Interlocked.Add(ref _depth, count) > _capacity)
         {
             Interlocked.Add(ref _depth, -count);
+            Records?.Refund(count);
             return EnqueueResult.Full;
         }
 
@@ -129,12 +166,14 @@ public sealed partial class IngestQueue
         catch
         {
             Interlocked.Add(ref _depth, -count);
+            Records?.Refund(count);
             throw;
         }
 
         if (!_channel.Writer.TryWrite(pending))
         {
             Interlocked.Add(ref _depth, -count);
+            Records?.Refund(count);
             return EnqueueResult.Closed;
         }
 
@@ -143,7 +182,13 @@ public sealed partial class IngestQueue
     }
 
     /// <summary>Stops accepting events; the writer drains what is queued, then stops.</summary>
-    internal void Complete() => _channel.Writer.TryComplete();
+    internal void Complete()
+    {
+        _completed = true;
+        _channel.Writer.TryComplete();
+    }
+
+    private volatile bool _completed;
 
     /// <summary>Called by the writer once a batch's events are done with (stored or failed).</summary>
     internal void Release(int events) => Interlocked.Add(ref _depth, -events);

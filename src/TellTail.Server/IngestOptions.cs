@@ -44,4 +44,19 @@ public sealed class IngestOptions
 
     /// <summary>Sent as <c>Retry-After</c> (whole seconds, at least 1) when the queue is full.</summary>
     public TimeSpan RetryAfter { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Most records (events, spans, metric data points, profile samples) taken in per second, on this node, from every
+    /// ingest path; 0 for no limit. A request is let in while the allowance is not used up and then takes its whole size
+    /// from it, so a request larger than a second's allowance gets in and the next ones wait (<see cref="IngestRateLimit"/>):
+    /// 429 + <c>Retry-After</c> (gRPC <c>UNAVAILABLE</c>), and inputs that wait for room wait for this too.
+    /// </summary>
+    public int MaxRecordsPerSecond { get; set; }
+
+    /// <summary>
+    /// Most request bytes taken in per second, on this node, by HTTP and gRPC ingest, counted as sent (compressed); 0 for
+    /// no limit. Checked before the body is read and taken from the allowance as it is read, like <see cref="MaxRecordsPerSecond"/>.
+    /// Listeners, inputs and plugins have the record limit only.
+    /// </summary>
+    public long MaxBytesPerSecond { get; set; }
 }

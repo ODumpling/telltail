@@ -265,7 +265,8 @@ public sealed partial class ClickHouseEventStore
     /// <summary>
     /// Finds whether the server keeps LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrder"/>) and
     /// whether its aggregations measure their own size (<see cref="SpillAggregationsByKeys"/>), and the most memory a query
-    /// may use (<see cref="QueryMemoryLimit"/>), from its settings (as this user's profile has them), and the server's
+    /// may use (<see cref="QueryMemoryLimit"/>), from its settings (as this user's profile has them, under the operator's
+    /// <see cref="QuerySettings"/>, which may cap a read's memory or pick another profile), and the server's
     /// memory limit (<see cref="ServerMemoryLimit"/>; unknown to a user that may not read it, or if it fails or doesn't
     /// come within the deadline, the user's settings standing). A server that won't show
     /// its settings, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what can't be read gets the
@@ -277,6 +278,7 @@ public sealed partial class ClickHouseEventStore
         var on = new HashSet<string>(StringComparer.Ordinal);
         long memory = 0;
         long serverMemory = 0;
+        TimeSpan? executionTime = null;
         var threads = 0;
         string? unread = null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -290,16 +292,21 @@ public sealed partial class ClickHouseEventStore
             parameters.AddParameter("tracker", AggregationMemoryTrackerSetting);
             parameters.AddParameter("memory", QueryMemorySetting);
             parameters.AddParameter("user_memory", UserMemorySetting);
+            parameters.AddParameter("execution_time", ExecutionTimeSetting);
             parameters.AddParameter("threads", ThreadsSetting);
             using var reader = await _client.ExecuteReaderAsync(
-                "SELECT name, value FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}, {memory:String}, {user_memory:String}, {threads:String})",
-                parameters, null, deadline.Token);
+                "SELECT name, value FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}, {memory:String}, {user_memory:String}, {execution_time:String}, {threads:String})",
+                parameters, new QueryOptions { CustomSettings = OperatorSettings() }, deadline.Token);
             while (await reader.ReadAsync(deadline.Token))
             {
                 var (name, value) = (reader.GetString(0), reader.GetString(1));
                 if (name is QueryMemorySetting or UserMemorySetting)
                 {
                     memory = Lowest(memory, Bytes(value));
+                }
+                else if (name is ExecutionTimeSetting)
+                {
+                    executionTime = Seconds(value);
                 }
                 else if (name == ThreadsSetting)
                 {
@@ -336,7 +343,7 @@ public sealed partial class ClickHouseEventStore
             // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
             cancellationToken.ThrowIfCancellationRequested();
             on.Clear();
-            (memory, serverMemory, threads) = (0, 0, 0);
+            (memory, serverMemory, executionTime, threads) = (0, 0, null, 0);
             unread = deadline.IsCancellationRequested
                 ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
                 : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
@@ -345,8 +352,24 @@ public sealed partial class ClickHouseEventStore
         LimitByInOrder = on.Contains(LimitByInOrderSetting);
         SpillAggregationsByKeys = !on.Contains(AggregationMemoryTrackerSetting);
         (QueryMemoryLimit, ServerMemoryLimit, ServerThreads) = (memory, serverMemory, threads);
+        QueryExecutionTimeLimit = executionTime;
         ServerSpillingUnread = unread;
     }
+
+    internal const string ExecutionTimeSetting = "max_execution_time";
+
+    /// <summary>
+    /// The <c>max_execution_time</c> reads run under, as found when the store opened (from the user's profile, the
+    /// connection string or <see cref="ClickHouseOptions.QuerySettings"/>); null for none or unknown. For the message of
+    /// a read ClickHouse stops at it.
+    /// </summary>
+    internal TimeSpan? QueryExecutionTimeLimit { get; private set; }
+
+    // A seconds setting's value (a number, maybe with a fraction) as a limit: null for 0 (none) or not a number.
+    private static TimeSpan? Seconds(string value) =>
+        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) && seconds is > 0 and < 1e9
+            ? TimeSpan.FromSeconds(seconds)
+            : null;
 
     // max_threads as system.settings shows it: a number, or auto(N) when it follows the cores (quoted, 'auto(N)', on some
     // releases); 0 (unknown) for anything else, or more than an int holds.
