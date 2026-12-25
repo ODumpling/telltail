@@ -605,12 +605,17 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             .OrderByDescending(e => e.Id).Take(limit).ToListAsync(cancellationToken);
     }
 
-    /// <summary>The newest audit entry of the action about the tenant (not an earlier one of its slug), or null.</summary>
+    /// <summary>
+    /// The newest audit entry of the action about the tenant, or null. Not one of an earlier tenant of its slug: only those after
+    /// its creation's (or adoption's) entry, by id rather than time, which nodes' clocks may not agree on.
+    /// </summary>
     public async Task<AuditEntry?> LastAuditAsync(string action, Tenant tenant, CancellationToken cancellationToken)
     {
         await using var db = Open();
-        return await db.AuditEntries.AsNoTracking()
-            .Where(e => e.Action == action && e.TargetType == AuditTargets.Tenant && e.TargetId == tenant.Slug && e.Timestamp >= tenant.CreatedAt)
-            .OrderByDescending(e => e.Id).FirstOrDefaultAsync(cancellationToken);
+        var about = db.AuditEntries.AsNoTracking().Where(e => e.TargetType == AuditTargets.Tenant && e.TargetId == tenant.Slug);
+        var made = await about
+            .Where(e => (e.Action == TenantAuditActions.TenantCreate || e.Action == TenantAuditActions.TenantAdopt) && e.Outcome == AuditOutcome.Success)
+            .MaxAsync(e => (long?)e.Id, cancellationToken) ?? 0;
+        return await about.Where(e => e.Action == action && e.Id > made).OrderByDescending(e => e.Id).FirstOrDefaultAsync(cancellationToken);
     }
 }

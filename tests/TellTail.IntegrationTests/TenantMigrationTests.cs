@@ -262,6 +262,32 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
     }
 
     [Fact]
+    public async Task The_audit_log_tells_a_tenant_from_an_earlier_one_of_its_slug_by_order_not_time()
+    {
+        var registry = new TenantRegistry(new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(Before()!).Build(), _data), TimeProvider.System);
+        await registry.InitializeAsync(Ct);
+        var now = DateTimeOffset.UtcNow;
+        Task AppendAsync(string action, string details, DateTimeOffset at, AuditOutcome outcome = AuditOutcome.Success) => registry.AppendAsync(
+            new AuditEntry
+            {
+                Timestamp = at, ActorType = AuditActorType.System, ActorName = "test", Action = action,
+                TargetType = AuditTargets.Tenant, TargetId = "acme", TargetName = "Acme", Outcome = outcome, Details = details,
+            },
+            Ct);
+
+        // An earlier acme's entry, then this one's creation: none of its own yet.
+        await AppendAsync(TenantAuditActions.TenantMigrate, "the earlier one's", now);
+        var acme = (await registry.AddAsync("acme", "Acme", Ct, TenantState.Active))!;
+        await AppendAsync(TenantAuditActions.TenantCreate, "", now);
+        Assert.Null(await registry.LastAuditAsync(TenantAuditActions.TenantMigrate, acme, Ct));
+
+        // Its own, stamped by a node whose clock is behind; a failed creation of its slug meanwhile doesn't hide it.
+        await AppendAsync(TenantAuditActions.TenantMigrate, "its own", now - TimeSpan.FromHours(1));
+        await AppendAsync(TenantAuditActions.TenantCreate, "taken", now, AuditOutcome.Failure);
+        Assert.Equal("its own", (await registry.LastAuditAsync(TenantAuditActions.TenantMigrate, acme, Ct))?.Details);
+    }
+
+    [Fact]
     public async Task A_run_cut_off_before_the_registry_recorded_it_is_done_again()
     {
         await MakeAsync("acme");
