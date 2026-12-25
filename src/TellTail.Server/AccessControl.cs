@@ -22,7 +22,7 @@ public enum DataAccess
     /// </summary>
     Scoped,
 
-    /// <summary>Reads what a row filter can't narrow (error groups, the service map, profiles, storage totals): refused (403) to a caller whose policy filters rows.</summary>
+    /// <summary>Reads what a row filter can't narrow (error groups, profiles, storage totals): refused (403) to a caller whose policy filters rows.</summary>
     Unfiltered,
 
     /// <summary>Reads what no access policy applies to (metrics): refused to any caller a policy restricts.</summary>
@@ -33,8 +33,8 @@ public enum DataAccess
 }
 
 /// <summary>
-/// An endpoint's <see cref="DataAccess"/>; for <see cref="DataAccess.Unfiltered"/>, the attributes what it returns is made
-/// from (<paramref name="Sources"/>): refused too when the caller's scope hides one.
+/// An endpoint's <see cref="DataAccess"/>, and the attributes what it returns is made from (<paramref name="Sources"/>):
+/// refused too when the caller's scope hides one, for a <see cref="DataAccess.Scoped"/> endpoint as for any other.
 /// </summary>
 public sealed record DataAccessMetadata(DataAccess Access, IReadOnlyList<string>? Sources = null);
 
@@ -55,7 +55,7 @@ public static class AccessControl
     public static readonly IReadOnlyList<(string Name, AccessNeed Need, IReadOnlyList<string> Sources)> NamedReads =
     [
         ("errors", AccessNeed.Unfiltered, AccessScope.ErrorGroupSources),
-        ("serviceMap", AccessNeed.Unfiltered, ScopedTraceQuery.ServiceMapAttributes),
+        ("serviceMap", AccessNeed.Scoped, ScopedTraceQuery.ServiceMapAttributes),
         ("servicePerformance", AccessNeed.Scoped, []),
         ("profiles", AccessNeed.Unfiltered, []),
         ("httpChecks", AccessNeed.Unfiltered, HttpCheckRunner.EventAttributes),
@@ -71,8 +71,8 @@ public static class AccessControl
     }
 
     /// <summary>
-    /// Declares how the endpoint (or every endpoint of the group) reads stored telemetry, and for
-    /// <see cref="DataAccess.Unfiltered"/> the attributes what it returns is made from (<paramref name="sources"/>).
+    /// Declares how the endpoint (or every endpoint of the group) reads stored telemetry, and the attributes what it
+    /// returns is made from (<paramref name="sources"/>), refused to a caller whose scope hides one.
     /// </summary>
     public static TBuilder WithDataAccess<TBuilder>(this TBuilder builder, DataAccess access, IReadOnlyList<string>? sources = null)
         where TBuilder : IEndpointConventionBuilder =>
@@ -104,7 +104,8 @@ public static class AccessControl
 
     /// <summary>
     /// Refuses (403) a request to an <see cref="DataAccess.Unfiltered"/> or <see cref="DataAccess.Unrestricted"/>
-    /// endpoint the caller's scope can't be applied to, before it runs; answers a read a scoped service refused
+    /// endpoint the caller's scope can't be applied to, or to one made from an attribute the scope hides (its
+    /// <see cref="DataAccessMetadata.Sources"/>, <see cref="DataAccess.Scoped"/> ones too), before it runs; answers a read a scoped service refused
     /// (<see cref="AccessDeniedException"/>) with a 403, and a query a read refused (<see cref="TqlException"/>: a hidden
     /// attribute) with a 400 saying where. After authorization: the caller is known.
     /// </summary>
@@ -115,10 +116,16 @@ public static class AccessControl
             var metadata = http.GetEndpoint()?.Metadata.GetMetadata<DataAccessMetadata>();
             try
             {
-                if (metadata?.Access is DataAccess.Unfiltered or DataAccess.Unrestricted)
+                if (metadata?.Access is DataAccess.Unfiltered or DataAccess.Unrestricted || metadata is { Access: DataAccess.Scoped, Sources.Count: > 0 })
                 {
                     var scope = await http.RequestServices.GetRequiredService<RequestAccessScope>().GetAsync(http.RequestAborted);
-                    scope.Demand(metadata.Access == DataAccess.Unfiltered ? AccessNeed.Unfiltered : AccessNeed.Unrestricted, metadata.Sources ?? []);
+                    var need = metadata.Access switch
+                    {
+                        DataAccess.Unfiltered => AccessNeed.Unfiltered,
+                        DataAccess.Unrestricted => AccessNeed.Unrestricted,
+                        _ => AccessNeed.Scoped,
+                    };
+                    scope.Demand(need, metadata.Sources ?? []);
                 }
 
                 await next(http);

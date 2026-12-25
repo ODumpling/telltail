@@ -37,12 +37,24 @@ public sealed partial class DuckDbEventStore
         var (windowFrom, windowTo) = query.LookupWindow;
         var segments = await FetchAsync(await ListSegmentsToSearchAsync(
             connection, new EventSearch { From = windowFrom, To = windowTo }, cancellationToken, SpanSignal.Catalog), cancellationToken);
+        // Only the columns read, unless a scope is to be applied: it may read any (resource, ...), and segments of older
+        // formats store some of them otherwise (SegmentRows reads each as the current one).
         const string Columns = "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, attributes, service, ingested_at";
-        var source = segments.Count == 0
-            ? $"SELECT {Columns} FROM spans"
-            : $"SELECT {Columns} FROM spans UNION ALL SELECT {Columns} FROM read_parquet([{string.Join(", ", segments.Select(f => Literal(FullPath(f.Path))))}])";
+        var scope = query.Scope is null ? null : SqlTranslator.Translate(query.Scope, DuckDbDialect.Instance, "scope", TqlTarget.Spans);
+        var source = (segments.Count, scope) switch
+        {
+            (0, null) => $"SELECT {Columns} FROM spans",
+            (_, null) => $"SELECT {Columns} FROM spans UNION ALL SELECT {Columns} FROM read_parquet([{string.Join(", ", segments.Select(f => Literal(FullPath(f.Path))))}])",
+            (0, _) => $"SELECT {SpanColumns} FROM spans",
+            _ => $"SELECT {SpanColumns} FROM spans UNION ALL SELECT {SpanColumns} FROM {SegmentRows(SpanSignal, segments.Select(f => (f.Path, f.Format)))}",
+        };
 
         await using var command = connection.CreateCommand();
+        foreach (var parameter in scope?.Parameters ?? [])
+        {
+            command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+        }
+
         var dialect = DuckDbDialect.Instance;
         string Attribute(string name)
         {
@@ -66,7 +78,8 @@ public sealed partial class DuckDbEventStore
                        {Outgoing("messaging.system")} AS messaging,
                        {Outgoing("server.address", "net.peer.name")} AS address
                 FROM ({source})
-                WHERE start >= $window_from AND start < $window_to
+                -- The caller's scope, before the copies are told apart: a span outside it is no one's parent or child.
+                WHERE start >= $window_from AND start < $window_to{(scope is null ? "" : $" AND ({scope.Sql})")}
                 QUALIFY row_number() OVER (PARTITION BY trace_id, span_id ORDER BY {FirstCopyOrder}) = 1
             ),
             -- What a client or producer span calls (target, of target_kind), and whether a span around it may rename the

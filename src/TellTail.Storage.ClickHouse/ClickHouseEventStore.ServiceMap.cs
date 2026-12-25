@@ -56,6 +56,15 @@ public sealed partial class ClickHouseEventStore
         string Outgoing(params string[] names) =>
             $"if(kind IN ({Calling}), coalesce({string.Join(", ", names.Select(Attribute))}), NULL)";
 
+        // The caller's scope, before the copies are told apart: a span outside it is no one's parent or child.
+        var scope = "";
+        if (query.Scope is not null)
+        {
+            var translated = SqlTranslator.Translate(query.Scope, dialect, "scope", TqlTarget.Spans);
+            scope = $" AND ({translated.Sql})";
+            AddParameters(parameters, translated.Parameters);
+        }
+
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
         // LIMIT BY takes its length as written (a number computed here, never request text).
         // copy: the first copy's (parent, service, duration, status, in range, peer, db, messaging, address, kind); a
@@ -135,7 +144,7 @@ public sealed partial class ClickHouseEventStore
                                        tuple(ingested_at, start, duration_ns, status, isNull(parent_span_id), ifNull(parent_span_id, ''),
                                              name, isNull(service), ifNull(service, ''))) AS copy
                             FROM spans
-                            WHERE start >= {window_from:DateTime64(9, 'UTC')} AND start < {window_to:DateTime64(9, 'UTC')}
+                            WHERE start >= {window_from:DateTime64(9, 'UTC')} AND start < {window_to:DateTime64(9, 'UTC')}{{scope}}
                             GROUP BY trace_id, span_id
                         )
                         ARRAY JOIN [0, 1] AS is_child

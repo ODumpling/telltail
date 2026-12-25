@@ -17,7 +17,7 @@ public static class TraceEndpoints
     public static RouteGroupBuilder MapTraceEndpoints(this RouteGroupBuilder api)
     {
         api.MapGet("/traces", List).WithName("ListTraces").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
-        api.MapGet("/traces/service-map", GetServiceMap).WithName("GetServiceMap").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered, ScopedTraceQuery.ServiceMapAttributes);
+        api.MapGet("/traces/service-map", GetServiceMap).WithName("GetServiceMap").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped, ScopedTraceQuery.ServiceMapAttributes);
         api.MapGet("/traces/{traceId}", GetTrace).WithName("GetTrace").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
         return api;
     }
@@ -94,6 +94,7 @@ public static class TraceEndpoints
     /// (<see cref="ServiceMapQuery"/>). <c>to</c> defaults to now and <c>from</c> to <see cref="ServiceMapQuery.DefaultRange"/>
     /// (or <c>Query:MaxRange</c> when shorter) before it; 400 unless <c>from</c> is before <c>to</c>, or (<c>range_too_large</c>) past <c>Query:MaxRange</c>. At most
     /// <see cref="ServiceMapQuery.DefaultLimit"/> (and <c>Query:MaxRows</c>) nodes and edges, <c>truncated</c> when there are more.
+    /// A caller whose access policies filter rows maps only the spans they may read.
     /// </summary>
     private static async Task<IResult> GetServiceMap(
         ITraceQuery query, DateTimeOffset? from, DateTimeOffset? to,

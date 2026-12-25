@@ -162,7 +162,6 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal((TraceA, 1, 0), (summary.TraceId, summary.SpanCount, summary.ErrorCount));
         Assert.Empty(byDb);
         await Assert.ThrowsAsync<TqlException>(() => traces.ListTracesAsync(new TraceSearch { Filter = TqlParser.Parse("`http.route` = '/orders'", TqlTarget.Spans) }, Ct));
-        await Assert.ThrowsAsync<AccessDeniedException>(() => traces.GetServiceMapAsync(new ServiceMapQuery { From = T0.AddDays(-1), To = T0.AddDays(1) }, Ct));
     }
 
     /// <summary>
@@ -264,6 +263,49 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("api 0/0 (0/0)", Rows([(await none.GetOperationsAsync(api, Ct)).Total]));
         Assert.Empty(await none.GetLatencyHistogramAsync(api, Ct));
         Assert.Empty(await none.GetRequestSeriesAsync(api, TimeSpan.FromMinutes(1), Ct));
+    }
+
+    /// <summary>
+    /// The service map counts only the spans a scope allows (by a resource attribute too: the embedded store then reads
+    /// every column), and a span whose parent the scope doesn't allow is an entry from no one, as one whose parent isn't
+    /// stored; a scope hiding an attribute the map is named by refuses it.
+    /// </summary>
+    [Fact]
+    public async Task Scoped_service_map_counts_only_allowed_spans()
+    {
+        // e1: web (host b) calls api (host a); e2: web calls api, both host a, its api span stored first on host b (999 ms),
+        // then again on host a (20 ms).
+        var data = await Backend.DatasetAsync("access-service-map",
+            new[]
+            {
+                Span("e0000000000000000000000000000001", "00000000000000b1", T0.AddMinutes(1), 100, service: "web", host: "b"),
+                Span("e0000000000000000000000000000001", "00000000000000a1", T0.AddMinutes(1), 40, parent: "00000000000000b1", service: "api", host: "a"),
+                Span("e0000000000000000000000000000002", "00000000000000b2", T0.AddMinutes(2), 100, service: "web", host: "a"),
+            },
+            new[]
+            {
+                Span("e0000000000000000000000000000002", "00000000000000a2", T0.AddMinutes(2), 999, parent: "00000000000000b2", service: "api", host: "b"),
+                Span("e0000000000000000000000000000002", "00000000000000a2", T0.AddMinutes(2), 20, parent: "00000000000000b2", service: "api", host: "a")
+                    with { IngestedAt = T0.AddDays(1) },
+            });
+        var range = new ServiceMapQuery { From = T0, To = T0.AddHours(1) };
+        static string Map(ServiceMap map) =>
+            string.Join(", ", map.Nodes.Select(n => $"{n.Name} {n.Stats?.Requests}"))
+            + " | " + string.Join(", ", map.Edges.Select(e => $"{e.Source}->{e.Target} {e.Stats.Requests}"));
+
+        Assert.Equal("api 2, web 2 | web->api 2", Map(await data.Traces.GetServiceMapAsync(range, Ct)));
+        var traces = new ScopedTraceQuery(data.Traces, new FixedAccessScope(AccessScope.Of([new AccessRule(1, "Host a", "@Resource.host = 'a'", [])])));
+        // e1's api span has no parent the scope allows: an entry from no one; its web span isn't counted.
+        var map = await traces.GetServiceMapAsync(range, Ct);
+        Assert.Equal("api 2, web 1 | web->api 1", Map(map));
+        // e2's api span: its first allowed copy (20 ms, not the 999 ms one on host b stored before it); e1's 40 ms.
+        Assert.Equal(30e6, map.Nodes.Single(n => n.Name == "api").Stats!.P50Ns, 1e3);
+
+        // A scope nothing matches: an empty map. One hiding an attribute the map is named by: refused.
+        var none = new ScopedTraceQuery(data.Traces, new FixedAccessScope(AccessScope.Of([new AccessRule(2, "Nobody", "@Service = 'nobody'", [])])));
+        Assert.Equal(" | ", Map(await none.GetServiceMapAsync(range, Ct)));
+        var noPeers = new ScopedTraceQuery(data.Traces, new FixedAccessScope(AccessScope.Of([new AccessRule(3, "No peers", "@Resource.host = 'a'", ["`peer.service`"])])));
+        await Assert.ThrowsAsync<AccessDeniedException>(() => noPeers.GetServiceMapAsync(range, Ct));
     }
 
     // A trace with an api span over a db span (an error), and one of a db span alone.
