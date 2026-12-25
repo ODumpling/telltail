@@ -595,6 +595,10 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         // Hiding an attribute the map is named by refuses it, row filter or not.
         (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "Orders", filter = "`http.route` = '/orders/{id}'", hiddenAttributes = new[] { "`server.address`" }, roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
         Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync(Window, Ct)).StatusCode);
+        // Refused before the endpoint runs (the endpoint's sources), not only by the read: a range it would reject is a 403 too.
+        const string Backwards = "/api/traces/service-map?from=2026-12-03T12:30:00Z&to=2026-12-03T11:30:00Z";
+        Assert.Equal(HttpStatusCode.BadRequest, (await _admin.GetAsync(Backwards, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync(Backwards, Ct)).StatusCode);
     }
 
     [Fact]
