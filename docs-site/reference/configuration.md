@@ -346,6 +346,8 @@ See [Tenants](/operations/tenants). Read at startup.
 | `Tenants:Console:Oidc:RequireHttpsMetadata` | `true` | `false` only for a provider on plain HTTP in local testing |
 | `Tenants:Console:Oidc:GroupClaim` | `groups` | ID token claim holding the user's groups |
 | `Tenants:Console:Oidc:SuperAdminGroups` | — | List of `GroupClaim` values that make someone a super-admin (`Tenants:Console:Oidc:SuperAdminGroups:0=telltail-super-admins`), checked at every sign-in. Required with `Authority`: the server doesn't start without one |
+| `Tenants:DatabaseUsers:Enabled` | `false` | In scaled mode, each tenant opens its PostgreSQL and ClickHouse databases as a [user of its own](/operations/tenants#database-users) that can use only them. Needs the right to make users. The embedded store and SQLite ignore it |
+| `Tenants:DatabaseUsers:Secret` | — | What the tenants' database passwords are derived from (they aren't stored). Required while `DatabaseUsers:Enabled`, at least 32 characters, the same on every node. A new one gives every tenant new passwords: [stop all nodes first](/operations/tenants#database-users) |
 
 `Tenants:Defaults` holds settings of this page for every tenant (`Tenants__Defaults__Query__Timeout=00:00:10`), and `Tenants:Settings` those of one, by its name (`Tenants__Settings__acme__Query__Timeout=00:01:00`). [What a tenant is configured with](/operations/tenants#settings) lists what it takes from the server without them, and what can't be set.
 

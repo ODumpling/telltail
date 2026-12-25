@@ -46,6 +46,9 @@ public sealed partial class TenantOptions
     /// <summary>The super-admins' console's own settings: no tenant's reach it (<c>Tenants</c> is the operator's alone).</summary>
     public ConsoleOptions Console { get; set; } = new();
 
+    /// <summary>A database user of its own for each tenant whose stores are on a database server (scaled mode).</summary>
+    public TenantDatabaseUserOptions DatabaseUsers { get; set; } = new();
+
     internal static TenantOptions From(IConfiguration configuration) =>
         configuration.GetSection(SectionName).Get<TenantOptions>() ?? new();
 
@@ -116,6 +119,12 @@ public sealed partial class TenantOptions
         foreach (var problem in Console.Oidc.Problems())
         {
             yield return problem;
+        }
+
+        if (DatabaseUsers.Enabled && (DatabaseUsers.Secret?.Length ?? 0) < TenantDatabaseUserOptions.MinSecretLength)
+        {
+            yield return $"Tenants:DatabaseUsers:Secret must be set, at least {TenantDatabaseUserOptions.MinSecretLength} characters, while Tenants:DatabaseUsers:Enabled is: "
+                + "tenants' database passwords are derived from it.";
         }
     }
 
@@ -212,4 +221,24 @@ public sealed class ConsoleOidcOptions
     /// <summary><see cref="SuperAdminGroups"/> without blanks.</summary>
     internal IReadOnlySet<string> Groups =>
         (SuperAdminGroups ?? []).Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()).ToHashSet(StringComparer.Ordinal);
+}
+
+/// <summary>
+/// <c>Tenants:DatabaseUsers:*</c>: each tenant opens its PostgreSQL and ClickHouse databases as a user of its own that can use
+/// only them, rather than with the server's credentials. Defence in depth: then the database server, too, keeps tenants
+/// apart. Stores in a tenant's folder (embedded events, SQLite metadata) ignore it. <see cref="TenantStorage"/> makes the users.
+/// </summary>
+public sealed class TenantDatabaseUserOptions
+{
+    /// <summary>The shortest <see cref="Secret"/>.</summary>
+    public const int MinSecretLength = 32;
+
+    /// <summary>Off (default): tenants use the server's credentials.</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>
+    /// What tenants' passwords are derived from: they aren't kept anywhere. Required while enabled, at least
+    /// <see cref="MinSecretLength"/> characters, the same on every node. A new one gives every tenant new passwords.
+    /// </summary>
+    public string? Secret { get; set; }
 }
