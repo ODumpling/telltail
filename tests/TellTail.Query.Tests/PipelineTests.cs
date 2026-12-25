@@ -23,6 +23,15 @@ public sealed class PipelineTests
     [InlineData("| parse lower(@Message) 'id=[0-9]+' as id", "| parse lower(@Message) 'id=[0-9]+' as id")]
     [InlineData("| lookup owners on service = @Service | stats count(*) by team", "| lookup owners on service = @Service | stats count(*) by team")]
     [InlineData("| lookup 'owners' on `service` = @Service", "| lookup owners on service = @Service")]
+    [InlineData("| lookup owners on service = StatusCode", "| lookup owners on service = to_text(StatusCode)")]
+    [InlineData("| lookup owners on service = to_text(StatusCode)", "| lookup owners on service = to_text(StatusCode)")]
+    [InlineData("| lookup owners on service = Bytes / 1024 CI", "| lookup owners on service = to_text(Bytes / 1024) ci")]
+    [InlineData("| lookup owners on service = @Service ci | where team = 'core'", "| lookup owners on service = @Service ci | where (team = 'core')")]
+    [InlineData("| eval s = lower(@Service) | lookup owners on service = s ci", "| eval s = lower(@Service) | lookup owners on service = s ci")]
+    [InlineData("| eval c = Code | lookup owners on service = c", "| eval c = Code | lookup owners on service = to_text(c)")]
+    [InlineData("| lookup owners on service = if @Level = 'Error' then Code else Bytes", "| lookup owners on service = to_text(if (@Level = 'Error') then Code else Bytes)")]
+    [InlineData("| lookup owners on service = if @Level = 'Error' then Code else @Service", "| lookup owners on service = if (@Level = 'Error') then Code else @Service")]
+    [InlineData("| eval ci = @Service | lookup owners on service = ci ci", "| eval ci = @Service | lookup owners on service = ci ci")]
     [InlineData("| stats count(*), sum(Bytes) by Http.Route, $route | where Http.Route = '/' and sum(Bytes) > 0", "| stats count(*), sum(Bytes) by Http.Route, $route | where ((Http.Route = '/') and (sum(Bytes) > 0))")]
     [InlineData("| stats count(*) by time(1h) | sort time(1h) desc | limit 3 | limit 5", "| stats count(*) by time(1h) | sort time(1h) desc | limit 3 | limit 5")]
     [InlineData("| stats count(*) as n by @Level | eval share = n / 100 | fields @Level as level, share", "| stats count(*) as n by @Level | eval share = n / 100 | fields @Level as level, share")]
@@ -103,6 +112,10 @@ public sealed class PipelineTests
     [InlineData("| lookup owners on nope = @Service", "Lookup table owners has no column nope; its columns are service, team, tier")]
     [InlineData("| lookup owners on service = 'api'", "lookup looks up a value of each event")]
     [InlineData("| lookup owners service = @Service", "Expected on and the table's key column")]
+    [InlineData("| lookup owners on service = @Timestamp", "lookup looks up a number, text or an attribute, such as lookup owners on service = @Service.")]
+    [InlineData("| lookup owners on service = has(Code)", "lookup looks up a value, not a condition")]
+    [InlineData("| lookup owners on service = 404", "lookup looks up a value of each event")]
+    [InlineData("| lookup owners on service = @Service ci ci", "Expected | and the next stage, or the end of the query")]
     [InlineData("| stats count(*) as n, sum(x) as n", "n is listed twice; name one with as")]
     [InlineData("| stats count(*) by a, time(1m), time(5m)", "Group by one time(...) only")]
     [InlineData("| fields a, a", "a is listed twice")]
@@ -576,6 +589,33 @@ public sealed class PipelineTests
             + "ON tql_j0.tql_j0_k = if(timestamp = timestamp, service, NULL) GROUP BY tql_c0, tql_c1) AS tql_s "
             + "ORDER BY tql_c1 ASC, arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c2))])[1] DESC NULLS LAST, tql_c0 ASC NULLS LAST LIMIT 1",
             SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1").Sql);
+    }
+
+    [Fact]
+    public void Translates_a_lookup_ignoring_case_as_a_join_on_lowered_keys_first_row_first()
+    {
+        var query = TqlParser.ParseAggregate("| lookup owners on service = @Service ci | fields team", lookups: Owners());
+        Assert.Equal(
+            "SELECT tql_j0_0 AS tql_o0 FROM events LEFT JOIN (SELECT lower(tql_j0_r[1]) AS tql_j0_k, tql_j0_r[2] AS tql_j0_0, tql_j0_r[3] AS tql_j0_1 FROM "
+            + "(SELECT arg_min(tql_j0_r, tql_j0_i) AS tql_j0_r FROM (SELECT unnest(tql_j0_l) AS tql_j0_r, generate_subscripts(tql_j0_l, 1) AS tql_j0_i "
+            + "FROM (SELECT flatten([from_json($tql0, '[[\"VARCHAR\"]]')]) AS tql_j0_l)) GROUP BY lower(tql_j0_r[1])) AS tql_j0_u) AS tql_j0 "
+            + "ON tql_j0.tql_j0_k = lower(service) ORDER BY timestamp DESC, id DESC LIMIT 1",
+            SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1").Sql);
+        Assert.Equal(
+            "SELECT tql_j0_0 AS tql_o0 FROM events LEFT JOIN (SELECT lowerUTF8(replaceAll(replaceAll(tql_j0_r[1], 'İ', 'I'), 'Σ', 'σ')) AS tql_j0_k, tql_j0_r[2] AS tql_j0_0, tql_j0_r[3] AS tql_j0_1 FROM "
+            + "(SELECT argMin(tql_j0_e, tql_j0_i) AS tql_j0_r FROM (SELECT arrayConcat(JSONExtract({tql0:String}, 'Array(Array(Nullable(String)))')) AS tql_j0_l) "
+            + "ARRAY JOIN tql_j0_l AS tql_j0_e, arrayEnumerate(tql_j0_l) AS tql_j0_i GROUP BY lowerUTF8(replaceAll(replaceAll(tql_j0_e[1], 'İ', 'I'), 'Σ', 'σ')))) AS tql_j0 "
+            + "ON tql_j0.tql_j0_k = if(timestamp = timestamp, lowerUTF8(replaceAll(replaceAll(service, 'İ', 'I'), 'Σ', 'σ')), NULL) ORDER BY timestamp DESC, toString(id) DESC LIMIT 1",
+            SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1").Sql);
+    }
+
+    [Fact]
+    public void A_lookup_by_a_number_joins_on_its_text()
+    {
+        var query = TqlParser.ParseAggregate("| lookup owners on service = Code | fields team", lookups: Owners());
+        var sql = SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1").Sql;
+        Assert.Contains("ON tql_j0.tql_j0_k = coalesce(CASE WHEN json_type(attributes, $tql1) = 'VARCHAR'", sql, StringComparison.Ordinal);
+        Assert.Contains("CAST(CASE WHEN json_type(attributes, $tql1) IN ('BIGINT', 'UBIGINT')", sql, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -29,6 +29,12 @@ public sealed class FunctionTests
     [InlineData("@Timestamp > now() - 1d + 1d", "(@Timestamp > now())")]
     [InlineData("to_number(Code) > 5", "(to_number(Code) > 5)")]
     [InlineData("To_Number(extract(@Message, '(\\d+)')) * 2 = 4", "((to_number(extract(@Message, '(\\d+)')) * 2) = 4)")]
+    [InlineData("to_text(StatusCode) = '404'", "(to_text(StatusCode) = '404')")]
+    [InlineData("TO_TEXT(Elapsed / 1000) = '1.5'", "(to_text(Elapsed / 1000) = '1.5')")]
+    [InlineData("to_text(@Message) = to_text(-Elapsed)", "(to_text(@Message) = to_text(-Elapsed))")]
+    [InlineData("starts_with(to_text(if a = 1 then b else 2), '4')", "starts_with(to_text(if (a = 1) then b else 2), '4')")]
+    [InlineData("to_text(to_text(Code)) = 'x'", "(to_text(to_text(Code)) = 'x')")]
+    [InlineData("to_text(Items[?]) = '1' ", "(to_text(Items[?]) = '1')")]
 
     // Without '(' a function's name is an attribute.
     [InlineData("length = 1 and lower = 'x'", "((length = 1) and (lower = 'x'))")]
@@ -79,6 +85,15 @@ public sealed class FunctionTests
     [InlineData("to_number(5) = 5", "to_number() works on text; 5 is a number", 10, 1)]
     [InlineData("to_number(a)", "Expected a condition", 0, 12)]
     [InlineData("to_number(a) = '5'", "to_number(a) is a number and '5' is text", 0, 18)]
+    [InlineData("to_text(5) = '5'", "to_text takes a number, text or an attribute, such as to_text(StatusCode).", 8, 1)]
+    [InlineData("to_text('x') = 'x'", "to_text takes a number, text or an attribute", 8, 3)]
+    [InlineData("to_text(null) = 'x'", "to_text takes a number, text or an attribute", 8, 4)]
+    [InlineData("to_text(true) = 'x'", "to_text takes a number, text or an attribute", 8, 4)]
+    [InlineData("to_text(@Timestamp) = 'x'", "to_text takes a number, text or an attribute", 8, 10)]
+    [InlineData("to_text(@Id) = 'x'", "to_text takes a number, text or an attribute", 8, 3)]
+    [InlineData("to_text(a = 1) = 'x'", "to_text takes a number, text or an attribute", 8, 5)]
+    [InlineData("to_text(a, b) = 'x'", "to_text() takes one argument, such as to_text(StatusCode)", 0, 13)]
+    [InlineData("to_text(a) = 5", "to_text(a) is text and 5 is a number", 0, 14)]
     public void Reports_function_errors(string tql, string message, int start, int length)
     {
         var error = Assert.Throws<TqlException>(() => TqlParser.Parse(tql));
@@ -198,6 +213,75 @@ public sealed class FunctionTests
     [InlineData("4\n", null)]
     [InlineData("", null)]
     public void To_number_in_memory(string text, double? number) => Assert.Equal(number, TqlNumber.Parse(text));
+
+    [Theory]
+    [InlineData(404.0, "404")]
+    [InlineData(-0.0, "0")]
+    [InlineData(1e3, "1000")]
+    [InlineData(0.1 + 0.2, "0.3")]
+    [InlineData(1.5, "1.5")]
+    [InlineData(-1.5, "-1.5")]
+    [InlineData(0.000001, "0.000001")]
+    [InlineData(1.23e-5, "0.000012")]
+    [InlineData(-0.0000004, "0")]
+    [InlineData(2.5e-7, "0")]
+    [InlineData(0.9999995, "1")]
+    [InlineData(-0.9999996, "-1")]
+    [InlineData(1.0000005, "1.000001")]
+    [InlineData(123456789.123456, "123456789.123456")]
+    [InlineData(4503599627370495.5, "4503599627370495.5")]
+    [InlineData(9007199254740993.0, "9007199254740992")]
+    [InlineData(-9.223372036854775808e18, "-9223372036854775808")]
+    [InlineData(9.223372036854775808e18, "9223372036854775808")]
+    [InlineData(18446744073709549568.0, "18446744073709549568")]
+    [InlineData(18446744073709551615.0, null)]
+    [InlineData(-9.2233720368547778e18, null)]
+    [InlineData(1e20, null)]
+    [InlineData(double.PositiveInfinity, null)]
+    [InlineData(double.NaN, null)]
+    public void To_text_writes_a_number_with_integers(double number, string? text) => Assert.Equal(text, TqlText.Number(number));
+
+    [Fact]
+    public void To_text_reads_an_attribute_by_its_type_on_both_dialects()
+    {
+        var query = TqlParser.Parse("to_text(StatusCode) = '404'");
+        Assert.Equal(
+            "coalesce(coalesce(CASE WHEN json_type(attributes, $tql0) = 'VARCHAR' THEN json_extract_string(attributes, $tql0) END, "
+            + "CAST(CASE WHEN json_type(attributes, $tql0) IN ('BIGINT', 'UBIGINT') THEN CAST(json_extract_string(attributes, $tql0) AS HUGEINT) END AS VARCHAR), "
+            + "list_transform([CASE WHEN json_type(attributes, $tql0) IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN CAST(json_extract_string(attributes, $tql0) AS DOUBLE) END], lambda tql_l0: "
+            + "list_transform([floor((abs(tql_l0) - trunc(abs(tql_l0))) * CAST(1000000 AS DOUBLE) + CAST(0.5 AS DOUBLE))], lambda tql_l0f: "
+            + "CASE WHEN NOT isfinite(tql_l0) THEN NULL WHEN tql_l0 = trunc(tql_l0) THEN CASE WHEN tql_l0 >= -9.223372036854775808e18 AND tql_l0 < 9.223372036854775808e18 "
+            + "THEN CAST(CAST(tql_l0 AS BIGINT) AS VARCHAR) WHEN tql_l0 >= 0 AND tql_l0 < 1.8446744073709551616e19 THEN CAST(CAST(tql_l0 AS UBIGINT) AS VARCHAR) END "
+            + "ELSE CASE WHEN tql_l0 < 0 AND (trunc(abs(tql_l0)) > 0 OR tql_l0f > 0) THEN '-' ELSE '' END || CAST(CAST(trunc(abs(tql_l0)) AS BIGINT) + CASE WHEN tql_l0f = 1000000 THEN 1 ELSE 0 END AS VARCHAR) "
+            + "|| CASE WHEN tql_l0f > 0 AND tql_l0f < 1000000 THEN '.' || rtrim(lpad(CAST(CAST(tql_l0f AS BIGINT) AS VARCHAR), 6, '0'), '0') ELSE '' END END)[1])[1], "
+            + "CASE WHEN CASE WHEN json_type(attributes, $tql0) = 'BOOLEAN' THEN CAST(json_extract_string(attributes, $tql0) AS BOOLEAN) END THEN 'true' "
+            + "WHEN NOT CASE WHEN json_type(attributes, $tql0) = 'BOOLEAN' THEN CAST(json_extract_string(attributes, $tql0) AS BOOLEAN) END THEN 'false' END) = $tql1, false)",
+            SqlTranslator.Translate(query, DuckDbDialect.Instance).Sql);
+
+        // One walk of the path, with the exact integer, for all four reads.
+        var clickHouse = SqlTranslator.Translate(query, ClickHouseDialect.Instance).Sql;
+        Assert.StartsWith("coalesce(arrayMap(tql_v0_0 -> coalesce(if(JSONType(tupleElement(tql_v0_0, 1)) = 'String'", clickHouse, StringComparison.Ordinal);
+        Assert.Contains("toString(tupleElement(tql_v0_0, 2))", clickHouse, StringComparison.Ordinal);
+        // Every conversion to an integer reads the number made finite (tql_l0s): inside a lambda, multiIf runs each branch.
+        Assert.Contains(
+            "arrayMap(tql_l0s -> arrayMap(tql_l0f -> multiIf(isNull(tql_l0) OR NOT isFinite(tql_l0), NULL, tql_l0 = trunc(tql_l0), "
+            + "multiIf(tql_l0 >= -9.223372036854775808e18 AND tql_l0 < 9.223372036854775808e18, toString(toInt64(tql_l0s)), "
+            + "tql_l0 >= 0 AND tql_l0 < 1.8446744073709551616e19, toString(toUInt64(tql_l0s)), NULL), concat(if(tql_l0 < 0 AND (trunc(abs(tql_l0s)) > 0 OR tql_l0f > 0), '-', ''), "
+            + "toString(toInt64(trunc(abs(tql_l0s))) + if(tql_l0f = 1000000, 1, 0)), if(tql_l0f > 0 AND tql_l0f < 1000000, concat('.', replaceRegexpOne(leftPad(toString(toInt64(tql_l0f)), 6, '0'), '0+$', '')), ''))), "
+            + "[floor((abs(tql_l0s) - trunc(abs(tql_l0s))) * toFloat64(1000000) + toFloat64(0.5))])[1], [if(isFinite(tql_l0), tql_l0, 0)])[1]",
+            clickHouse,
+            StringComparison.Ordinal);
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(clickHouse, "arrayFold"));
+    }
+
+    [Fact]
+    public void To_text_of_text_is_the_text_and_of_a_number_its_number_text()
+    {
+        Assert.Equal("coalesce(message = $tql0, false)", SqlTranslator.Translate(TqlParser.Parse("to_text(@Message) = 'x'"), DuckDbDialect.Instance).Sql);
+        var number = SqlTranslator.Translate(TqlParser.Parse("to_text(length(@Message)) = '1'"), ClickHouseDialect.Instance).Sql;
+        Assert.StartsWith("coalesce(arrayMap(tql_l0 -> arrayMap(tql_l0s -> arrayMap(tql_l0f -> multiIf(isNull(tql_l0) OR NOT isFinite(tql_l0)", number, StringComparison.Ordinal);
+        Assert.Contains("[toFloat64(lengthUTF8(message))])[1] = {tql0:String}, false)", number, StringComparison.Ordinal);
+    }
 
     [Fact]
     public void Now_is_bound_as_the_time_the_query_is_translated_at()
