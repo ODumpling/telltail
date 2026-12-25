@@ -589,9 +589,15 @@ export const unquoted = (query: string) => query.replace(/'(?:[^']|'')*'|"(?:[^"
 /** A piped query's stages, by their keywords (lower case), in order. */
 const stagesOf = (query: string) => unquoted(query).split('|').slice(1).map((stage) => /^\s*([\p{L}_]+)/u.exec(stage)?.[1].toLowerCase())
 
-/** Whether an aggregate query has `order by` (outside strings and quoted names), or a piped one a `sort` stage. */
-export const hasOrderBy = (query: string) =>
-  isPipelineQuery(query) ? stagesOf(query).includes('sort') : /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(unquoted(query))
+/**
+ * Whether an aggregate query has `order by` (outside strings and quoted names), or a piped one a `sort` stage that orders
+ * its result: after its last `stats` (one before it sorts the rows that `stats` groups, not the result).
+ */
+export const hasOrderBy = (query: string) => {
+  if (!isPipelineQuery(query)) return /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(unquoted(query))
+  const stages = stagesOf(query)
+  return stages.slice(stages.lastIndexOf('stats') + 1).includes('sort')
+}
 
 /**
  * Whether an aggregate query has `having` or `limit` (outside strings and quoted names), or a piped query a `limit`

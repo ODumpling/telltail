@@ -150,9 +150,14 @@ public static class TqlTree
         FunctionCall f => f.Arguments,
         AggregateQuery q => [.. q.Aggregates, .. Optional(q.Where), .. q.GroupBy, .. Optional(q.Having), .. q.OrderBy, .. Optional(q.Pipeline)],
 
-        // What runs: the conditions, lookups, the order (the last sort's) and the columns; the stats stage's aggregates and
-        // keys are the query's, and the fields are counted where they are used.
-        Pipeline p => [.. p.Stages.OfType<WhereStage>(), .. p.Lookups, .. p.Order, .. p.Columns.Select(c => c.Value)],
+        // What runs: the conditions, lookups, later stats' aggregates and keys, the sorts run (each part's last before a
+        // limit, and the result's) and the columns; the first stats' aggregates and keys are the query's, and the fields are
+        // counted where they are used.
+        Pipeline p =>
+        [
+            .. p.Stages.OfType<WhereStage>(), .. p.Lookups, .. p.StatsStages.Skip(1).SelectMany(s => s.Aggregates.Concat<TqlNode>(s.Keys)),
+            .. p.SortsRun, .. p.Columns.Select(c => c.Value),
+        ],
         WhereStage w => [w.Condition],
         LookupStage l => [l.Value],
         Aggregate a => Optional(a.Argument),

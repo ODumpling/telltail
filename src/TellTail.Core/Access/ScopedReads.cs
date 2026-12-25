@@ -110,8 +110,8 @@ public sealed class ScopedEventQuery(IEventQuery inner, IAccessScopeSource sourc
 /// <summary>
 /// Traces through a caller's <see cref="AccessScope"/>: only spans within the scope's filter are matched, summarized
 /// and returned (the stores apply it, <see cref="TraceSearch.Scope"/>), hidden attributes refused in the filter and
-/// removed from spans. The service map, made of spans it can't narrow, is refused to a scope that filters rows, and to
-/// one hiding an attribute it reads.
+/// removed from spans. The service map is made of the allowed spans only (<see cref="ServiceMapQuery.Scope"/>), and is
+/// refused to a scope hiding an attribute it reads (<see cref="ServiceMapAttributes"/>).
 /// </summary>
 public sealed class ScopedTraceQuery(ITraceQuery inner, IAccessScopeSource source) : ITraceQuery
 {
@@ -152,8 +152,17 @@ public sealed class ScopedTraceQuery(ITraceQuery inner, IAccessScopeSource sourc
 
     public async Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default)
     {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered, ServiceMapAttributes);
-        return await inner.GetServiceMapAsync(query, cancellationToken);
+        ArgumentNullException.ThrowIfNull(query);
+        var scope = await source.GetAsync(cancellationToken);
+        if (!scope.IsRestricted)
+        {
+            return await inner.GetServiceMapAsync(query, cancellationToken);
+        }
+
+        // What a call is to is shown as is: it can't be stripped of a hidden attribute it is named by.
+        scope.Demand(AccessNeed.Scoped, ServiceMapAttributes);
+        scope.CheckReads(query.Scope);
+        return await inner.GetServiceMapAsync(query with { Scope = scope.RestrictSpans(query.Scope) }, cancellationToken);
     }
 }
 

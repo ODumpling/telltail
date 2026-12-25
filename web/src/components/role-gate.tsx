@@ -21,6 +21,9 @@ export function IfAllowed({ need, children }: { need: AccessNeed; children: Reac
   return accessAllows(data, need) ? children : null
 }
 
+// Reads a row filter narrows: refused only for a hidden attribute they are made from (or a policy that can't be applied).
+const narrowedByRowFilters: AccessNeed[] = ['servicePerformance', 'serviceMap']
+
 /**
  * Renders `children` only when the user's access policies allow what the page `need`s (`accessAllows`); others get a
  * short explanation (UI only: the server refuses the reads).
@@ -32,7 +35,7 @@ export function AccessGate({ need, children }: { need: AccessNeed; children: Rea
     <p role="alert" className="p-6 text-sm text-muted-foreground">
       {need === 'metrics'
         ? 'An access policy limits what you can read, so this page isn’t available to you.'
-        : data?.user?.access?.filtersRows || data?.user?.access?.problem
+        : data?.user?.access?.problem || (data?.user?.access?.filtersRows && !narrowedByRowFilters.includes(need))
           ? 'An access policy limits which events and spans you can read, so this page isn’t available to you.'
           : 'An access policy hides attributes this page is made from, so it isn’t available to you.'}{' '}
       Ask an Admin if you need it.

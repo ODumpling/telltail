@@ -371,7 +371,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.True(access.GetProperty("filtersRows").GetBoolean());
         Assert.Equal(["@Resource.host.name", "Email", "Tenant"], access.GetProperty("hidden").EnumerateArray().Select(p => p.GetString()));
         Assert.Equal(
-            ["errors", "serviceMap", "profiles", "httpChecks", "storage", "metrics"],
+            ["errors", "profiles", "httpChecks", "storage", "metrics"],
             access.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
 
         // An Admin listed by user, or by a role they get later, reads everything.
@@ -393,7 +393,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
 
         foreach (var path in new[]
         {
-            "/api/errors", "/api/traces/service-map", "/api/profiles/types", "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x",
+            "/api/errors", "/api/profiles/types", "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x",
             "/api/http-checks", "/api/http-checks/1",
         })
         {
@@ -563,6 +563,42 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         var latency = await viewer.GetFromJsonAsync<ServicePerformanceEndpoints.LatencyDto>($"/api/traces/services/checkout/latency?{Window}", Ct);
         Assert.Empty(latency!.Buckets);
         Assert.Equal("checkout 1/1", await ServicesAsync(_admin));
+    }
+
+    [Fact]
+    public async Task The_service_map_shows_only_the_spans_a_policy_allows()
+    {
+        // checkout's GET /orders/{id} (a server span, failed) over a client span, at 12:00.
+        var traceId = OtlpTraceTests.NewTraceId();
+        (await _server.CreateClient().PostAsync("/v1/traces", OtlpTraceTests.Protobuf(OtlpTraceTests.Request(traceId)), Ct)).EnsureSuccessStatusCode();
+        var policy = await PolicyAsync(new { name = "Orders", filter = "`http.route` = '/orders/{id}'", roles = new[] { Role.Viewer } });
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        const string Window = "/api/traces/service-map?from=2026-12-03T11:30:00Z&to=2026-12-03T12:30:00Z";
+
+        // Each node: its requests/errors.
+        static string Nodes(JsonElement map) =>
+            string.Join(", ", map.GetProperty("nodes").EnumerateArray().Select(n =>
+                $"{n.GetProperty("name").GetString()} {n.GetProperty("stats").GetProperty("requests").GetInt64()}/{n.GetProperty("stats").GetProperty("errors").GetInt64()}"));
+
+        Assert.Equal("checkout 1/1", Nodes(await _admin.GetFromJsonAsync<JsonElement>(Window, Ct)));
+        Assert.Equal("checkout 1/1", Nodes(await viewer.GetFromJsonAsync<JsonElement>(Window, Ct)));
+
+        // Only the client span: it is the entry (its failed parent isn't read), so checkout has a request without an error.
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "Orders", filter = "not has(`http.route`)", roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal("checkout 1/0", Nodes(await viewer.GetFromJsonAsync<JsonElement>(Window, Ct)));
+
+        // A filter none of its spans match: an empty map, though the admin sees it.
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "Orders", filter = "`http.route` = '/other'", roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal("", Nodes(await viewer.GetFromJsonAsync<JsonElement>(Window, Ct)));
+        Assert.Equal("checkout 1/1", Nodes(await _admin.GetFromJsonAsync<JsonElement>(Window, Ct)));
+
+        // Hiding an attribute the map is named by refuses it, row filter or not.
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "Orders", filter = "`http.route` = '/orders/{id}'", hiddenAttributes = new[] { "`server.address`" }, roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync(Window, Ct)).StatusCode);
+        // Refused before the endpoint runs (the endpoint's sources), not only by the read: a range it would reject is a 403 too.
+        const string Backwards = "/api/traces/service-map?from=2026-12-03T12:30:00Z&to=2026-12-03T11:30:00Z";
+        Assert.Equal(HttpStatusCode.BadRequest, (await _admin.GetAsync(Backwards, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync(Backwards, Ct)).StatusCode);
     }
 
     [Fact]
@@ -1046,9 +1082,9 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         var (ed, edAccess) = await SignInWithAnswerAsync("ed");
         Assert.Equal(["Tenant A"], edAccess.GetProperty("policies").EnumerateArray().Select(p => p.GetString()));
         Assert.True(edAccess.GetProperty("filtersRows").GetBoolean());
-        // What a row filter can't narrow, and metrics; not service performance, which it narrows.
+        // What a row filter can't narrow, and metrics; not service performance or the service map, which it narrows.
         Assert.Equal(
-            ["errors", "serviceMap", "profiles", "httpChecks", "storage", "metrics"],
+            ["errors", "profiles", "httpChecks", "storage", "metrics"],
             edAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
 
         // A policy that only hides an attribute the service map is made from: the map is refused (and metrics, as to anyone

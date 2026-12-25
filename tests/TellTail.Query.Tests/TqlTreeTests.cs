@@ -58,6 +58,9 @@ public sealed class TqlTreeTests
     [InlineData("select count(*)", 2)]
     [InlineData("select count(*) where a = 1", 5)]
     [InlineData("select sum(Bytes), first(a.b) where a = 1 group by time(5m), @Service having count(*) > 1 order by sum(Bytes) desc", 19)]
+    [InlineData("| stats count(*) as n by @Service | stats sum(n) by n % 2 as odd | sort sum(n)", 20)]
+    [InlineData("| stats count(*) as n by @Service | sort n | stats sum(n) by n % 2 as odd | sort sum(n)", 20)]
+    [InlineData("| stats count(*) as n by @Service | sort n | limit 3 | stats sum(n) by n % 2 as odd | sort sum(n)", 23)]
     public void Size_counts_an_aggregate_querys_select_group_by_having_and_order_by(string query, int size) =>
         Assert.Equal(size, TqlParser.ParseAggregate(query).Size());
 

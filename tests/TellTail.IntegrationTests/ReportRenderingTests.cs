@@ -581,6 +581,17 @@ public sealed partial class ReportRenderingTests
     [InlineData(double.NaN, "NaN")]
     public void Numbers_read_as_in_the_web_app(double value, string expected) => Assert.Equal(expected, PanelData.Number(value));
 
+    // As web/src/lib/api.ts hasOrderBy: a piped query's sort orders the result only after its last stats.
+    [Theory]
+    [InlineData("select count(*) group by time(1h), @Service order by count(*) desc", true)]
+    [InlineData("select count(*) group by time(1h), @Service", false)]
+    [InlineData("| stats count(*) by time(1h), @Service | sort count(*) desc", true)]
+    [InlineData("| sort @Timestamp | eval x = 1", true)]
+    [InlineData("| stats count(*) as n by @Service, time(1h) | sort n | stats max(n) by @Service, time(1d)", false)]
+    [InlineData("| stats count(*) as n by @Service, time(1h) | sort n desc | limit 3 | stats sum(n) by time(1d) | sort sum(n)", true)]
+    [InlineData("| stats count(*) by @Service | where @Service = '| sort x'", false)]
+    public void A_sort_orders_the_result_after_the_last_stats(string query, bool ordered) => Assert.Equal(ordered, PanelData.HasOrderBy(query));
+
     [GeneratedRegex(@"/Type /Page\b(?!s)")]
     private static partial Regex PageObject();
 
