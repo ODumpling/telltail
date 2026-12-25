@@ -177,6 +177,8 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         Assert.True(there == 0 && said.Contains("There already: acme.", StringComparison.Ordinal), said);
         Assert.Contains("What its move left (its state file) is deleted now.", said, StringComparison.Ordinal);
         Assert.False(File.Exists(leftover));
+        var cleaned = (await new TenantRegistry(storage, TimeProvider.System).AuditAsync(null, 100, Ct)).First(e => e.Action == TenantAuditActions.TenantMigrate);
+        Assert.Equal((AuditOutcome.Success, "events → ClickHouse: there already; its state file deleted"), (cleaned.Outcome, cleaned.Details));
 
         await using var server = TellTailFactory.WithDataPath(_data, after);
         await server.SuperAdminAsync();
@@ -236,10 +238,12 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
 
         (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
         Assert.True(exitCode == 0 && output.Contains("There already: acme.", StringComparison.Ordinal), output);
-        Assert.Contains("Its databases are handed to its users (Tenants:DatabaseUsers).", output, StringComparison.Ordinal);
+        Assert.Contains("Its databases are checked to be its users' (Tenants:DatabaseUsers).", output, StringComparison.Ordinal);
         var details = (await registry.AuditAsync(null, 100, Ct)).Where(e => e.Action == TenantAuditActions.TenantMigrate).Select(e => (e.Outcome, e.Details)).ToList();
-        Assert.Equal((AuditOutcome.Success, "events → ClickHouse: there already; its databases handed to its users"), details[0]);
-        Assert.StartsWith("events → ClickHouse: there already; left to do: its database users couldn't be made", details[1].Details, StringComparison.Ordinal);
+        Assert.Equal([AuditOutcome.Failure, AuditOutcome.Failure, AuditOutcome.Success], details.Select(d => d.Outcome));
+        Assert.Contains("isn't there, or isn't marked as its own", details[0].Details, StringComparison.Ordinal);
+        Assert.Contains("Secret must be set", details[1].Details, StringComparison.Ordinal);
+        Assert.All(details.Take(2), d => Assert.StartsWith("events → ClickHouse: there already; left to do: its database users couldn't be made", d.Details, StringComparison.Ordinal));
         var own = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), _data);
         using var clickHouse = new ClickHouse.Driver.ClickHouseClient(own.Of(tenant).ClickHouse!);
         Assert.Equal(1UL, Convert.ToUInt64(await clickHouse.ExecuteScalarAsync("SELECT count() FROM events", cancellationToken: Ct), System.Globalization.CultureInfo.InvariantCulture));

@@ -232,20 +232,20 @@ public static class MigrateCommand
                 await (named ? error : output).WriteLineAsync("  What its move left (its state file) is deleted now.");
             }
 
+            // Checked on every run, as on every start: said, not audited (a start doesn't either), as it seldom changes anything.
             if (handedOver)
             {
-                await (named ? error : output).WriteLineAsync("  Its databases are handed to its users (Tenants:DatabaseUsers).");
+                await (named ? error : output).WriteLineAsync("  Its databases are checked to be its users' (Tenants:DatabaseUsers).");
             }
 
             // In the console's audit log, where the move said what it left.
-            if (deleted || handedOver || left is not null)
+            if (deleted || left is not null)
             {
-                var done = string.Join(" and ", new[] { deleted ? "its state file deleted" : null, handedOver ? "its databases handed to its users" : null }.OfType<string>());
                 try
                 {
                     await TenantCommand.AuditAsync(
                         registry, TenantAuditActions.TenantMigrate, TenantConsole.TargetOf(tenant),
-                        $"{what} → {to}: there already" + (done.Length == 0 ? "" : $"; {done}") + (left is null ? "" : $"; left to do: {left}"),
+                        $"{what} → {to}: there already" + (deleted ? "; its state file deleted" : "") + (left is null ? "" : $"; left to do: {left}"),
                         CancellationToken.None, left is null ? AuditOutcome.Success : AuditOutcome.Failure);
                 }
                 catch (Exception e)
