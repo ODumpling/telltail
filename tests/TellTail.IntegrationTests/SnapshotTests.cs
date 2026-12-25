@@ -2678,6 +2678,64 @@ public sealed class SnapshotStoreTests : IDisposable
         Assert.True(File.Exists(canary));
     }
 
+    // A crafted rollup_segments catalog (consistent checksums) naming a file outside segments/rollups/, or one the manifest
+    // lacks: refused, nothing committed, the file named untouched.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_rollup_catalog_naming_a_file_the_snapshot_lacks_is_refused(bool outside)
+    {
+        var canary = Path.Combine(_scratch, "canary.parquet");
+        Guid key;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            var day = new DateTimeOffset(Now.UtcDateTime.Date.AddDays(-12), TimeSpan.Zero);
+            await Seal(store, day.AddHours(3), "alpha", 3);
+            var shape = TellTail.Query.Rollups.RollupShape.Parse("select count(*)", TimeSpan.FromHours(1));
+            key = Guid.NewGuid();
+            await store.StartRollupAsync(key, shape.Signature, day, cancellationToken: Ct);
+            await store.WriteRollupAsync(new TellTail.Core.Rollups.RollupWrite(key, shape, day, day.AddDays(1), Advance: true), Ct);
+            Assert.Equal(1, (await store.SealRollupsAsync(Now, Ct)).Sealed);
+            File.Copy(Path.Combine(_dataPath, (await store.ListRollupSegmentsAsync(key, Ct)).Single().Path), canary);
+            await EventSnapshots.CreateAsync(store, new DirectorySnapshotTarget(_destination), Now, "test", Ct);
+        }
+
+        var named = outside ? canary.Replace("\\", "/", StringComparison.Ordinal) : $"segments/rollups/{key:D}/seg-not-in-the-snapshot.parquet";
+        await EditManifest(json =>
+        {
+            var manifest = JsonNode.Parse(json)!;
+            var table = manifest["tables"]!.AsArray().Single(t => (string)t!["name"]! == "rollup_segments")!;
+            var file = Path.Combine(_destination, (string)table["key"]!);
+            var edited = file + ".edited.parquet";
+            using (var db = new DuckDBConnection("DataSource=:memory:"))
+            {
+                db.Open();
+                using var command = db.CreateCommand();
+                command.CommandText =
+                    $"COPY (SELECT * REPLACE ('{named}' AS path) FROM read_parquet('{file.Replace("\\", "/", StringComparison.Ordinal)}')) TO '{edited.Replace("\\", "/", StringComparison.Ordinal)}' (FORMAT parquet)";
+                command.ExecuteNonQuery();
+            }
+
+            File.Move(edited, file, overwrite: true);
+            var bytes = File.ReadAllBytes(file);
+            table["size"] = bytes.Length;
+            table["sha256"] = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+            return manifest.ToJsonString();
+        });
+
+        var error = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.RestoreAsync(new DirectorySnapshotTarget(_destination), null, _restorePath, null, Ct));
+
+        Assert.Equal(SnapshotError.Damaged, error.Error);
+        Assert.Contains("rollup segment file its manifest doesn't have", error.Message, StringComparison.Ordinal);
+        using (var restored = DuckDbEventStore.Open(_restorePath))
+        {
+            Assert.Empty(await restored.ListRollupSegmentsAsync(null, Ct));
+            await restored.ExpireRollupAsync(key, Now, Ct);
+        }
+
+        Assert.True(File.Exists(canary));
+    }
+
     [Fact]
     public async Task Once_the_catalog_is_committed_a_failure_after_it_keeps_the_files()
     {

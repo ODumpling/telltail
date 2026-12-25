@@ -21,6 +21,7 @@ namespace TellTail.Storage.Embedded;
 // (under its query lease) still has them; a crash leaves uncataloged files, which the next open deletes. Reads list the
 // files in the same transaction they read the hot rows in, so a seal or unseal committing meanwhile neither hides nor
 // doubles a bucket. Rollup files are never archived to object storage, and aren't signals: no shredding, no blooms.
+// AdvanceRollupAsync isn't under _rollupLock: it only moves a watermark forward, changing no rows or files.
 public sealed partial class DuckDbEventStore
 {
     /// <summary>Where rollup segment files are: <c>segments/rollups/&lt;data key&gt;/seg-&lt;uuidv7&gt;.parquet</c>.</summary>
@@ -62,7 +63,8 @@ public sealed partial class DuckDbEventStore
     // Serializes everything that changes a rollup's rows or files (see the file comment).
     private readonly SemaphoreSlim _rollupLock = new(1, 1);
 
-    // When a write last unsealed each (key, UTC day): not sealed again until RollupResealAfter later. Lost on restart: harmless.
+    // When a write last unsealed each (key, UTC day), by RollupClock: not sealed again until RollupResealAfter later. Lost on
+    // restart: harmless.
     private readonly ConcurrentDictionary<(Guid Key, DateTimeOffset Day), DateTimeOffset> _rollupUnsealed = new();
 
     /// <summary>
@@ -85,16 +87,33 @@ public sealed partial class DuckDbEventStore
             var budget = RollupFilesPerPass;
             int sealedFiles = 0, merged = 0;
             long rows = 0;
+
+            // A day that fails to seal doesn't hold the others back: its key is skipped for the rest of the pass, the rest
+            // are sealed and compacted, and the pass then fails with the first error (to be logged, and tried again).
+            var failures = new List<Exception>();
+            var failedKeys = new HashSet<Guid>();
             foreach (var (key, day) in days.Take(budget))
             {
-                var written = await RetryScanRaceAsync(() => SealRollupDayAsync(key, day, cancellationToken), cancellationToken);
-                if (written > 0)
+                budget--;
+                if (failedKeys.Contains(key))
                 {
-                    sealedFiles++;
-                    rows += written;
+                    continue;
                 }
 
-                budget--;
+                try
+                {
+                    var written = await RetryScanRaceAsync(() => SealRollupDayAsync(key, day, cancellationToken), cancellationToken);
+                    if (written > 0)
+                    {
+                        sealedFiles++;
+                        rows += written;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    failedKeys.Add(key);
+                    failures.Add(new InvalidOperationException(string.Create(CultureInfo.InvariantCulture, $"Rollup {key}'s day {day:yyyy-MM-dd} couldn't be sealed: {ex.Message}"), ex));
+                }
             }
 
             if (budget > 0)
@@ -106,6 +125,11 @@ public sealed partial class DuckDbEventStore
             if (sealedFiles + merged > 0)
             {
                 await CheckpointAsync(cancellationToken);
+            }
+
+            if (failures.Count > 0)
+            {
+                throw failures.Count == 1 ? failures[0] : new AggregateException(failures);
             }
 
             return new RollupSealResult(sealedFiles, merged, rows, More: days.Count > RollupFilesPerPass || budget <= 0);
@@ -122,6 +146,9 @@ public sealed partial class DuckDbEventStore
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
         var cutoff = now - sealing.Age;
+
+        // Unseals are stamped by RollupClock (a write has no `now` of its own), so the reseal guard reads it too.
+        var wallClock = RollupClock();
         command.CommandText =
             $"SELECT r.key, {BucketDay} AS day, any_value(s.watermark) FROM rollup_rows r JOIN rollup_state s ON s.key = r.key "
             + "WHERE bucket < $cutoff" + (sealing.ToWatermark ? " AND bucket < s.watermark" : "") + " GROUP BY ALL ORDER BY day, r.key";
@@ -138,7 +165,7 @@ public sealed partial class DuckDbEventStore
                 continue;
             }
 
-            if (sealing.Reseal is { } reseal && _rollupUnsealed.TryGetValue((key, start), out var unsealed) && unsealed > now - reseal)
+            if (sealing.Reseal is { } reseal && _rollupUnsealed.TryGetValue((key, start), out var unsealed) && unsealed > wallClock - reseal)
             {
                 continue;
             }
@@ -147,7 +174,7 @@ public sealed partial class DuckDbEventStore
         }
 
         // Forget unseals long past (they no longer hold anything back).
-        foreach (var entry in _rollupUnsealed.Where(e => e.Value <= now - RollupResealAfter))
+        foreach (var entry in _rollupUnsealed.Where(e => e.Value <= wallClock - RollupResealAfter))
         {
             _rollupUnsealed.TryRemove(entry);
         }
@@ -207,6 +234,9 @@ public sealed partial class DuckDbEventStore
     /// <summary>For tests: a read's hold on segment files (<see cref="SegmentFileReaper.Enter"/>), as a query takes.</summary>
     internal IDisposable EnterReaderForTests() => _reaper.Enter();
 
+    /// <summary>The clock unseals are stamped and the reseal guard read by (the wall clock; tests move it).</summary>
+    internal Func<DateTimeOffset> RollupClock { get; set; } = () => DateTimeOffset.UtcNow;
+
     /// <summary>For tests: called with each step's name as a rollup seal reaches it (<c>published</c>: the file has its final name, uncataloged; <c>registered</c>: cataloged, not committed); throwing stops it there.</summary>
     internal Action<string>? RollupSealStep { get; set; }
 
@@ -218,7 +248,7 @@ public sealed partial class DuckDbEventStore
         var hotDays = await RetryScanRaceAsync(() => HotRollupDaysAsync(cancellationToken), cancellationToken);
         var written = 0;
         foreach (var run in files
-            .GroupBy(f => (f.Key, f.From.Year, f.From.Month))
+            .GroupBy(f => (f.Key, f.From.UtcDateTime.Year, f.From.UtcDateTime.Month))
             .SelectMany(g => MergeRuns([.. g.OrderBy(f => f.From)], hotDays.GetValueOrDefault(g.Key.Key) ?? [])))
         {
             if (written >= budget)
@@ -234,7 +264,7 @@ public sealed partial class DuckDbEventStore
     }
 
     // Runs of at least two files to merge: consecutive, rows within the limit, no hot day of the key between them.
-    private static IEnumerable<List<RollupSegment>> MergeRuns(List<RollupSegment> files, IReadOnlyCollection<DateTimeOffset> hotDays)
+    internal static IEnumerable<List<RollupSegment>> MergeRuns(List<RollupSegment> files, IReadOnlyCollection<DateTimeOffset> hotDays)
     {
         var run = new List<RollupSegment>();
         long rows = 0;
@@ -462,7 +492,7 @@ public sealed partial class DuckDbEventStore
             return;
         }
 
-        var now = DateTimeOffset.UtcNow;
+        var now = RollupClock();
         foreach (var file in files)
         {
             for (var day = file.From; day < file.To; day = day.AddDays(1))
@@ -587,9 +617,25 @@ public sealed partial class DuckDbEventStore
                 TryDelete(file);
             }
         }
+
+        // A key's folder left empty (its files deleted, a rebuild having moved on to a new data key).
+        foreach (var keyFolder in Directory.EnumerateDirectories(folder))
+        {
+            try
+            {
+                if (!Directory.EnumerateFileSystemEntries(keyFolder).Any())
+                {
+                    Directory.Delete(keyFolder);
+                }
+            }
+            catch (IOException)
+            {
+                // Left for the next open.
+            }
+        }
     }
 
-    /// <summary>For benchmarks: runs <paramref name="sql"/> on the store's database and returns the first value it gives.</summary>
+    /// <summary>For benchmarks and tests: runs <paramref name="sql"/> on the store's database and returns the first value it gives.</summary>
     internal async Task<object?> RunSqlForBenchmarksAsync(string sql, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);

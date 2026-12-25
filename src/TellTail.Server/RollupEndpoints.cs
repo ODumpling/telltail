@@ -80,9 +80,13 @@ public static class RollupEndpoints
         }
 
         await audit.RecordAsync(AuditActions.RollupUpdate, Target(rollup), Changes(before, rollup), cancellationToken: cancellationToken);
+
+        // Read before the commit: a store that can't answer fails the request with nothing changed, not after it changed.
+        var states = await store.ListRollupsAsync(cancellationToken);
+        var sizes = await store.RollupSizesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         catalog.Invalidate();
-        return TypedResults.Ok(ToDto(rollup, await store.ListRollupsAsync(cancellationToken), options.Value, time.GetUtcNow(), await store.RollupSizesAsync(cancellationToken)));
+        return TypedResults.Ok(ToDto(rollup, states, options.Value, time.GetUtcNow(), sizes));
     }
 
     private static async Task<IResult> Rebuild(

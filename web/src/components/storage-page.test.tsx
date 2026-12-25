@@ -41,6 +41,7 @@ const usage: StorageUsage = {
   segmentRows: 1_000_000,
   segmentBytes: 2 * 1024 * 1024,
   sidecarBytes: 0,
+  rollupBytes: 0,
   segments: [
     segment({ id: 'b', rows: 600_000, bytes: 1536 * 1024, services: ['orders', 'payments'] }),
     segment({ id: 'a', rows: 400_000, bytes: 512 * 1024, services: [] }),
@@ -176,11 +177,22 @@ describe('Settings > Storage', () => {
 
     await screen.findByRole('table', { name: 'Event segments' })
     expect(stat('On disk')).toHaveTextContent('Hot database, segment files and the files beside them')
+    expect(stat('On disk')).not.toHaveTextContent('rollup files')
     expect(stat('Event segments')).toHaveTextContent(`${(1_000_000).toLocaleString()} events · 2.0 MB + 32 KB token filters`)
     expect(stat('Span segments')).toHaveTextContent(`${(5_000).toLocaleString()} spans · 512 KB`)
     expect(stat('Span segments')).not.toHaveTextContent('filters')
     expect(stat('Profile samples')).toHaveTextContent('Hot table and segments · 80 KB')
     expect(stat('Profile segments')).toHaveTextContent(`${(8_000).toLocaleString()} samples · 64 KB + 16 KB frames files`)
+  })
+
+  it('counts sealed rollup files in what is on disk', async () => {
+    stubStorage({ ...usage, totalBytes: 4.5 * 1024 * 1024, rollupBytes: 1024 * 1024 })
+
+    renderApp('/settings/storage')
+
+    await screen.findByRole('table', { name: 'Event segments' })
+    expect(stat('On disk')).toHaveTextContent('4.5 MB')
+    expect(stat('On disk')).toHaveTextContent('Hot database, segment files and the files beside them · 1.0 MB rollup files')
   })
 
   it('shows zero metric data points and profile samples when there are none, like spans', async () => {

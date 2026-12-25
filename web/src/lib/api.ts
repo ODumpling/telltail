@@ -1635,7 +1635,8 @@ export type SpanStorage = {
 
 /**
  * `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events, spans, metrics and profiles.
- * `sidecarBytes`: the event segments' token filters, beside `segmentBytes`.
+ * `sidecarBytes`: the event segments' token filters, beside `segmentBytes`. `rollupBytes`: embedded rollup segment files
+ * (rollup buckets sealed out of the hot database), in `totalBytes`; 0 on ClickHouse.
  */
 export type StorageUsage = {
   totalRows: number
@@ -1646,6 +1647,7 @@ export type StorageUsage = {
   segmentRows: number
   segmentBytes: number
   sidecarBytes: number
+  rollupBytes: number
   /** Newest data first. */
   segments: Segment[]
   spans: SpanStorage

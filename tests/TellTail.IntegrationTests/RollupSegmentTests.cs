@@ -88,7 +88,8 @@ public sealed class RollupSegmentTests : IDisposable
 
         // Unsealed just now: left hot for a day, then sealed again.
         Assert.Equal(0, (await store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct)).Sealed);
-        var again = await store.SealRollupsAsync(DateTimeOffset.UtcNow.AddDays(2), Ct);
+        store.RollupClock = () => DateTimeOffset.UtcNow.AddDays(2);
+        var again = await store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct);
         Assert.Equal((overlapping[0].To - overlapping[0].From).Days, again.Sealed);
         Assert.Equal(481L, (await store.ListRollupSegmentsAsync(key, Ct)).Sum(f => f.Rows));
         Assert.Equal(await FromEventsAsync(store, Day0, End), await FromRollupAsync(store, key, Day0, End));
@@ -159,7 +160,8 @@ public sealed class RollupSegmentTests : IDisposable
         Assert.Equal(await FromEventsAsync(store, floor, End), await FromRollupAsync(store, key, floor, End));
         Assert.Equal(480L - 24, (await store.RollupSizesAsync(Ct))[key].Rows);
 
-        await store.SealRollupsAsync(DateTimeOffset.UtcNow.AddDays(2), Ct);
+        store.RollupClock = () => DateTimeOffset.UtcNow.AddDays(2);
+        await store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct);
         var left = await store.ListRollupSegmentsAsync(key, Ct);
         Assert.NotEmpty(left);
         var past = left.Max(f => f.To);
@@ -202,6 +204,95 @@ public sealed class RollupSegmentTests : IDisposable
 
         Assert.All(files, f => Assert.False(File.Exists(Path.Combine(_dataPath, f.Path)), f.Path));
         Assert.Equal(await FromEventsAsync(store, Day0, End), await FromRollupAsync(store, key, Day0, End));
+    }
+
+    // Merged: consecutive files of one month, while their rows add up to at most RollupCompactedRows, and never across a
+    // day of the key's still hot (its rows would then be in two places' ranges).
+    [Fact]
+    public void Merge_runs_stop_at_the_row_cap_and_at_a_hot_day()
+    {
+        var key = Guid.NewGuid();
+        var start = new DateTimeOffset(2026, 3, 1, 0, 0, 0, TimeSpan.Zero);
+        RollupSegment Day(int day, long rows) => new(Guid.NewGuid(), key, $"f{day}", start.AddDays(day), start.AddDays(day + 1), rows, 100);
+
+        var cap = DuckDbEventStore.RollupCompactedRows;
+        List<RollupSegment> files = [Day(0, 10), Day(1, 10), Day(2, cap - 20), Day(3, 1), Day(4, 5), Day(6, 5), Day(7, 5)];
+        var runs = DuckDbEventStore.MergeRuns(files, hotDays: [start.AddDays(5)]).Select(r => r.Select(f => f.Path).ToArray()).ToList();
+
+        // 0..2 add up to the cap exactly; 3 would pass it, so starts the next run; 5 is hot, so 4 and 6 aren't merged.
+        Assert.Equal([["f0", "f1", "f2"], ["f3", "f4"], ["f6", "f7"]], runs);
+        Assert.Empty(DuckDbEventStore.MergeRuns([Day(0, cap), Day(1, 1)], []));
+    }
+
+    // Days of two months are sealed and merged, never into a file across the month's end.
+    [Fact]
+    public async Task Files_are_merged_within_a_month()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var key = await HotRowsAsync(store, new DateTimeOffset(2025, 1, 27, 0, 0, 0, TimeSpan.Zero), days: 10);
+
+        await SealAllAsync(store);
+        var files = await store.ListRollupSegmentsAsync(key, Ct);
+        Assert.Equal(
+            [(new DateTimeOffset(2025, 1, 27, 0, 0, 0, TimeSpan.Zero), new DateTimeOffset(2025, 2, 1, 0, 0, 0, TimeSpan.Zero)),
+             (new DateTimeOffset(2025, 2, 1, 0, 0, 0, TimeSpan.Zero), new DateTimeOffset(2025, 2, 6, 0, 0, 0, TimeSpan.Zero))],
+            files.Select(f => (f.From, f.To)));
+        Assert.Equal(240L, files.Sum(f => f.Rows));
+    }
+
+    // A pass seals at most RollupFilesPerPass days and says more are waiting; the next seals the rest and merges.
+    [Fact]
+    public async Task A_pass_seals_a_bounded_number_of_days()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var days = DuckDbEventStore.RollupFilesPerPass + 6;
+        var key = await HotRowsAsync(store, new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero), days);
+
+        var first = await store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct);
+        Assert.Equal((DuckDbEventStore.RollupFilesPerPass, 0, true), (first.Sealed, first.Merged, first.More));
+        var second = await store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct);
+        Assert.Equal(6, second.Sealed);
+        Assert.True(second.Merged >= 1);
+        Assert.Equal(days * 24L, (await store.ListRollupSegmentsAsync(key, Ct)).Sum(f => f.Rows));
+    }
+
+    // A day that can't be sealed fails the pass, but only after the other rollups' days were sealed.
+    [Fact]
+    public async Task A_day_that_fails_to_seal_holds_no_other_rollup_back()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var start = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var broken = await HotRowsAsync(store, start, days: 2);
+        var fine = await HotRowsAsync(store, start, days: 2);
+
+        // One row of the first day with a list of another length: its day can't be written as columns.
+        await store.RunSqlForBenchmarksAsync($"UPDATE rollup_rows SET texts = ['api', 'extra'] WHERE key = '{broken:D}'::UUID AND bucket = '2025-01-01 05:00:00+00'::TIMESTAMPTZ", Ct);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
+        Assert.Contains($"Rollup {broken}'s day 2025-01-01", error.Message, StringComparison.Ordinal);
+        Assert.Equal(48L, (await store.ListRollupSegmentsAsync(fine, Ct)).Sum(f => f.Rows));
+        Assert.Empty(await store.ListRollupSegmentsAsync(broken, Ct));
+        Assert.Equal(48L, (await store.RollupSizesAsync(Ct))[broken].Rows);
+    }
+
+    // Seals every day with hot rows, whatever its age, a pass at a time.
+    private static async Task SealAllAsync(DuckDbEventStore store)
+    {
+        while ((await store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct)).More)
+        {
+        }
+    }
+
+    // A rollup of `days` days from `start` whose rows (one an hour, of service api) are written straight to the hot table.
+    private static async Task<Guid> HotRowsAsync(DuckDbEventStore store, DateTimeOffset start, int days)
+    {
+        var key = Guid.NewGuid();
+        await store.StartRollupAsync(key, Shape.Signature, start, cancellationToken: Ct);
+        var states = string.Join(", ", Enumerable.Repeat("1.0", Shape.States.Count));
+        await store.RunSqlForBenchmarksAsync(
+            $"INSERT INTO rollup_rows SELECT '{key:D}'::UUID, '{start.UtcDateTime:yyyy-MM-dd} 00:00:00+00'::TIMESTAMPTZ + to_hours(h), ['api'], []::DOUBLE[], [{states}] FROM range({days * 24}) t(h)",
+            Ct);
+        return key;
     }
 
     // A rollup built over the ten days (events appended first unless `append` is false), its key.

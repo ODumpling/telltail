@@ -243,6 +243,7 @@ public static class StorageAdminEndpoints
             retention.LastRun)
         {
             SidecarBytes = usage.SidecarBytes,
+            RollupBytes = usage.RollupSegmentBytes,
             Spans = new SpanStorageDto(
                 usage.TotalSpanRows, usage.SpanSegmentBytes + usage.SpanSidecarBytes, usage.SpanHotRows, spanSegments.Count, usage.SpanSegmentRows,
                 usage.SpanSegmentBytes, spanSegments)
@@ -266,7 +267,7 @@ public static class StorageAdminEndpoints
     }
 
     /// <param name="TotalRows">Events, hot and sealed.</param>
-    /// <param name="TotalBytes">Everything on disk: the hot database (events, spans, metric points, profile samples, catalog) and every segment file, with its sidecar files.</param>
+    /// <param name="TotalBytes">Everything on disk: the hot database (events, spans, metric points, profile samples, rollup buckets, catalog) and every segment file, with its sidecar files, rollup segment files too.</param>
     /// <param name="SegmentBytes">Event segment files, without their sidecar files (<see cref="SidecarBytes"/>).</param>
     public sealed record StorageDto(
         long TotalRows,
@@ -281,6 +282,9 @@ public static class StorageAdminEndpoints
     {
         /// <summary>Embedded: the event segments' sidecar files (token filters), in bytes, beside <c>SegmentBytes</c>.</summary>
         public long SidecarBytes { get; init; }
+
+        /// <summary>Embedded: rollup segment files (rollup buckets sealed out of the hot database), in bytes, in <c>TotalBytes</c>.</summary>
+        public long RollupBytes { get; init; }
 
         public SpanStorageDto Spans { get; init; } = new(0, 0, 0, 0, 0, 0, []);
 

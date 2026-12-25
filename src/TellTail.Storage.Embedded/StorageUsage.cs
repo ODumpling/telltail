@@ -48,6 +48,9 @@ public sealed record StorageUsage(
     /// <summary>The profile segments' frames files (and any sidecar), like <see cref="SidecarBytes"/>.</summary>
     public long ProfileSidecarBytes { get; init; }
 
+    /// <summary>Rollup segment files (rollup buckets sealed out of the hot database), in bytes as cataloged.</summary>
+    public long RollupSegmentBytes { get; init; }
+
     public long SegmentRows => Segments.Sum(s => s.Rows);
 
     public long SegmentBytes => Segments.Sum(s => s.Bytes);
@@ -81,5 +84,5 @@ public sealed record StorageUsage(
     /// </summary>
     public long TotalBytes =>
         HotBytes + SegmentBytes + SpanSegmentBytes + MetricSegmentBytes + ProfileSegmentBytes
-        + SidecarBytes + SpanSidecarBytes + MetricSidecarBytes + ProfileSidecarBytes;
+        + SidecarBytes + SpanSidecarBytes + MetricSidecarBytes + ProfileSidecarBytes + RollupSegmentBytes;
 }
