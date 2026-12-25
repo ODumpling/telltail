@@ -140,8 +140,8 @@ public sealed partial class ClickHouseEventStore
     /// with 1 MiB blocks): without a cap, more cores wrote more, smaller files at the same limit, and the query peaked
     /// higher. Spilling at 32 MiB on 16 cores, ClickHouse 25.8, ranking 250,000 operations with 2 KiB names peaked at
     /// 877 MiB in 256 sort files, and at 404 MiB in 64 on 4 threads; the service map over 1.2 million spans at 1,174 to
-    /// 1,227 MiB, and at 663 to 667 (<c>ClickHouseSpillMemoryTests</c>). Fewer threads may take longer (the map took up
-    /// to twice as long), whether the read spills or not: the cap is sent with the limit, as whether a read will spill
+    /// 1,227 MiB, and at 663 to 667 (<c>ClickHouseSpillMemoryTests</c>). Fewer threads may take longer (the map took 1.2
+    /// to 2.1 times as long), whether the read spills or not: the cap is sent with the limit, as whether a read will spill
     /// isn't known before it runs.
     /// </summary>
     internal int SpillThreadCap(long limit) =>
