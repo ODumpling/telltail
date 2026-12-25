@@ -213,6 +213,14 @@ public static class MigrateCommand
         {
             // Named, it is refused: something isn't as its caller thinks.
             await (named ? error : output).WriteLineAsync($"  Its {what} {(events ? "are" : "is")} in {to} already.");
+
+            // What a run cut off after recording its move left.
+            if ((await FinishAsync(tenant, storage, registry)).Unfinished is { } left)
+            {
+                await error.WriteLineAsync($"  But {left} Run the same command again once that is solved.");
+                return Moved.Failed;
+            }
+
             return Moved.AlreadyThere;
         }
 
@@ -297,30 +305,11 @@ public static class MigrateCommand
             return Moved.Failed;
         }
 
-        // Recorded already: what it says next is only a hint.
-        Tenant? moved;
-        try
+        var (moved, unfinished) = await FinishAsync(tenant, storage, registry);
+        if (unfinished is not null)
         {
-            moved = await registry.FindAsync(tenant.Slug, CancellationToken.None);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            moved = null;
-        }
-
-        // Where it can start now, its database users (Tenants:DatabaseUsers) take its new databases over now, not at its next
-        // start: one moved while disabled would leave them open to any user until then, and a right the server's user lacks
-        // is told to who can give it. Nodes starting it meanwhile take their turns (EnsureUsersAsync).
-        if (moved is not null && moved.StorageProvider == storage.StorageProvider && moved.MetadataProvider == storage.MetadataProvider)
-        {
-            try
-            {
-                await storage.EnsureUsersAsync(storage.Of(moved), CancellationToken.None);
-            }
-            catch (Exception e) when (e is not OperationCanceledException)
-            {
-                await error.WriteLineAsync($"  Its database users couldn't be made, and it doesn't start until they are: {e.GetBaseException().Message}");
-            }
+            await error.WriteLineAsync($"  Moved, but {unfinished} Run the same command again once that is solved: it finishes that.");
+            return Moved.Failed;
         }
 
         await output.WriteLineAsync(
@@ -330,6 +319,63 @@ public static class MigrateCommand
                 ? $"  Moved. It doesn't start with the server's settings, though: the rest of its data would have to move the other way, which isn't supported (its events are in {moved.StorageProvider}, its metadata in {moved.MetadataProvider})."
             : moved.State == TenantState.Active ? "  Moved. A running server starts it within seconds." : "  Moved. It starts once it is enabled.");
         return Moved.Done;
+    }
+
+    /// <summary>
+    /// What follows a recorded move, also for a tenant found there already (a run cut off after recording it): the move's
+    /// state file, which holds the server's ClickHouse credentials, is deleted, and where all its data is where the server
+    /// keeps it, its database users (Tenants:DatabaseUsers) take its new databases over now rather than at its next start
+    /// (one moved while disabled would leave them open to any user meanwhile; a right the server's user lacks is told to who
+    /// can give it; nodes starting it meanwhile take turns, EnsureUsersAsync). Only for the same tenant, active or disabled.
+    /// Returns its entry now (null if it can't be read, or isn't that any more) and what is left to do, or null.
+    /// </summary>
+    private static async Task<(Tenant? Tenant, string? Unfinished)> FinishAsync(Tenant tenant, TenantStorage storage, TenantRegistry registry)
+    {
+        Tenant? now;
+        try
+        {
+            now = await registry.FindAsync(tenant.Slug, CancellationToken.None);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return (null, null);
+        }
+
+        if (now is null || now.Id != tenant.Id || now.State is not (TenantState.Active or TenantState.Disabled))
+        {
+            return (null, null);
+        }
+
+        var folder = storage.AsServer(now).DataPath;
+        var state = EventMigrationState.PathIn(folder);
+        if (now.StorageProvider == StorageOptions.ClickHouseProvider && File.Exists(state))
+        {
+            try
+            {
+                if (TenantStorage.OwnerOfFolder(folder) == now.Id.ToString("N", System.Globalization.CultureInfo.InvariantCulture))
+                {
+                    File.Delete(state);
+                }
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                return (now, $"{state} couldn't be deleted ({e.Message}): it is no longer read, and holds the server's ClickHouse credentials.");
+            }
+        }
+
+        if (now.StorageProvider == storage.StorageProvider && now.MetadataProvider == storage.MetadataProvider)
+        {
+            try
+            {
+                await storage.EnsureUsersAsync(storage.Of(now), CancellationToken.None);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                return (now, $"its database users couldn't be made, and it doesn't start until they are: {e.GetBaseException().Message}");
+            }
+        }
+
+        return (now, null);
     }
 
     /// <summary>Why a tenant's data wasn't moved.</summary>
@@ -499,17 +545,7 @@ public static class MigrateCommand
                 return failed;
             }
 
-            // No longer read (a tenant names its store; its folder isn't the move's any more), and it holds the server's
-            // ClickHouse credentials, which a tenant's folder doesn't keep otherwise. Left by a crash here, it does no harm.
-            try
-            {
-                File.Delete(EventMigrationState.PathIn(stores.DataPath));
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                await output.WriteLineAsync($"  {EventMigrationState.PathIn(stores.DataPath)} is no longer read: delete it, as it holds the server's ClickHouse credentials.");
-            }
-
+            // Its state file is deleted after (FinishAsync).
             await output.WriteLineAsync(
                 $"  Its embedded data ({DuckDbEventStore.FileName}, segments/ in {stores.DataPath}) is kept as it was and no longer read or written: "
                 + "delete it when you no longer need it.");

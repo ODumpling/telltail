@@ -164,6 +164,19 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
             Assert.Equal((tenant.DatabaseName, 0L), (reader.GetString(0), reader.GetInt64(1)));
         }
 
+        using (var clickHouse = new ClickHouse.Driver.ClickHouseClient(storage.Of(tenant).ClickHouse!))
+        {
+            Assert.Equal(1UL, Convert.ToUInt64(await clickHouse.ExecuteScalarAsync("SELECT count() FROM events", cancellationToken: Ct), System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        // Left by a run cut off after recording its move: a later one deletes it.
+        var leftover = EventMigrationState.PathIn(storage.Of(tenant).DataPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(leftover)!);
+        await File.WriteAllTextAsync(leftover, "{}", Ct);
+        var (there, said) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
+        Assert.True(there == 0 && said.Contains("There already: acme.", StringComparison.Ordinal), said);
+        Assert.False(File.Exists(leftover));
+
         await using var server = TellTailFactory.WithDataPath(_data, after);
         await server.SuperAdminAsync();
         await AssertServedAsync(server, "acme");
