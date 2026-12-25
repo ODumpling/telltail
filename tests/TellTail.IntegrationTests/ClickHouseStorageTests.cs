@@ -573,7 +573,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
             {
                 ["max_threads"] = "4", ["timeout_overflow_mode"] = "Break", ["group_by_overflow_mode"] = "any", ["read_overflow_mode"] = "throw",
                 ["LIMIT"] = "100", ["max threads"] = "4", ["timeout_overflow_mode_leaf"] = "break", ["additional_result_filter"] = "level != 'Debug'",
-                ["additional_table_filters"] = "{}", ["DATABASE"] = "other", ["param_from"] = "1", ["quota_key"] = "acme",
+                ["additional_table_filters"] = "{}", ["DATABASE"] = "other", ["param_from"] = "1", ["quota_key"] = "acme", ["stacktrace"] = "1",
             },
         };
 
@@ -589,6 +589,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.Contains(problems, p => p.Contains("'max threads'", StringComparison.Ordinal));
         Assert.Contains(problems, p => p.Contains(": database is a parameter of ClickHouse's HTTP interface", StringComparison.Ordinal));
         Assert.Contains(problems, p => p.Contains(": param_from is a parameter", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains(": stacktrace is a parameter", StringComparison.Ordinal));
         Assert.DoesNotContain(problems, p => p.Contains("quota_key", StringComparison.Ordinal));
     }
 

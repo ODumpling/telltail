@@ -140,6 +140,7 @@ public sealed class ClickHouseOptions
     internal static readonly string[] RequestParameters =
     [
         "database", "user", "password", "role", "query", "query_id", "session_id", "session_timeout", "session_check",
-        "default_format", "compress", "decompress", "buffer_size", "wait_end_of_query",
+        "close_session", "default_format", "compress", "decompress", "buffer_size", "wait_end_of_query", "stacktrace",
+        "client_protocol_version",
     ];
 }
