@@ -108,7 +108,8 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// The setting that caps the bytes of a set a query builds for IN from a subquery (<c>max_bytes_in_set</c>; none by
-    /// default): a trace search's candidate trace ids, which don't spill (#349). Sent at <see cref="TraceSpillBytes"/>
+    /// default): a trace search's candidate trace ids (#349), which don't spill before ClickHouse 26.11, nor there before
+    /// half the server's or user's available memory by default. Sent at <see cref="TraceSpillBytes"/>
     /// (none at 0) with <see cref="CandidateSetOverflowSetting"/> at <c>throw</c>, so a search with more candidates fails
     /// with SET_SIZE_LIMIT_EXCEEDED, refused as too large (a 400), rather than holding a set that grows with the traces in
     /// its range: at 512 MiB, about 6 million candidate traces on ClickHouse 26.11 and 10 million on 25.8 (87 and 52 bytes
