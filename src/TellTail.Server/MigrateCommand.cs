@@ -165,15 +165,20 @@ public static class MigrateCommand
             var moved = results.Where(r => r.Result == Moved.Done).Select(r => r.Tenant.Slug).ToList();
             var there = results.Where(r => r.Result == Moved.AlreadyThere).Select(r => r.Tenant.Slug).ToList();
             var failed = results.Where(r => r.Result == Moved.Failed).Select(r => r.Tenant.Slug).ToList();
+            var unfinished = results.Where(r => r.Result == Moved.Unfinished).Select(r => r.Tenant.Slug).ToList();
             var left = tenants.Skip(results.Count).Select(t => t.Slug).ToList();
             await output.WriteLineAsync();
-            await output.WriteLineAsync($"Moved: {List(moved)}. There already: {List(there)}. Failed: {List(failed)}." + (left.Count > 0 ? $" Not done (interrupted): {List(left)}." : ""));
-            if (failed.Count + left.Count > 0)
+            await output.WriteLineAsync(
+                $"Moved: {List(moved)}. There already: {List(there)}. Failed: {List(failed)}."
+                + (unfinished.Count > 0 ? $" Moved or there, with something left to do: {List(unfinished)}." : "")
+                + (left.Count > 0 ? $" Not done (interrupted): {List(left)}." : ""));
+            if (failed.Count + unfinished.Count + left.Count > 0)
             {
-                await error.WriteLineAsync("Solve the problems above, then run this again: what is there already is skipped, and what was cut off goes on.");
+                await error.WriteLineAsync(
+                    "Solve the problems above, then run this again: what was cut off goes on, and of what is there already only what a move left is deleted.");
             }
 
-            return failed.Count + left.Count > 0 ? 1 : 0;
+            return failed.Count + unfinished.Count + left.Count > 0 ? 1 : 0;
         }
 
         // One that is there already is refused: it was named, so something isn't as its caller thinks.
@@ -200,6 +205,9 @@ public static class MigrateCommand
         Done,
         AlreadyThere,
         Failed,
+
+        /// <summary>Moved, or there already, with something left to do that it says.</summary>
+        Unfinished,
     }
 
     private static async Task<Moved> MoveTenantAsync(
@@ -214,11 +222,12 @@ public static class MigrateCommand
             // Named, it is refused: something isn't as its caller thinks.
             await (named ? error : output).WriteLineAsync($"  Its {what} {(events ? "are" : "is")} in {to} already.");
 
-            // What a run cut off after recording its move left.
-            if ((await FinishAsync(tenant, storage, registry)).Unfinished is { } left)
+            // What a run cut off after recording its move left. Only that: its database users are the server's to make, as it
+            // starts it.
+            if (DeleteState(tenant, storage) is { } left)
             {
-                await error.WriteLineAsync($"  But {left} Run the same command again once that is solved.");
-                return Moved.Failed;
+                await error.WriteLineAsync($"  But {left}");
+                return Moved.Unfinished;
             }
 
             return Moved.AlreadyThere;
@@ -308,8 +317,8 @@ public static class MigrateCommand
         var (moved, unfinished) = await FinishAsync(tenant, storage, registry);
         if (unfinished is not null)
         {
-            await error.WriteLineAsync($"  Moved, but {unfinished} Run the same command again once that is solved: it finishes that.");
-            return Moved.Failed;
+            await error.WriteLineAsync($"  Moved, but {unfinished}");
+            return Moved.Unfinished;
         }
 
         await output.WriteLineAsync(
@@ -322,12 +331,12 @@ public static class MigrateCommand
     }
 
     /// <summary>
-    /// What follows a recorded move, also for a tenant found there already (a run cut off after recording it): the move's
-    /// state file, which holds the server's ClickHouse credentials, is deleted, and where all its data is where the server
-    /// keeps it, its database users (Tenants:DatabaseUsers) take its new databases over now rather than at its next start
-    /// (one moved while disabled would leave them open to any user meanwhile; a right the server's user lacks is told to who
-    /// can give it; nodes starting it meanwhile take turns, EnsureUsersAsync). Only for the same tenant, active or disabled.
-    /// Returns its entry now (null if it can't be read, or isn't that any more) and what is left to do, or null.
+    /// What follows a recorded move, for the same tenant only (its id, active or disabled): the move's state file is deleted
+    /// (<see cref="DeleteState"/>), and where all its data is where the server keeps it, its database users
+    /// (Tenants:DatabaseUsers) take its new databases over now rather than at its next start: one moved while disabled would
+    /// leave them open to any user meanwhile, and a right the server's user lacks is told to who can give it (nodes starting
+    /// it meanwhile take turns, EnsureUsersAsync). Returns its entry now (null if it isn't that any more, or can't be read)
+    /// and what is left undone, or null. Nothing escapes: a tenant's failure doesn't stop the others.
     /// </summary>
     private static async Task<(Tenant? Tenant, string? Unfinished)> FinishAsync(Tenant tenant, TenantStorage storage, TenantRegistry registry)
     {
@@ -336,9 +345,9 @@ public static class MigrateCommand
         {
             now = await registry.FindAsync(tenant.Slug, CancellationToken.None);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e)
         {
-            return (null, null);
+            return (null, $"its entry in the registry couldn't be read again ({e.GetBaseException().Message}). Run the same command again: it deletes what the move left.");
         }
 
         if (now is null || now.Id != tenant.Id || now.State is not (TenantState.Active or TenantState.Disabled))
@@ -346,21 +355,9 @@ public static class MigrateCommand
             return (null, null);
         }
 
-        var folder = storage.AsServer(now).DataPath;
-        var state = EventMigrationState.PathIn(folder);
-        if (now.StorageProvider == StorageOptions.ClickHouseProvider && File.Exists(state))
+        if (DeleteState(now, storage) is { } left)
         {
-            try
-            {
-                if (TenantStorage.OwnerOfFolder(folder) == now.Id.ToString("N", System.Globalization.CultureInfo.InvariantCulture))
-                {
-                    File.Delete(state);
-                }
-            }
-            catch (Exception e) when (e is not OperationCanceledException)
-            {
-                return (now, $"{state} couldn't be deleted ({e.Message}): it is no longer read, and holds the server's ClickHouse credentials.");
-            }
+            return (now, left);
         }
 
         if (now.StorageProvider == storage.StorageProvider && now.MetadataProvider == storage.MetadataProvider)
@@ -369,13 +366,50 @@ public static class MigrateCommand
             {
                 await storage.EnsureUsersAsync(storage.Of(now), CancellationToken.None);
             }
-            catch (Exception e) when (e is not OperationCanceledException)
+            catch (Exception e)
             {
-                return (now, $"its database users couldn't be made, and it doesn't start until they are: {(e is TenantStorageException ? e.Message : e.GetBaseException().Message)}");
+                return (now, "its database users couldn't be made: "
+                    + (e is TenantStorageException ? e.Message : e.GetBaseException().Message)
+                    + " The server makes them as it starts it, once that is solved; until then the console says why it doesn't start.");
             }
         }
 
         return (now, null);
+    }
+
+    /// <summary>
+    /// Deletes what a recorded move of the tenant's events left in its folder: the move's state file, no longer read, which
+    /// holds the server's ClickHouse credentials. Returns what to do when that can't be done, or null.
+    /// </summary>
+    private static string? DeleteState(Tenant tenant, TenantStorage storage)
+    {
+        if (tenant.StorageProvider != StorageOptions.ClickHouseProvider)
+        {
+            return null;
+        }
+
+        var state = "migration/clickhouse.json";
+        try
+        {
+            var folder = storage.AsServer(tenant).DataPath;
+            state = EventMigrationState.PathIn(folder);
+            if (!File.Exists(state))
+            {
+                return null;
+            }
+
+            if (TenantStorage.OwnerOfFolder(folder) != tenant.Id.ToString("N", System.Globalization.CultureInfo.InvariantCulture))
+            {
+                return $"{state} is left in a folder that isn't marked as its own ({TenantStorage.OwnerFileName}). Delete it yourself: it holds the server's ClickHouse credentials.";
+            }
+
+            File.Delete(state);
+            return null;
+        }
+        catch (Exception e)
+        {
+            return $"{state} couldn't be deleted ({e.Message}). Delete it yourself, or run the same command again: it is no longer read, and holds the server's ClickHouse credentials.";
+        }
     }
 
     /// <summary>Why a tenant's data wasn't moved.</summary>
