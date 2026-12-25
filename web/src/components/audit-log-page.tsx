@@ -95,6 +95,7 @@ const superAdminActionLabels: Record<string, string> = {
   'super_admin_token.revoke': 'Access token revoked',
   'tenant.create': 'Tenant created',
   'tenant.adopt': 'Install adopted as a tenant',
+  'tenant.migrate': 'Tenant data moved',
   'tenant.rename': 'Tenant renamed',
   'tenant.disable': 'Tenant disabled',
   'tenant.enable': 'Tenant enabled',

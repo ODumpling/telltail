@@ -249,6 +249,13 @@ internal sealed partial class TenantSupervisor(
             {
                 // Those that don't run too: what this node holds of one goes when it is deleted on another.
                 var slot = _slots.GetOrAdd(tenant.Id, _ => new Slot(tenant));
+                if ((slot.Tenant.StorageProvider, slot.Tenant.MetadataProvider) != (tenant.StorageProvider, tenant.MetadataProvider))
+                {
+                    // Its data was moved (MigrateCommand): what failed it is likely gone, so it is tried now, not after the wait.
+                    slot.NextAttemptAt = null;
+                    slot.Failures = 0;
+                }
+
                 slot.Tenant = tenant;
                 if (tenant.State != TenantState.Active)
                 {

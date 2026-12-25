@@ -7,7 +7,12 @@ The server binary has a `migrate` command:
 ```text
 TellTail.Server migrate metadata --to postgres [--connection <connection string>] [--overwrite]
 TellTail.Server migrate events --to clickhouse [--connection <connection string>] [--cutover]
+TellTail.Server migrate metadata --to postgres (--tenant <name> | --all-tenants)
+TellTail.Server migrate events --to clickhouse (--tenant <name> | --all-tenants)
+TellTail.Server migrate registry --to postgres [--overwrite]
 ```
+
+The last three move [tenants](#tenants).
 
 It reads the same configuration as the server (environment variables, `appsettings.json`), so `Storage__DataPath` must point at the data folder. `--connection` works but puts the password in your shell history; prefer the environment variable. Exit code: 0 success, 1 failed or refused, 2 bad arguments. In Docker, run it with the server's image and volume (`docker run --rm -v telltail:/data -e ... telltail migrate ...`).
 
@@ -101,3 +106,32 @@ The embedded store locks its data folder (`store.lock`), so `--cutover` refuses 
 ### Afterwards
 
 The embedded data (`hot.duckdb` and `segments/` in the data folder) stays untouched. Delete it once you no longer need it. Retention on ClickHouse uses table TTLs and drops whole daily partitions; see [Retention](/operations/retention).
+
+## Tenants
+
+With [tenants](/operations/tenants) on, each tenant keeps its data where the server did when it was created, and doesn't start once `Storage:Provider` or `Metadata:Provider` says otherwise. The same commands move tenants, from the embedded store to ClickHouse and from SQLite to PostgreSQL (not the other way round), into a database of each tenant's own there, named after it (`telltail_<name>_<id>`) and marked as its own. Run them with the server's **new** settings, as the server runs after the move: they find each tenant's database from those, so `--connection` isn't taken.
+
+```sh
+TellTail.Server migrate events --to clickhouse --tenant acme       # one tenant
+TellTail.Server migrate events --to clickhouse --all-tenants       # every tenant, one after the other
+TellTail.Server migrate metadata --to postgres --all-tenants
+```
+
+- The server may run meanwhile, on its new settings: a tenant whose data isn't moved yet doesn't start (the console says which command moves it), and starts within seconds of its move, without a restart. Tenants move one at a time; one run of these commands at a time (`<data>/tenants/migrate.lock`). A tenant still open in a server on the old settings is refused as in use.
+- Each tenant's events are copied, verified and cut over in one go (as `--cutover` does, see [above](#events-to-clickhouse)), without a dual-write phase: the tenant is offline meanwhile. Segments in [object storage](/operations/tiered-storage) are refused, as for an install.
+- Only once its data is copied (and, for events, verified) is the move recorded in the registry; then the server starts it. One cut off before that is done again by running the same command: its metadata is copied again, its events go on from `migration/clickhouse.json` in its folder.
+- A tenant whose data is there already is refused when named with `--tenant`, and skipped with `--all-tenants`. `--all-tenants` goes on past a tenant that fails, prints what was moved, skipped and failed, and exits with `1` if any failed.
+- Each move, done or failed, is in the console's audit log as `tenant.migrate`.
+- What was copied from stays (`hot.duckdb` and `segments/` in the tenant's folder, `telltail.db` there): the command says what can be deleted. Keep the folder itself, which holds the tenant's mark and cookie keys.
+
+### Metadata and the registry
+
+The tenant registry (tenants, super-admins, the console's audit log) is kept where metadata is, so it moves too. With the server stopped, in this order:
+
+1. Move the default tenant's metadata: `migrate metadata --to postgres` ([above](#metadata-to-postgresql)).
+2. Set `Metadata__Provider=Postgres` and `Metadata__ConnectionString` for the server.
+3. `migrate registry --to postgres` copies the registry from `<data>/tenants/registry.db` into the schema `telltail_tenants` of that database: tenants, super-admins, their access tokens and the audit log (not their sessions: super-admins sign in again), then renames the file to `registry.db.migrated`. It refuses a database whose registry lists tenants already, unless you pass `--overwrite`.
+4. `migrate metadata --to postgres --all-tenants` (this step may also run once the server is started).
+5. Start the server.
+
+Until the registry is moved, the server on PostgreSQL refuses to start while `registry.db` lists tenants, and says so.

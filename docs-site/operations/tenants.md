@@ -134,10 +134,12 @@ An idle tenant costs roughly the memory of its caches and connections, not its l
 
 Works as with one tenant: see [Scaling](/operations/scaling). The PostgreSQL user needs the `CREATEDB` right, and the ClickHouse one may create and drop databases. Which node leads is settled for each tenant, so the jobs of many tenants spread over the nodes. The registry of tenants and super-admins is a schema, `telltail_tenants`, in the default tenant's PostgreSQL database.
 
-A tenant stays where it was created:
+## A tenant stays where it was created
 
-- After a change of `Storage:Provider` it doesn't start, and says so in the console. Change the setting back. From embedded to ClickHouse you can also delete it; the other way round deleting is refused, as its databases are out of the server's reach.
-- The registry is kept where metadata is, so after a change of `Metadata:Provider` the server has another one. From SQLite to PostgreSQL, it refuses to start while the old one, `<data>/tenants/registry.db`, lists tenants: change the setting back, or move that file away to go on without them. From PostgreSQL to SQLite it can't tell: the tenants and super-admins are gone from the console until you change it back. Their data stays.
+Each tenant's entry in the registry says where its data is: events on the embedded store or ClickHouse, metadata in SQLite or PostgreSQL, as the server's settings were when it was created. A change of `Storage:Provider` or `Metadata:Provider` doesn't move them:
+
+- A tenant whose data isn't where the server's settings say doesn't start, and the console says why. From the embedded store to ClickHouse and from SQLite to PostgreSQL, the server's `migrate` command [moves it](/operations/migration#tenants), with the server running on its new settings, and it starts without a restart; the console names the command. The other way round, change the setting back. From embedded to ClickHouse you can also delete it; the other way round deleting is refused, as its databases are out of the server's reach.
+- The registry is kept where metadata is, so after a change of `Metadata:Provider` the server has another one. From SQLite to PostgreSQL, it refuses to start while the old one, `<data>/tenants/registry.db`, lists tenants: [move it](/operations/migration#metadata-and-the-registry) with `migrate registry --to postgres`, change the setting back, or move that file away to go on without them. From PostgreSQL to SQLite it can't tell: the tenants and super-admins are gone from the console until you change it back. Their data stays.
 
 ## Backups
 

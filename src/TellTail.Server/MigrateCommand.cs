@@ -5,6 +5,8 @@ using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using TellTail.Core.Storage;
 using TellTail.Data;
+using TellTail.Data.Audit;
+using TellTail.Data.Tenants;
 using TellTail.Migration;
 using TellTail.Migration.Events;
 using TellTail.Storage.ClickHouse;
@@ -17,7 +19,9 @@ namespace TellTail.Server;
 /// (<c>&lt;Storage:DataPath&gt;/telltail.db</c>) into PostgreSQL. The connection string may come from
 /// <c>Metadata:ConnectionString</c> (e.g. an environment variable) instead of the command line; it is never printed.
 /// <c>telltail migrate events --to clickhouse [--connection &lt;cs&gt;] [--cutover] [--unknown-frames placeholder]</c>: see
-/// <see cref="RunEventsAsync"/>.
+/// <see cref="RunEventsAsync"/>. With <c>--tenant &lt;name&gt;</c> or <c>--all-tenants</c>, either moves tenants' data
+/// instead (<see cref="RunTenantsAsync"/>); <c>migrate registry --to postgres [--overwrite]</c> moves the tenant registry
+/// (<see cref="RunRegistryAsync"/>).
 /// </summary>
 public static class MigrateCommand
 {
@@ -25,7 +29,16 @@ public static class MigrateCommand
         """
         Usage: telltail migrate metadata --to postgres [--connection <connection string>] [--overwrite]
                telltail migrate events --to clickhouse [--connection <connection string>] [--cutover] [--unknown-frames placeholder]
+               telltail migrate metadata --to postgres (--tenant <name> | --all-tenants)
+               telltail migrate events --to clickhouse (--tenant <name> | --all-tenants) [--unknown-frames placeholder]
+               telltail migrate registry --to postgres [--overwrite]
         """;
+
+    /// <summary>One run at a time of the commands that move tenants' data or the registry, in the folder of tenants' data.</summary>
+    internal const string LockFileName = "migrate.lock";
+
+    /// <summary>Where the registry in SQLite goes once copied into Postgres, so the server on Postgres starts.</summary>
+    internal const string MovedRegistrySuffix = ".migrated";
 
     public static bool Matches(string[] args) => args is ["migrate", ..];
 
@@ -33,7 +46,7 @@ public static class MigrateCommand
     public static async Task<int> RunAsync(
         string[] args, IConfiguration configuration, string contentRoot, TextWriter output, TextWriter error, CancellationToken cancellationToken)
     {
-        if (!TryParse(args, out var what, out var connection, out var flag, out var unknownFrames, out var problem))
+        if (!TryParse(args, out var arguments, out var problem))
         {
             await error.WriteLineAsync(problem);
             await error.WriteLineAsync(Usage);
@@ -41,11 +54,416 @@ public static class MigrateCommand
         }
 
         var dataPath = Path.GetFullPath(configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.DataPath)}"] ?? new StorageOptions().DataPath, contentRoot);
-        return what == "events"
+        if (arguments.What == "registry")
+        {
+            return await RunRegistryAsync(configuration, dataPath, arguments.Flag, output, error, cancellationToken);
+        }
+
+        if (arguments.Tenant is not null || arguments.AllTenants)
+        {
+            return await RunTenantsAsync(arguments, configuration, dataPath, output, error, cancellationToken);
+        }
+
+        return arguments.What == "events"
             ? await RunEventsAsync(
-                dataPath, connection ?? configuration[$"{ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.ConnectionString)}"], flag, unknownFrames, output, error,
-                cancellationToken)
-            : await RunMetadataAsync(dataPath, connection ?? configuration[$"{MetadataOptions.SectionName}:{nameof(MetadataOptions.ConnectionString)}"], flag, output, error, cancellationToken);
+                dataPath, arguments.Connection ?? configuration[$"{ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.ConnectionString)}"], arguments.Flag,
+                arguments.UnknownFrames, output, error, cancellationToken)
+            : await RunMetadataAsync(
+                dataPath, arguments.Connection ?? configuration[$"{MetadataOptions.SectionName}:{nameof(MetadataOptions.ConnectionString)}"], arguments.Flag, output, error,
+                cancellationToken);
+    }
+
+    /// <summary>
+    /// Moves the events or metadata of one tenant, or of each in turn, to where the server is configured to keep them now
+    /// (the settings it runs with after the move, as for <c>tenants adopt</c>): into the tenant's own database there, named
+    /// after it and marked as its own (<see cref="TenantStorage"/>), made if it isn't there yet. Only once that is
+    /// done does the registry record it (compared and set: <see cref="TenantRegistry.SetProviderAsync"/>), and a running
+    /// server starts the tenant. Until then the tenant doesn't run (<see cref="TenantStorage.CheckAsync"/>), so the
+    /// server may run meanwhile, on its new settings. A run that was cut off is done again: metadata copied again, events
+    /// resumed from the migration's state in the tenant's folder. What was copied from stays; the command says what can
+    /// be deleted. <c>--all-tenants</c> goes on past a tenant that fails, and fails at the end.
+    /// </summary>
+    private static async Task<int> RunTenantsAsync(
+        Arguments arguments, IConfiguration configuration, string dataPath, TextWriter output, TextWriter error, CancellationToken cancellationToken)
+    {
+        var events = arguments.What == "events";
+        var storage = new TenantStorage(configuration, dataPath);
+        if (events ? storage.ClickHouse is null : storage.Postgres is null)
+        {
+            await error.WriteLineAsync(events
+                ? "Run this with the server's new settings: Storage:Provider=ClickHouse and Storage:ClickHouse:ConnectionString. Each tenant's events go to a database of its own there."
+                : "Run this with the server's new settings: Metadata:Provider=Postgres and Metadata:ConnectionString. Each tenant's metadata goes to a database of its own there.");
+            return 2;
+        }
+
+        if (!Directory.Exists(dataPath))
+        {
+            await error.WriteLineAsync($"No data folder at {dataPath}; set Storage:DataPath to the server's data folder.");
+            return 1;
+        }
+
+        await using var held = await LockAsync(storage, error);
+        if (held is null)
+        {
+            return 1;
+        }
+
+        var registry = new TenantRegistry(storage, TimeProvider.System);
+        IReadOnlyList<Tenant> tenants;
+        try
+        {
+            await registry.InitializeAsync(cancellationToken);
+            tenants = arguments.Tenant is { } slug
+                ? await registry.FindAsync(slug, cancellationToken) is { } tenant ? [tenant] : []
+                : await registry.ListAsync(cancellationToken);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            await error.WriteLineAsync(e.GetBaseException().Message);
+            return 1;
+        }
+
+        if (tenants.Count == 0)
+        {
+            await (arguments.Tenant is { } missing ? error.WriteLineAsync($"There is no tenant {missing}.") : output.WriteLineAsync("There are no tenants."));
+            return arguments.Tenant is null ? 0 : 1;
+        }
+
+        var results = new List<(Tenant Tenant, Moved Result)>();
+        foreach (var tenant in tenants)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            results.Add((tenant, await MoveTenantAsync(tenant, events, storage, registry, arguments.UnknownFrames, output, error, cancellationToken)));
+        }
+
+        if (arguments.AllTenants)
+        {
+            var moved = results.Where(r => r.Result == Moved.Done).Select(r => r.Tenant.Slug).ToList();
+            var there = results.Where(r => r.Result == Moved.AlreadyThere).Select(r => r.Tenant.Slug).ToList();
+            var failed = results.Where(r => r.Result == Moved.Failed).Select(r => r.Tenant.Slug).ToList();
+            var left = tenants.Skip(results.Count).Select(t => t.Slug).ToList();
+            await output.WriteLineAsync();
+            await output.WriteLineAsync($"Moved: {List(moved)}. There already: {List(there)}. Failed: {List(failed)}." + (left.Count > 0 ? $" Not done (interrupted): {List(left)}." : ""));
+            if (failed.Count + left.Count > 0)
+            {
+                await error.WriteLineAsync("Solve the problems above, then run this again: what is there already is skipped, and what was cut off goes on.");
+            }
+
+            return failed.Count + left.Count > 0 ? 1 : 0;
+        }
+
+        // One that is there already is refused: it was named, so something isn't as its caller thinks.
+        return results is [(_, Moved.Done)] ? 0 : 1;
+
+        static string List(List<string> slugs) => slugs.Count == 0 ? "none" : string.Join(", ", slugs);
+    }
+
+    private enum Moved
+    {
+        Done,
+        AlreadyThere,
+        Failed,
+    }
+
+    private static async Task<Moved> MoveTenantAsync(
+        Tenant tenant, bool events, TenantStorage storage, TenantRegistry registry, UnknownFrameNames unknownFrames, TextWriter output, TextWriter error,
+        CancellationToken cancellationToken)
+    {
+        var (what, data) = events ? ("events", TenantData.Events) : ("metadata", TenantData.Metadata);
+        var (from, to) = events ? (tenant.StorageProvider, storage.StorageProvider) : (tenant.MetadataProvider, storage.MetadataProvider);
+        await output.WriteLineAsync($"{tenant.Slug}:");
+        if (from == to)
+        {
+            await output.WriteLineAsync($"  Its {what} {(events ? "are" : "is")} in {to} already.");
+            return Moved.AlreadyThere;
+        }
+
+        var stores = storage.Of(tenant);
+        string? refused = null;
+        if (from != (events ? StorageOptions.EmbeddedProvider : TenantStorage.SqliteProvider))
+        {
+            refused = $"Its {what} {(events ? "are" : "is")} in {from}: moving {(events ? "them" : "it")} to {to} isn't supported.";
+        }
+        else if (tenant.State is not (TenantState.Active or TenantState.Disabled))
+        {
+            refused = tenant.State switch
+            {
+                TenantState.Adopting => "It is being adopted: run the same tenants adopt command again to finish that first.",
+                TenantState.Deleting => "It is being deleted: delete it again in the console to finish that.",
+                _ => "It is left from a creation that was cut off: delete it in the console.",
+            };
+        }
+        else if (TenantStorage.OwnerOfFolder(stores.DataPath) != tenant.Id.ToString("N", System.Globalization.CultureInfo.InvariantCulture))
+        {
+            refused = $"Its folder {stores.DataPath} isn't there, or isn't marked as its own ({TenantStorage.OwnerFileName}).";
+        }
+
+        var failure = refused;
+        if (refused is not null)
+        {
+            await error.WriteLineAsync($"  Not moved: {refused}");
+        }
+        else
+        {
+            try
+            {
+                failure = events
+                    ? await MoveEventsAsync(stores, storage, unknownFrames, output, error, cancellationToken)
+                    : await MoveMetadataAsync(stores, storage, output, cancellationToken);
+                if (failure is null && !await registry.SetProviderAsync(tenant.Id, data, from, to, CancellationToken.None))
+                {
+                    failure = "Copied, but its entry in the registry was changed meanwhile (it is being deleted, or is gone), so it isn't recorded as moved.";
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                failure = "Interrupted.";
+            }
+            catch (Exception e)
+            {
+                failure = e.GetBaseException().Message;
+            }
+
+            if (failure is not null)
+            {
+                await error.WriteLineAsync($"  Not moved: {failure} Run the same command again once that is solved: it goes on from there.");
+            }
+        }
+
+        try
+        {
+            await TenantCommand.AuditAsync(
+                registry, TenantAuditActions.TenantMigrate, TenantConsole.TargetOf(tenant), $"{what} → {to}" + (failure is null ? "" : $": {failure}"), CancellationToken.None,
+                failure is null ? AuditOutcome.Success : AuditOutcome.Failure);
+        }
+        catch (Exception e)
+        {
+            await error.WriteLineAsync($"  This couldn't be recorded in the console's audit log: {e.GetBaseException().Message}");
+        }
+
+        if (failure is not null)
+        {
+            return Moved.Failed;
+        }
+
+        var moved = await registry.FindAsync(tenant.Slug, CancellationToken.None) ?? tenant;
+        await output.WriteLineAsync(
+            storage.MoveCommands(moved) is [_, ..] rest
+                ? $"  Moved. It starts once the rest of its data is moved too: {string.Join(", then ", rest)}."
+                : moved.State == TenantState.Active ? "  Moved. A running server starts it within seconds." : "  Moved. It starts once it is enabled.");
+        return Moved.Done;
+    }
+
+    /// <summary>Copies the tenant's metadata into its Postgres database; null when done, or why not.</summary>
+    private static async Task<string?> MoveMetadataAsync(TenantStores stores, TenantStorage storage, TextWriter output, CancellationToken cancellationToken)
+    {
+        var file = Path.Combine(stores.DataPath, SqliteMetadataDbContext.FileName);
+        if (!File.Exists(file))
+        {
+            return $"There is no metadata database at {file}.";
+        }
+
+        // The server may run while this does, on its new settings, where the tenant doesn't start; on its old ones it does.
+        if (TenantCommand.InUse(file))
+        {
+            return $"{file} is in use: is the server still running with Metadata:Provider=Sqlite? Stop it, or start it with its new settings, first.";
+        }
+
+        var again = await storage.PreparePostgresAsync(stores.Tenant, cancellationToken);
+        await output.WriteLineAsync($"  Copying its metadata from {file} to the Postgres database {stores.Tenant.DatabaseName}{(again ? ", again (an earlier run didn't finish)" : "")} ...");
+        try
+        {
+            await using var source = new SqliteMetadataDbContext(
+                new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(SqliteMetadataDbContext.ConnectionString(stores.DataPath)).Options);
+            await using var postgres = new PostgresMetadataDbContext(
+                new DbContextOptionsBuilder<PostgresMetadataDbContext>().UseNpgsql(stores.Postgres).Options);
+
+            // Into its own database, which nothing uses until the registry says so: what an earlier run copied is replaced.
+            foreach (var table in await MetadataMigrator.CopyToPostgresAsync(source, postgres, overwrite: true, cancellationToken))
+            {
+                await output.WriteLineAsync($"    {table.Table}: {table.Rows} rows");
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            TenantStorage.ReleaseFiles(stores);
+        }
+
+        await output.WriteLineAsync($"  {file} is no longer read: delete it (and its -wal and -shm files, if any) when you no longer need it.");
+        return null;
+    }
+
+    /// <summary>
+    /// Moves the tenant's events into its ClickHouse database in one go, with its embedded store held open meanwhile, so
+    /// nothing else can write to it: copy, verify and cut over (<see cref="RunEventsAsync"/>). Null when done, or why not.
+    /// </summary>
+    private static async Task<string?> MoveEventsAsync(
+        TenantStores stores, TenantStorage storage, UnknownFrameNames unknownFrames, TextWriter output, TextWriter error, CancellationToken cancellationToken)
+    {
+        // Cut over by a run that stopped before the registry recorded it.
+        if (EventMigrationState.Read(stores.DataPath) is { Phase: EventMigrationPhase.CutOver } state)
+        {
+            if (!ClickHouseMigration.SameTarget(state.ConnectionString, stores.ClickHouse!))
+            {
+                return $"Its events were moved to another ClickHouse database ({EventMigrationState.FileName} in its folder): which of them holds them isn't clear.";
+            }
+
+            await output.WriteLineAsync($"  Its events were copied and verified by an earlier run, which stopped before recording it.");
+            return null;
+        }
+
+        DuckDbEventStore store;
+        try
+        {
+            store = DuckDbEventStore.Open(stores.DataPath);
+        }
+        catch (Exception e) when (e is DuckDBException or DataFolderInUseException)
+        {
+            return $"Its embedded store in {stores.DataPath} is in use: is the server still running with Storage:Provider=Embedded? Stop it, or start it with its new settings, first.";
+        }
+
+        using (store)
+        {
+            if (store.ArchivedTotals.Segments > 0)
+            {
+                return $"{store.ArchivedTotals.Segments} of its segments are in object storage (Storage:Archive): moving them isn't supported.";
+            }
+
+            var again = await storage.PrepareClickHouseAsync(stores.Tenant, cancellationToken);
+            if (again)
+            {
+                await output.WriteLineAsync("  An earlier run didn't finish: this one goes on from there.");
+            }
+
+            return await RunEventsAsync(stores.DataPath, stores.ClickHouse, cutover: true, unknownFrames, output, error, cancellationToken, store) == 0
+                ? null
+                : "The copy didn't finish (see above).";
+        }
+    }
+
+    /// <summary>
+    /// Copies the tenant registry from SQLite (<c>&lt;data&gt;/tenants/registry.db</c>) into the schema
+    /// <c>telltail_tenants</c> of the server's Postgres database (<see cref="MetadataMigrator.CopyRegistryToPostgresAsync"/>),
+    /// then renames the file (<see cref="MovedRegistrySuffix"/>), after which the server on Postgres starts with it. Run with
+    /// the server stopped and its new settings; the tenants' own data stays where it is, for <see cref="RunTenantsAsync"/>.
+    /// </summary>
+    private static async Task<int> RunRegistryAsync(
+        IConfiguration configuration, string dataPath, bool overwrite, TextWriter output, TextWriter error, CancellationToken cancellationToken)
+    {
+        var storage = new TenantStorage(configuration, dataPath);
+        if (storage.Postgres is null)
+        {
+            await error.WriteLineAsync("Run this with the server's new settings: Metadata:Provider=Postgres and Metadata:ConnectionString. The registry goes to that database.");
+            return 2;
+        }
+
+        string target;
+        try
+        {
+            var builder = new NpgsqlConnectionStringBuilder(storage.Postgres);
+            target = $"{builder.Host}:{builder.Port}/{builder.Database}";
+        }
+        catch (ArgumentException)
+        {
+            // The message may quote the connection string; don't echo it.
+            await error.WriteLineAsync("Metadata:ConnectionString is not a valid PostgreSQL connection string.");
+            return 2;
+        }
+
+        var file = Path.Combine(storage.Root, SqliteTenantRegistryDbContext.FileName);
+        var moved = file + MovedRegistrySuffix;
+        if (!File.Exists(file))
+        {
+            await error.WriteLineAsync(File.Exists(moved)
+                ? $"The registry was moved already ({moved} is what is left of it)."
+                : $"There is no registry at {file}; set Storage:DataPath to the server's data folder.");
+            return 1;
+        }
+
+        if (File.Exists(moved))
+        {
+            await error.WriteLineAsync($"There is a {moved} from an earlier move: move it away first.");
+            return 1;
+        }
+
+        await using var held = await LockAsync(storage, error);
+        if (held is null)
+        {
+            return 1;
+        }
+
+        if (TenantCommand.InUse(file))
+        {
+            await error.WriteLineAsync($"{file} is in use: stop the server first.");
+            return 1;
+        }
+
+        await output.WriteLineAsync($"Copying the tenant registry from {file} to PostgreSQL {target} (schema {PostgresTenantRegistryDbContext.Schema}) ...");
+        try
+        {
+            await using var source = new SqliteTenantRegistryDbContext(SqliteTenantRegistryDbContext.OptionsFor(storage.Root));
+            await using var postgres = new PostgresTenantRegistryDbContext(PostgresTenantRegistryDbContext.OptionsFor(storage.Postgres));
+            foreach (var table in await MetadataMigrator.CopyRegistryToPostgresAsync(source, postgres, overwrite, cancellationToken))
+            {
+                await output.WriteLineAsync($"  {table.Table}: {table.Rows} rows");
+            }
+        }
+        catch (TargetNotEmptyException)
+        {
+            await error.WriteLineAsync(
+                "The registry in PostgreSQL lists tenants already. If an earlier run of this command copied them and was cut off before it renamed "
+                + $"{file}, pass --overwrite to replace them; otherwise check which of the two registries is the one to keep.");
+            return 1;
+        }
+        catch (SourceValueTooLongException e)
+        {
+            await error.WriteLineAsync($"{e.Message} Nothing was changed in the target.");
+            return 1;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            await error.WriteLineAsync($"Migration failed, nothing was changed in the target: {e.GetBaseException().Message}");
+            return 1;
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+        }
+
+        // Last, so the server on Postgres starts (TenantRegistry.InitializeAsync refuses while this file lists tenants). With
+        // its log, should a connection have left one.
+        foreach (var suffix in new[] { "", "-wal", "-shm" })
+        {
+            if (File.Exists(file + suffix))
+            {
+                File.Move(file + suffix, moved + suffix);
+            }
+        }
+
+        await output.WriteLineAsync(
+            $"Done. The registry is in PostgreSQL now; super-admins sign in again. {moved} is no longer read: delete it when you no longer need it. "
+            + "Now move each tenant's metadata: migrate metadata --to postgres --all-tenants.");
+        return 0;
+    }
+
+    /// <summary>Takes <see cref="LockFileName"/>: the system frees it when the process ends, however it does.</summary>
+    private static async Task<FileStream?> LockAsync(TenantStorage storage, TextWriter error)
+    {
+        Directory.CreateDirectory(storage.Root);
+        try
+        {
+            return new FileStream(Path.Combine(storage.Root, LockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException e)
+        {
+            await error.WriteLineAsync($"Another migrate command for tenants or the registry is running on this server. {e.Message}");
+            return null;
+        }
     }
 
     private static async Task<int> RunMetadataAsync(
@@ -123,10 +541,12 @@ public static class MigrateCommand
     /// resuming, from the migration's state; it is never printed. <c>--unknown-frames placeholder</c> copies a profile
     /// segment whose frames file is lost, and whose frame ids no other frames file names, with those frames as
     /// <c>&lt;unknown frame …&gt;</c> (<see cref="UnknownFrameNames.Placeholder"/>); without it the copy stops at it.
+    /// A tenant's (<see cref="MoveEventsAsync"/>) is moved offline in one go: its <paramref name="tenantStore"/>, open
+    /// from before the copy, is cut over, and the registry, not this, says where its events are.
     /// </summary>
     private static async Task<int> RunEventsAsync(
         string dataPath, string? connection, bool cutover, UnknownFrameNames unknownFrames, TextWriter output, TextWriter error,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, DuckDbEventStore? tenantStore = null)
     {
         string? target = null;
         if (!string.IsNullOrWhiteSpace(connection))
@@ -186,7 +606,7 @@ public static class MigrateCommand
             DuckDbEventStore store;
             try
             {
-                store = DuckDbEventStore.Open(dataPath);
+                store = tenantStore ?? DuckDbEventStore.Open(dataPath);
             }
             catch (Exception e) when (e is DuckDBException or DataFolderInUseException)
             {
@@ -195,7 +615,7 @@ public static class MigrateCommand
             }
 
             IReadOnlyList<DayCount> days;
-            using (store)
+            using (tenantStore is null ? store : null)
             {
                 // How far the retention of the server a snapshot restored here came from may have deleted events stays in
                 // this store until the server takes it into its metadata (a rollup pass, or a cutover it runs): copied
@@ -204,8 +624,11 @@ public static class MigrateCommand
                 {
                     await error.WriteLineAsync(
                         "The embedded store holds how far the retention of the server its snapshot was restored from may have deleted events, which the server hasn't "
-                        + "taken into its metadata yet: start the server with Rollups:Enabled=true until a rollup pass has run (Rollups:Interval), "
-                        + "then run this again; or cut over from the server's UI instead.");
+                        + (tenantStore is null
+                            ? "taken into its metadata yet: start the server with Rollups:Enabled=true until a rollup pass has run (Rollups:Interval), "
+                              + "then run this again; or cut over from the server's UI instead."
+                            : "taken into its metadata yet: start the tenant on the embedded store (the server's old settings) with Rollups:Enabled=true until a "
+                              + "rollup pass has run (Rollups:Interval), then run this again."));
                     return 1;
                 }
 
@@ -221,8 +644,8 @@ public static class MigrateCommand
             }
 
             await output.WriteLineAsync(
-                $"Verified and switched: the server uses ClickHouse from its next start (unless Storage:Provider says otherwise). "
-                + $"The embedded data ({DuckDbEventStore.FileName}, segments/) is kept as it was and no longer read or written; delete it when no longer needed.");
+                (tenantStore is null ? "Verified and switched: the server uses ClickHouse from its next start (unless Storage:Provider says otherwise). " : "Verified. ")
+                + $"The embedded data ({DuckDbEventStore.FileName}, segments/ in {dataPath}) is kept as it was and no longer read or written; delete it when no longer needed.");
             return 0;
         }
         catch (VerificationFailedException e)
@@ -287,24 +710,28 @@ public static class MigrateCommand
         }
     }
 
-    private static bool TryParse(
-        string[] args, out string what, out string? connection, out bool flag, out UnknownFrameNames unknownFrames, out string problem)
+    /// <param name="What"><c>metadata</c>, <c>events</c> or <c>registry</c>.</param>
+    /// <param name="Flag"><c>--cutover</c> for events, <c>--overwrite</c> for the others; implied for a tenant.</param>
+    private sealed record Arguments(string What, string? Connection, bool Flag, UnknownFrameNames UnknownFrames, string? Tenant, bool AllTenants);
+
+    private static bool TryParse(string[] args, out Arguments arguments, out string problem)
     {
-        what = "";
-        connection = null;
-        flag = false;
-        unknownFrames = UnknownFrameNames.Fail;
+        arguments = new("", null, false, UnknownFrameNames.Fail, null, false);
         problem = "";
-        if (args is not ["migrate", "metadata" or "events", .. var rest])
+        if (args is not ["migrate", "metadata" or "events" or "registry", .. var rest])
         {
             // Don't echo arguments: one may be a connection string.
-            problem = args is ["migrate", _, ..] ? "Only 'migrate metadata' and 'migrate events' are supported." : "What to migrate is missing.";
+            problem = args is ["migrate", _, ..] ? "Only 'migrate metadata', 'migrate events' and 'migrate registry' are supported." : "What to migrate is missing.";
             return false;
         }
 
-        what = args[1];
+        var what = args[1];
         var (target, flagName) = what == "events" ? ("clickhouse", "--cutover") : ("postgres", "--overwrite");
+        var registry = what == "registry";
         string? to = null;
+        string? connection = null;
+        string? tenant = null;
+        var (flag, allTenants, unknownFrames) = (false, false, UnknownFrameNames.Fail);
         for (var i = 0; i < rest.Length; i++)
         {
             switch (rest[i])
@@ -312,8 +739,14 @@ public static class MigrateCommand
                 case "--to" when i + 1 < rest.Length:
                     to = rest[++i];
                     break;
-                case "--connection" when i + 1 < rest.Length:
+                case "--connection" when !registry && i + 1 < rest.Length:
                     connection = rest[++i];
+                    break;
+                case "--tenant" when !registry && i + 1 < rest.Length && !rest[i + 1].StartsWith('-'):
+                    tenant = rest[++i];
+                    break;
+                case "--all-tenants" when !registry:
+                    allTenants = true;
                     break;
                 case var option when option == flagName:
                     flag = true;
@@ -346,6 +779,19 @@ public static class MigrateCommand
             return false;
         }
 
+        if (tenant is not null && allTenants)
+        {
+            problem = "Give --tenant or --all-tenants, not both.";
+            return false;
+        }
+
+        if (connection is not null && (tenant is not null || allTenants))
+        {
+            problem = "--connection doesn't go with --tenant or --all-tenants: a tenant's data goes to a database of its own, on the server the settings name.";
+            return false;
+        }
+
+        arguments = new(what, connection, flag, unknownFrames, tenant, allTenants);
         return true;
     }
 

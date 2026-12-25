@@ -1,0 +1,292 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using TellTail.Data.Audit;
+using TellTail.Data.Tenants;
+using TellTail.Migration.Events;
+using TellTail.Server;
+using TellTail.Storage.Embedded;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// <c>TellTail.Server migrate events|metadata --tenant|--all-tenants</c> and <c>migrate registry</c>: tenants made on the
+/// embedded store and SQLite, moved to ClickHouse and Postgres, one at a time while the server runs on its new settings.
+/// </summary>
+public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture<ClusterFixture>, IDisposable
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly string _data = Directory.CreateTempSubdirectory("telltail-tenant-moves-").FullName;
+
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        NpgsqlConnection.ClearAllPools();
+        Directory.Delete(_data, recursive: true);
+    }
+
+    /// <summary>Where the server keeps tenants at first: the embedded store and SQLite.</summary>
+    private Dictionary<string, string> Before() => Tenancy.Settings(("Storage:DataPath", _data));
+
+    /// <summary>The server's new settings: ClickHouse and, unless <paramref name="metadata"/> is false, Postgres; one node.</summary>
+    private Dictionary<string, string> After(bool metadata = true)
+    {
+        var settings = Before();
+        var shared = cluster.ClusterSettings();
+        settings["Storage:Provider"] = "ClickHouse";
+        settings["Storage:ClickHouse:ConnectionString"] = shared["Storage:ClickHouse:ConnectionString"];
+        if (metadata)
+        {
+            settings["Metadata:Provider"] = "Postgres";
+            settings["Metadata:ConnectionString"] = shared["Metadata:ConnectionString"];
+        }
+
+        return settings;
+    }
+
+    private async Task<(int ExitCode, string Output)> Migrate(Dictionary<string, string> settings, params string[] args)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings!).Build();
+        var output = new StringWriter();
+        var exitCode = await MigrateCommand.RunAsync(["migrate", .. args], configuration, _data, output, output, Ct);
+        return (exitCode, output.ToString());
+    }
+
+    /// <summary>Tenants made on the embedded store, each with an event and a signal of its own; the server stopped after.</summary>
+    private async Task MakeAsync(params string[] slugs)
+    {
+        await using var server = TellTailFactory.WithDataPath(_data, Before());
+        var root = await server.SuperAdminAsync();
+        foreach (var slug in slugs)
+        {
+            var admin = await server.CreateTenantAsync(root, slug);
+            Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(server.Tenant(slug), await Tenancy.ApiKeyAsync(admin), $"{slug}'s"));
+            await Tenancy.EventuallyAsync(async () => (await Tenancy.MessagesAsync(admin)).Count == 1, $"{slug}'s event");
+            Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/signals", new { title = $"{slug}'s signal", filter = "@Level = 'Error'" }, Ct)).StatusCode);
+        }
+
+        // Sealed into a segment, which the copy takes, and the rest left in the hot table, which the cutover seals.
+        await server.TenantServices(slugs[0]).GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+    }
+
+    private async Task AssertServedAsync(TellTailFactory server, string slug)
+    {
+        await Tenancy.EventuallyAsync(async () => (await server.Tenant(slug).GetAsync("/api/version", Ct)).IsSuccessStatusCode, $"{slug} to start");
+        var admin = await server.SignInAsync(slug);
+        Assert.Equal([$"{slug}'s"], await Tenancy.MessagesAsync(admin));
+        Assert.Equal($"{slug}'s signal", Assert.Single((await admin.GetFromJsonAsync<JsonElement>("/api/signals", Ct)).EnumerateArray()).GetProperty("title").GetString());
+    }
+
+    [Fact]
+    public async Task A_tenant_moves_to_clickhouse_and_postgres_while_the_server_runs_and_starts_without_a_restart()
+    {
+        await MakeAsync("acme");
+        var after = After();
+
+        // Not before the registry: the server on Postgres wouldn't know the tenant.
+        var (early, refused) = await Migrate(after, "metadata", "--to", "postgres", "--tenant", "acme");
+        Assert.True(early == 1 && refused.Contains("migrate registry --to postgres", StringComparison.Ordinal), refused);
+
+        var (exitCode, output) = await Migrate(after, "registry", "--to", "postgres");
+        Assert.True(exitCode == 0, output);
+        Assert.Contains("Tenants: 1 rows", output, StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(_data, "tenants", "registry.db")));
+        Assert.True(File.Exists(Path.Combine(_data, "tenants", "registry.db.migrated")));
+        Assert.Equal(1, (await Migrate(after, "registry", "--to", "postgres")).ExitCode);
+
+        // The super-admin came along.
+        await using var server = TellTailFactory.WithDataPath(_data, after);
+        Assert.Single(await server.Services.GetRequiredService<TenantRegistry>().ListSuperAdminsAsync(Ct));
+        var root = await server.SuperAdminAsync();
+
+        // The console says what to run.
+        JsonElement tenant = default;
+        await Tenancy.EventuallyAsync(
+            async () => (tenant = await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("status").GetString() == "failed", "acme to fail");
+        var error = tenant.GetProperty("error").GetString()!;
+        Assert.Contains(
+            "TellTail.Server migrate events --to clickhouse --tenant acme, then TellTail.Server migrate metadata --to postgres --tenant acme", error, StringComparison.Ordinal);
+
+        (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(exitCode == 0, output);
+        Assert.Contains("It starts once the rest of its data is moved too: TellTail.Server migrate metadata", output, StringComparison.Ordinal);
+        (exitCode, output) = await Migrate(after, "metadata", "--to", "postgres", "--tenant", "acme");
+        Assert.True(exitCode == 0, output);
+        Assert.Contains("A running server starts it within seconds.", output, StringComparison.Ordinal);
+        await AssertServedAsync(server, "acme");
+
+        // There already: refused when named, skipped among all.
+        (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(exitCode == 1 && output.Contains("Its events are in ClickHouse already.", StringComparison.Ordinal), output);
+        (exitCode, output) = await Migrate(after, "metadata", "--to", "postgres", "--all-tenants");
+        Assert.True(exitCode == 0 && output.Contains("There already: acme.", StringComparison.Ordinal), output);
+
+        var moves = (await server.Services.GetRequiredService<TenantRegistry>().AuditAsync(null, 100, Ct)).Where(e => e.Action == TenantAuditActions.TenantMigrate).ToList();
+        Assert.Equal(["events → ClickHouse", "metadata → Postgres"], moves.Select(e => e.Details).Order());
+        Assert.All(moves, e => Assert.Equal((AuditOutcome.Success, "acme"), (e.Outcome, e.TargetId)));
+    }
+
+    [Fact]
+    public async Task A_run_cut_off_before_the_registry_recorded_it_is_done_again()
+    {
+        await MakeAsync("acme");
+        var after = After();
+        Assert.Equal(0, (await Migrate(after, "registry", "--to", "postgres")).ExitCode);
+
+        // The last step fails: everything is copied, and nothing recorded.
+        await PostgresAsync(after, $"""
+            CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'on purpose'; END $$;
+            CREATE TRIGGER refuse BEFORE UPDATE ON {PostgresTenantRegistryDbContext.Schema}."Tenants" FOR EACH ROW EXECUTE FUNCTION refuse();
+            """);
+        foreach (var what in new[] { "events", "metadata" })
+        {
+            var (failed, why) = await Migrate(after, what, "--to", what == "events" ? "clickhouse" : "postgres", "--tenant", "acme");
+            Assert.True(failed == 1 && why.Contains("on purpose", StringComparison.Ordinal) && why.Contains("Run the same command again", StringComparison.Ordinal), why);
+        }
+
+        await PostgresAsync(after, $"""DROP TRIGGER refuse ON {PostgresTenantRegistryDbContext.Schema}."Tenants" """);
+        await using var server = TellTailFactory.WithDataPath(_data, after);
+        await server.ConsoleAsync();
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        Assert.Equal(("Embedded", "Sqlite"), ((await registry.FindAsync("acme", Ct))!.StorageProvider, (await registry.FindAsync("acme", Ct))!.MetadataProvider));
+
+        var (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(exitCode == 0 && output.Contains("copied and verified by an earlier run", StringComparison.Ordinal), output);
+        (exitCode, output) = await Migrate(after, "metadata", "--to", "postgres", "--tenant", "acme");
+        Assert.True(exitCode == 0 && output.Contains("again (an earlier run didn't finish)", StringComparison.Ordinal), output);
+        await AssertServedAsync(server, "acme");
+
+        // Newest first.
+        var outcomes = (await registry.AuditAsync(null, 100, Ct)).Where(e => e.Action == TenantAuditActions.TenantMigrate).Select(e => e.Outcome).ToList();
+        Assert.Equal([AuditOutcome.Success, AuditOutcome.Success, AuditOutcome.Failure, AuditOutcome.Failure], outcomes);
+    }
+
+    [Fact]
+    public async Task A_copy_cut_off_part_way_goes_on_from_its_state()
+    {
+        await MakeAsync("acme");
+        var after = After(metadata: false);
+
+        // The database made and the copy begun, by a run that was then killed.
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(after!).Build();
+        var storage = new TenantStorage(configuration, _data);
+        var registry = new TenantRegistry(storage, TimeProvider.System);
+        await registry.InitializeAsync(Ct);
+        var stores = storage.Of((await registry.FindAsync("acme", Ct))!);
+        Assert.False(await storage.PrepareClickHouseAsync(stores.Tenant, Ct));
+        using (var migration = await ClickHouseMigration.OpenAsync(stores.DataPath, stores.ClickHouse, Ct))
+        {
+            Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+        }
+
+        var (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(exitCode == 0 && output.Contains("An earlier run didn't finish", StringComparison.Ordinal), output);
+        await using var server = TellTailFactory.WithDataPath(_data, after);
+        await server.SuperAdminAsync();
+        await AssertServedAsync(server, "acme");
+    }
+
+    [Fact]
+    public async Task All_tenants_go_on_past_one_that_fails_and_a_later_run_skips_those_moved()
+    {
+        await MakeAsync("acme", "globex", "initech");
+        var after = After(metadata: false);
+
+        // The server, on its old settings, still runs globex: its store is open.
+        var folder = Assert.Single(Directory.GetDirectories(Path.Combine(_data, "tenants"), "globex-*"));
+        (int ExitCode, string Output) first;
+        using (DuckDbEventStore.Open(folder))
+        {
+            first = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
+        }
+
+        Assert.True(first.ExitCode == 1, first.Output);
+        Assert.Contains("is in use", first.Output, StringComparison.Ordinal);
+        Assert.Contains("Moved: acme, initech. There already: none. Failed: globex.", first.Output, StringComparison.Ordinal);
+
+        var (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
+        Assert.True(exitCode == 0, output);
+        Assert.Contains("Moved: globex. There already: acme, initech. Failed: none.", output, StringComparison.Ordinal);
+
+        await using var server = TellTailFactory.WithDataPath(_data, after);
+        await server.SuperAdminAsync();
+        foreach (var slug in new[] { "acme", "globex", "initech" })
+        {
+            await AssertServedAsync(server, slug);
+        }
+    }
+
+    [Fact]
+    public async Task The_registry_isnt_copied_over_one_that_lists_tenants_or_from_one_in_use()
+    {
+        await MakeAsync("acme");
+        var after = After();
+        var registry = Path.Combine(_data, "tenants", "registry.db");
+        await using (var open = new SqliteConnection($"Data Source={registry};Pooling=False"))
+        {
+            await open.OpenAsync(Ct);
+            await using var read = open.CreateCommand();
+            read.CommandText = "BEGIN IMMEDIATE";
+            await read.ExecuteNonQueryAsync(Ct);
+            var (inUse, why) = await Migrate(after, "registry", "--to", "postgres");
+            Assert.True(inUse == 1 && why.Contains("is in use: stop the server first", StringComparison.Ordinal), why);
+        }
+
+        // A server on Postgres that has tenants of its own.
+        var postgres = new TenantRegistry(new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), Path.Combine(_data, "elsewhere")), TimeProvider.System);
+        await postgres.InitializeAsync(Ct);
+        await postgres.AddAsync("globex", "Globex", Ct);
+        var (exitCode, output) = await Migrate(after, "registry", "--to", "postgres");
+        Assert.True(exitCode == 1 && output.Contains("lists tenants already", StringComparison.Ordinal), output);
+        Assert.True(File.Exists(registry));
+
+        (exitCode, output) = await Migrate(after, "registry", "--to", "postgres", "--overwrite");
+        Assert.True(exitCode == 0, output);
+        Assert.Equal(["acme"], (await postgres.ListAsync(Ct)).Select(t => t.Slug));
+        Assert.Single(await postgres.ListSuperAdminsAsync(Ct));
+    }
+
+    [Theory]
+    [InlineData("metadata --to postgres --tenant acme --all-tenants", "not both")]
+    [InlineData("metadata --to postgres --tenant acme --connection Host=x", "--connection doesn't go with --tenant")]
+    [InlineData("events --to clickhouse --all-tenants --connection Host=x", "--connection doesn't go with --tenant")]
+    [InlineData("metadata --to postgres --tenant", "Unknown or incomplete option")]
+    [InlineData("registry --to postgres --connection Host=x", "Unknown or incomplete option")]
+    [InlineData("registry --to postgres --tenant acme", "Unknown or incomplete option")]
+    [InlineData("registry --to clickhouse", "Only --to postgres is supported for registry")]
+    [InlineData("registry", "--to is missing")]
+    public async Task Bad_arguments_are_refused_with_the_usage(string commandLine, string why)
+    {
+        var (exitCode, output) = await Migrate(Before(), commandLine.Split(' '));
+        Assert.Equal(2, exitCode);
+        Assert.Contains(why, output, StringComparison.Ordinal);
+        Assert.Contains("migrate registry --to postgres [--overwrite]", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("Host=x", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Without_the_new_settings_nothing_is_moved()
+    {
+        var (exitCode, output) = await Migrate(Before(), "events", "--to", "clickhouse", "--all-tenants");
+        Assert.True(exitCode == 2 && output.Contains("Storage:Provider=ClickHouse", StringComparison.Ordinal), output);
+        (exitCode, output) = await Migrate(Before(), "metadata", "--to", "postgres", "--tenant", "acme");
+        Assert.True(exitCode == 2 && output.Contains("Metadata:Provider=Postgres", StringComparison.Ordinal), output);
+        (exitCode, output) = await Migrate(Before(), "registry", "--to", "postgres");
+        Assert.True(exitCode == 2 && output.Contains("Metadata:Provider=Postgres", StringComparison.Ordinal), output);
+    }
+
+    private static async Task PostgresAsync(Dictionary<string, string> settings, string sql)
+    {
+        await using var connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(settings["Metadata:ConnectionString"]) { Pooling = false }.ConnectionString);
+        await connection.OpenAsync(Ct);
+#pragma warning disable CA2100 // the test's own text
+        await using var command = new NpgsqlCommand(sql, connection);
+#pragma warning restore CA2100
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+}

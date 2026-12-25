@@ -13,6 +13,13 @@ using TellTail.Data.Tenants;
 
 namespace TellTail.Server;
 
+/// <summary>What of a tenant's data is kept by a provider: events (<see cref="Tenant.StorageProvider"/>) or metadata (<see cref="Tenant.MetadataProvider"/>).</summary>
+internal enum TenantData
+{
+    Events,
+    Metadata,
+}
+
 /// <summary>How a super-admin's sign-in went.</summary>
 internal enum SuperAdminSignIn
 {
@@ -43,6 +50,9 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
     private const int TokenPrefixLength = 12;
 
+    /// <summary>Moves the registry from SQLite to Postgres (<see cref="MigrateCommand"/>).</summary>
+    public const string MigrateRegistryCommand = "TellTail.Server migrate registry --to postgres";
+
     private static readonly PasswordHasher<SuperAdmin> Hasher = new();
 
     // What a password is checked against when there is nothing to check it against, so every answer takes as long.
@@ -61,9 +71,9 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         {
             // Its own registry, in Postgres, would be empty: every tenant and super-admin gone, with nothing to say why.
             throw new TenantStorageException(
-                $"There {(left == 1 ? "is 1 tenant" : $"are {left} tenants")} with metadata in SQLite ({Path.Combine(storage.Root, SqliteTenantRegistryDbContext.FileName)}), "
-                + "and Metadata:Provider is now Postgres. Moving tenants between them isn't supported: set Metadata:Provider back to Sqlite, or, "
-                + "to go on without these tenants, move that file away.");
+                $"There {(left == 1 ? "is 1 tenant" : $"are {left} tenants")} in the registry in SQLite ({Path.Combine(storage.Root, SqliteTenantRegistryDbContext.FileName)}), "
+                + $"and Metadata:Provider is now Postgres. Move the registry with {MigrateRegistryCommand} (with the server stopped and its new settings), "
+                + "or set Metadata:Provider back to Sqlite; or, to go on without these tenants, move that file away.");
         }
 
         await using var db = Open();
@@ -193,6 +203,19 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         tenant.State = to;
         tenant.StateChangedAt = now;
         return tenant;
+    }
+
+    /// <summary>
+    /// Records that the tenant's events or metadata (<paramref name="data"/>) are kept by <paramref name="to"/> now, if they
+    /// were kept by <paramref name="from"/> until then and the tenant is active or disabled; false when not (any more).
+    /// </summary>
+    public async Task<bool> SetProviderAsync(Guid id, TenantData data, string from, string to, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        var tenants = db.Tenants.Where(t => t.Id == id && (t.State == TenantState.Active || t.State == TenantState.Disabled));
+        return await (data == TenantData.Events
+            ? tenants.Where(t => t.StorageProvider == from).ExecuteUpdateAsync(s => s.SetProperty(t => t.StorageProvider, to), cancellationToken)
+            : tenants.Where(t => t.MetadataProvider == from).ExecuteUpdateAsync(s => s.SetProperty(t => t.MetadataProvider, to), cancellationToken)) == 1;
     }
 
     public async Task<bool> RenameAsync(Guid id, string name, CancellationToken cancellationToken)

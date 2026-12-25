@@ -528,7 +528,7 @@ public static class TenantCommand
     /// one, to be the only one, can't share. On Windows the folder couldn't be moved then; on Linux it could, with the server
     /// still writing to it.
     /// </summary>
-    private static bool InUse(string database)
+    internal static bool InUse(string database)
     {
         using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ToString());
         connection.Open();
@@ -557,7 +557,8 @@ public static class TenantCommand
         return path.Equals(folder, comparison) || path.StartsWith(folder + Path.DirectorySeparatorChar, comparison);
     }
 
-    private static Task AuditAsync(TenantRegistry registry, string action, AuditTarget target, string? details, CancellationToken cancellationToken) =>
+    internal static Task AuditAsync(
+        TenantRegistry registry, string action, AuditTarget target, string? details, CancellationToken cancellationToken, AuditOutcome outcome = AuditOutcome.Success) =>
         registry.AppendAsync(
             new AuditEntry
             {
@@ -568,7 +569,7 @@ public static class TenantCommand
                 TargetType = target.Type,
                 TargetId = target.Id,
                 TargetName = target.Name,
-                Outcome = AuditOutcome.Success,
+                Outcome = outcome,
                 Details = details,
             },
             cancellationToken);
