@@ -1821,6 +1821,8 @@ public sealed class RollupTests : IAsyncDisposable
 
         public Task<DateTimeOffset?> FirstEventAsync(DateTimeOffset? after, CancellationToken cancellationToken = default) => inner.FirstEventAsync(after, cancellationToken);
 
+        public Task<IReadOnlyDictionary<Guid, RollupSize>> RollupSizesAsync(CancellationToken cancellationToken = default) => inner.RollupSizesAsync(cancellationToken);
+
         public Task StartRollupAsync(
             Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default) =>
             inner.StartRollupAsync(key, signature, watermark, floor, cancellationToken);

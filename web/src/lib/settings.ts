@@ -40,7 +40,7 @@ export const settingsSections: readonly {
   { to: '/settings/retention', label: 'Retention', minimum: 'Admin' },
   { to: '/settings/backup', label: 'Backup', minimum: 'Admin' },
   { to: '/settings/audit-log', label: 'Audit log', minimum: 'Admin' },
-  { to: '/settings/storage', label: 'Storage', minimum: 'Viewer', need: 'unfiltered' },
+  { to: '/settings/storage', label: 'Storage', minimum: 'Viewer', need: 'storage' },
   { to: '/settings/templates', label: 'Templates', minimum: 'Editor' },
   { to: '/settings/computed-fields', label: 'Computed fields', minimum: 'Viewer' },
   { to: '/settings/rollups', label: 'Rollups', minimum: 'Viewer' },

@@ -95,12 +95,18 @@ internal sealed class TenantApps(TenantOptions options, TenantStorage storage, T
         return (app, tenant.Errors);
     }
 
+    /// <summary>Tests only: changes the console's services, as <see cref="ConfigureServices"/> does a tenant's.</summary>
+    internal Action<IServiceCollection>? ConfigureConsoleServices { get; set; }
+
     public Task<TenantApp> StartConsoleAsync(IServiceProvider process, TenantSupervisor supervisor, CancellationToken cancellationToken) =>
         TenantApp.StartAsync(
             ProcessOf(process),
             TenantConsole.Settings(configuration),
-            builder => TenantConsole.Add(
-                builder, options, supervisor, registry, process.GetRequiredService<ILoggerFactory>(), process.GetRequiredService<TimeProvider>()),
+            builder =>
+            {
+                TenantConsole.Add(builder, options, supervisor, registry, process.GetRequiredService<ILoggerFactory>(), process.GetRequiredService<TimeProvider>());
+                ConfigureConsoleServices?.Invoke(builder.Services);
+            },
             app => TenantConsole.Use(app),
             requestFailed: null,
             cancellationToken);

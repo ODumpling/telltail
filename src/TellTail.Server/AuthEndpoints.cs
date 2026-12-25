@@ -212,11 +212,10 @@ public static class AuthEndpoints
 
     /// <summary>
     /// The access policies that apply to the signed-in user (#181), by name, and what they do: <see cref="FiltersRows"/>
-    /// when they narrow which events and spans are read (so what can't be narrowed, error groups, service performance and
-    /// the service map, profiles, is refused), <see cref="Hidden"/> the attribute names kept from them (metrics are
-    /// refused whenever any policy applies). <see cref="Refused"/>: what is refused even without a row filter, as a policy
-    /// hides an attribute it is made from (<see cref="AccessControl.SourcedReads"/>: <c>errors</c>, <c>serviceMap</c>,
-    /// <c>httpChecks</c>). <see cref="Problem"/>: a policy can't be applied, so nothing can be read.
+    /// when they narrow which events and spans are read, <see cref="Hidden"/> the attribute names kept from them.
+    /// <see cref="Refused"/>: the reads they refuse (<see cref="AccessControl.NamedReads"/>: <c>errors</c>, <c>serviceMap</c>,
+    /// <c>servicePerformance</c>, <c>profiles</c>, <c>httpChecks</c>, <c>storage</c>, <c>metrics</c>), for the UI to hide.
+    /// <see cref="Problem"/>: a policy can't be applied, so nothing can be read.
     /// </summary>
     public sealed record UserAccessDto(IReadOnlyList<string> Policies, bool FiltersRows, IReadOnlyList<string> Hidden, IReadOnlyList<string> Refused, string? Problem);
 
@@ -241,7 +240,7 @@ public static class AuthEndpoints
                 [.. scope.Rules.Select(r => r.Name)],
                 scope.FiltersRows,
                 [.. scope.HiddenAttributes.Select(TqlNames.Name).Concat(scope.HiddenResources.Select(k => new ResourceProperty(k, default).ToString())).Order(StringComparer.Ordinal)],
-                [.. AccessControl.SourcedReads.Where(r => r.Sources.Any(scope.HidesAttribute)).Select(r => r.Name)],
+                AccessControl.Refused(scope),
                 scope.Problem)
             : null;
     }

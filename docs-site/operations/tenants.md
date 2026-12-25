@@ -69,13 +69,29 @@ A tenant's name in the address is 1 to 32 of `a`–`z`, `0`–`9` and `-` (not f
 
 ## Super-admins
 
-Super-admins are accounts of the console, not of any tenant. No Admin of a tenant, the default one included, can become one or add one. They are added in the console, by another super-admin, or by the command above. `tenants super-admin set-password <name>` gives one who is locked out a new password.
+Super-admins are accounts of the console, not of any tenant. No Admin of a tenant, the default one included, can become one or add one. They are added in the console, by another super-admin, by the command above, or by [single sign-on](#single-sign-on). `tenants super-admin set-password <name>` gives one who is locked out a new password.
 
 **A super-admin can't read a tenant's events**, dashboards or users' names: the console shows status, number of users and events, storage size, ingest rate, the time of the newest event and how many errors it logged, and no more. They can add an Admin to a tenant, though (for one whose Admins are all gone), and sign in as that. Doing so is recorded twice: in the console's audit log, and in the tenant's own, where its Admins see it as `super-admin <name>`.
 
 - Everything super-admins do (sign-ins, failed ones too) is in the console's **Audit log**. What they do to a tenant is also in that tenant's audit log, without the super-admin's IP address.
 - 5 wrong passwords in a row lock an account for 5 minutes. A session lasts 8 hours; a new password or the account's removal ends it, and its access tokens, at once.
 - Access tokens (`tts_…`, created in the console) are for scripts and [`telltail tenants`](/guide/cli#tenants). One can create, rename, disable, enable and delete tenants; it can't manage super-admins or tokens, or add an Admin to an existing tenant.
+
+### Single sign-on
+
+The console can sign super-admins in with an OpenID Connect provider of its own, set in `Tenants:Console:Oidc:*` ([settings](/reference/configuration#tenants)). It is apart from `Auth:Oidc`, the default tenant's and every tenant's: a tenant's identity provider never signs anyone in at the console, nor the console's anyone in at a tenant. Register `https://admin.<base domain>/api/console/oidc/callback` at the provider, and name the groups whose members are super-admins:
+
+```bash
+Tenants__Console__Oidc__Authority=https://login.example.com/realms/corp
+Tenants__Console__Oidc__ClientId=telltail-console
+Tenants__Console__Oidc__ClientSecret=...
+Tenants__Console__Oidc__SuperAdminGroups__0=telltail-super-admins
+```
+
+- **Only members of `SuperAdminGroups`** (as the ID token's `GroupClaim`, `groups` by default, says) get in, checked at every sign-in. Without a group the server doesn't start: it never lets in everyone the provider knows. Two-factor sign-in, where wanted, is the provider's to ask for.
+- Someone's first sign-in makes a super-admin of them, named after their `preferred_username`, else `email`, else `sub` (with `-2` after it when that name is taken). It is never linked to a super-admin with a password, whatever their name or email: that one stays a separate account. The console's **Audit log** records it as made by `single sign-on`.
+- Who has left the groups is refused at their next sign-in, and their sessions end then. Until then a session lasts its 8 hours: remove them under **Super-admins** to end it at once (a later sign-in, still in a group, makes them again). What they did meanwhile stays: a super-admin with a password they added, or a password they set, goes on working until removed or changed (the **Audit log** says who did it).
+- These super-admins have **no password and no access tokens**: a token would go on working after they left the groups. Scripts use a super-admin with a password, as does `tenants super-admin add` on the server, which still works when the provider is down.
 
 ## Disable and delete
 
@@ -177,7 +193,7 @@ What the users can still reach, by the database servers' defaults:
 
 Each tenant is backed up by itself, like an install: its Admins export and restore [backups](/operations/backup) of its metadata in **Settings**, and `Tenants:Defaults:Backup:*` schedules them for all. No tenant is backed up until one of the two is set up, whatever the default tenant does.
 
-The registry (tenants, super-admins, the console's audit log) isn't in any of these. Back up `<data>/tenants/registry.db` (with the server stopped, or with `sqlite3 registry.db ".backup …"`), or the PostgreSQL schema `telltail_tenants`. Without its entry a tenant isn't served, though its data is there.
+The registry (tenants, super-admins, the console's audit log and its single sign-on keys) isn't in any of these. Back up `<data>/tenants/registry.db` (with the server stopped, or with `sqlite3 registry.db ".backup …"`), or the PostgreSQL schema `telltail_tenants`. Without its entry a tenant isn't served, though its data is there.
 
 ## Bring in a separate install
 

@@ -221,6 +221,30 @@ reviewers' run), but at parity or faster in a stopwatch harness run alternately 
 been slower (5.9–6.7 ms before, 6.0–7.1 after) and faster (5.8–7.2 before, 5.0–5.6 after), and the reviewers
 measured it faster. The everyday DuckDB filter is 1.3 µs before, 1.3–1.4 µs after.
 
+### Rollup segment files, embedded store (#356, `RollupBenchmarks`)
+
+Recorded 2026-12-25, BenchmarkDotNet `--job short`, Release. **Machine:** AMD Ryzen 7 9800X3D (8 cores, 16 threads),
+32 GB RAM, Windows 11, .NET 10; not a quiet machine (other builds ran at times). One rollup,
+`select count(*), sum(Bytes) group by @Service` (five states), its rows generated straight into the store: 1,000
+groups at 1 minute for 30 days (43.2M rows) and 100 groups at 1 hour for 3 years (2.6M rows). "Sealed": every day
+in files; "the last day, hot": all but the last day sealed.
+
+| Operation | 1,000 groups, 1m, 30 d | 100 groups, 1h, 3 y |
+|---|--:|--:|
+| Read 30 days, all hot | 127 ms | 7.7 ms |
+| Read 30 days, sealed | **45 ms** | **5.6 ms** |
+| Read the last day, hot (the rest sealed) | 15 ms | 5.4 ms |
+| Advance a day (build a day from the events) | 125 ms | 23 ms |
+| Late write into a sealed day (an hour: unseal the day, write) | 214 ms | 40 ms |
+| Seal a day, then checkpoint | 266 ms | 57 ms |
+| Hot footprint of the rows (checkpointed) | 132.5 MiB | 9.2 MiB |
+| Freed by sealing everything and a checkpoint | **98.5%** | **91.9%** |
+
+Acceptance: a sealed read at most 2× the all-hot read (0.35× and 0.72×) and at least 80% of the rows' hot footprint
+freed: **met**. The files hold the lists' items as columns (`bucket, t0.., n0.., v0..`): with the lists themselves
+(`texts`, `numbers`, `vals`) the 30-day sealed read of 43.2M rows took 809 ms (5.8× hot), nearly all of it decoding
+the Parquet lists.
+
 ### Against the plan's targets
 
 - Ingest ≥ 30k events/s on 4 cores: **met**, 74,000 events/s on 4 cores of a desktop CPU (affinity-limited, not a
@@ -240,6 +264,8 @@ measured it faster. The everyday DuckDB filter is 1.3 µs before, 1.3–1.4 µs 
 dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*' --job short
 # Histogram percentiles on the embedded store only
 dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*Metric*' --job short
+# Rollup segment files (prints each shape's freed hot footprint)
+dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*RollupBenchmarks*' --job short
 
 # Server (Release, fresh data dir, gRPC listener off)
 dotnet build src/TellTail.Server -c Release
