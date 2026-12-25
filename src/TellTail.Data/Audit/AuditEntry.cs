@@ -92,6 +92,7 @@ public static class AuditActions
     public const string UserPasswordReset = "user.password_reset";
     public const string UserDelete = "user.delete";
     public const string UserLink = "user.link";
+    public const string UserGroupsChange = "user.groups_change";
     public const string ApiKeyCreate = "apikey.create";
     public const string ApiKeyRevoke = "apikey.revoke";
     public const string AccessTokenCreate = "access_token.create";

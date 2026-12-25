@@ -39,6 +39,7 @@ const actionLabels: Record<string, string> = {
   'user.password_reset': 'Password reset',
   'user.delete': 'User deleted',
   'user.link': 'Single sign-on linked',
+  'user.groups_change': 'Groups changed',
   'access_policy.create': 'Access policy created',
   'access_policy.update': 'Access policy changed',
   'access_policy.delete': 'Access policy deleted',
