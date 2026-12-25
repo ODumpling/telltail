@@ -494,14 +494,14 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
     // The trace summaries (newest first or longest first, by order) of the first copies copies gives, and of the traces
     // where one of those still matches.
+    // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
+    // Candidates: traces with a matching span in range (any copy). Then their spans, each once (first by
+    // FirstCopyOrder: the copy the waterfall shows, but of copies tied on it, any one, which summarizes the same but
+    // may differ in what the filter tests, such as attributes), and the traces where one of those still matches. The
+    // root is the parentless span, else the earliest; of those that start together, the lowest span id (each span is
+    // there once, #320): argMin over (has parent, start, span id), as the embedded store's; a tuple value, so a root
+    // without a service doesn't take a child's. Durations are summed in 128 bits, then capped to 64.
     private static string Summaries(string copies, string order) =>
-        // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
-        // Candidates: traces with a matching span in range (any copy). Then their spans, each once (first by
-        // FirstCopyOrder: the copy the waterfall shows, but of copies tied on it, any one, which summarizes the same but
-        // may differ in what the filter tests, such as attributes), and the traces where one of those still matches. The
-        // root is the parentless span, else the earliest; of those that start together, the lowest span id (each span is
-        // there once, #320): argMin over (has parent, start, span id), as the embedded store's; a tuple value, so a root
-        // without a service doesn't take a child's. Durations are summed in 128 bits, then capped to 64.
             $$"""
             SELECT trace_id,
                    min(start) AS trace_start,
