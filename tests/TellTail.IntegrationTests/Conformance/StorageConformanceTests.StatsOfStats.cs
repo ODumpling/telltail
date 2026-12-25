@@ -79,10 +79,14 @@ public abstract partial class StorageConformanceTests<TBackend>
         var negatives = await PipelineAsync("| stats count(*) as n by Neg | stats sum(n) by Neg | where Neg != null | sort Neg desc");
         var exact = await PipelineAsync("| stats count(*) as n by Big | stats sum(n) by Big | where Big = 9007199254740993");
         var before = await PipelineAsync("Big = 9007199254740993 | stats count(*) by Big");
+        var numbers = await PipelineAsync("| stats count(*) by Http.Status | stats max(Http.Status), sum(Http.Status), avg(Http.Status), count(Http.Status), count(*)");
 
         Assert.Equal("json", statuses.GetProperty("columns")[0].GetProperty("type").GetString());
         Assert.Equal(["500|1|1", "200|1|1", "x|1|1", "null|7|4"], Rows(statuses));
         Assert.Equal(["Error|4", "Warning|1"], Rows(levels));
+
+        // Opus r2: number aggregates of a JSON column read its numbers only (200 and 500, not 'x'); count counts every value.
+        Assert.Equal(["500|700|350|3|4"], Rows(numbers));
         Assert.Equal(["-9007199254740992|1", "-9007199254740993|1"], Rows(negatives));
         Assert.Equal(Rows(before), Rows(exact));
         Assert.Single(Rows(exact));
