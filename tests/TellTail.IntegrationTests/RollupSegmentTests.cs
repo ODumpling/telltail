@@ -319,9 +319,15 @@ public sealed class RollupSegmentTests : IDisposable
         Assert.Equal((0, false), (waiting.Sealed, waiting.More));
         Assert.Empty(await store.ListRollupSegmentsAsync(key, Ct));
 
-        // An hour on, its good days are sealed again (behind the first bad one, which fails first).
+        // An hour on, its good days are sealed first; then its bad days fail again, one a pass, and the key waits again.
         store.RollupClock = () => DateTimeOffset.UtcNow + DuckDbEventStore.RollupRetryFailedAfter;
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
+        var files = await store.ListRollupSegmentsAsync(key, Ct);
+        Assert.Equal((new DateTimeOffset(2025, 1, 3, 0, 0, 0, TimeSpan.Zero), new DateTimeOffset(2025, 1, 6, 0, 0, 0, TimeSpan.Zero), 72L), (files[0].From, files[^1].To, files.Sum(f => f.Rows)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
+        Assert.False((await store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct)).More);
+        Assert.Equal(120L, (await store.RollupSizesAsync(Ct))[key].Rows);
+        Assert.Equal(72L, (await store.ListRollupSegmentsAsync(key, Ct)).Sum(f => f.Rows));
     }
 
     // Files of one rollup that fail to merge (a catalog row's count is off) don't stop the other rollups' merges or the

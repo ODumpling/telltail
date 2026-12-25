@@ -70,8 +70,10 @@ public sealed partial class DuckDbEventStore
     // restart: harmless.
     private readonly ConcurrentDictionary<(Guid Key, DateTimeOffset Day), DateTimeOffset> _rollupUnsealed = new();
 
-    // When a day failed to seal, or a key's files to merge, by RollupClock: not tried again until RollupRetryFailedAfter
-    // later, so one bad day or file neither holds the other rollups back nor fails every pass. Lost on restart: tried again.
+    // When a day last failed to seal, or a key's files to merge, by RollupClock: not tried again until RollupRetryFailedAfter
+    // later, so one bad day or file neither holds the other rollups back nor fails every pass. A failed day is remembered
+    // for RollupResealAfter, and tried after its key's other days (a bad day fails behind the good ones, which go). Lost on
+    // restart: tried again.
     private readonly ConcurrentDictionary<(Guid Key, DateTimeOffset Day), DateTimeOffset> _rollupSealFailed = new();
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _rollupMergeFailed = new();
 
@@ -129,6 +131,8 @@ public sealed partial class DuckDbEventStore
                         sealedFiles++;
                         rows += written;
                     }
+
+                    _rollupSealFailed.TryRemove((key, day), out _);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -220,13 +224,16 @@ public sealed partial class DuckDbEventStore
             days.Add((key, start));
         }
 
+        // Days that failed before go last: a key's good days are sealed before its bad ones fail (and back the key off).
+        days = [.. days.OrderBy(d => _rollupSealFailed.ContainsKey(d)).ThenBy(d => d.Item2).ThenBy(d => d.Item1)];
+
         // Forget unseals long past (they no longer hold anything back).
         foreach (var entry in _rollupUnsealed.Where(e => e.Value <= wallClock - RollupResealAfter))
         {
             _rollupUnsealed.TryRemove(entry);
         }
 
-        foreach (var entry in _rollupSealFailed.Where(e => e.Value <= wallClock - RollupRetryFailedAfter))
+        foreach (var entry in _rollupSealFailed.Where(e => e.Value <= wallClock - RollupResealAfter))
         {
             _rollupSealFailed.TryRemove(entry);
         }
