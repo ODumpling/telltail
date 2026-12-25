@@ -3,6 +3,7 @@ using System.Text.Json;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using TellTail.Core.Profiles;
+using TellTail.Query;
 using TellTail.Query.Sql;
 
 namespace TellTail.Storage.ClickHouse;
@@ -71,6 +72,7 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
     {
         var parameters = new ClickHouseParameterCollection();
         var conditions = TimeConditions(query.From, query.To, parameters, "timestamp");
+        conditions.AddRange(ProfileScope(query.Scope, parameters));
         parameters.AddParameter("limit", query.Limit);
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
         // The profiles are counted approximately past 4,000 (uniqCombined64: exact up to that, then a
@@ -253,7 +255,22 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
             parameters.AddParameter("trace_id", filter.TraceId);
         }
 
+        conditions.AddRange(ProfileScope(filter.Scope, parameters));
         return string.Join(" AND ", conditions);
+    }
+
+    // A caller's scope (ProfileTypeQuery.Scope, ProfileFilter.Scope): it names only the timestamp, service, environment
+    // and resource, columns the samples have as the events do, so it translates as for events.
+    private static IEnumerable<string> ProfileScope(Predicate? scope, ClickHouseParameterCollection parameters)
+    {
+        if (scope is null)
+        {
+            return [];
+        }
+
+        var translated = SqlTranslator.Translate(scope, ClickHouseDialect.Instance, "scope");
+        AddParameters(parameters, translated.Parameters);
+        return [$"({translated.Sql})"];
     }
 
     // An Int128 sum clamped to ±2^53 as Int64, as the embedded store's: totals stay exact in JSON, and never wrap.

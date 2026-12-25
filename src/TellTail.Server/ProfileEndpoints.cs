@@ -30,9 +30,9 @@ public static class ProfileEndpoints
 
     public static RouteGroupBuilder MapProfileEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/profiles/types", Types).WithName("ListProfileTypes").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
-        api.MapGet("/profiles/flamegraph", FlameGraphAsync).WithName("GetFlameGraph").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
-        api.MapGet("/profiles/series", Series).WithName("GetProfileSeries").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
+        api.MapGet("/profiles/types", Types).WithName("ListProfileTypes").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Resources);
+        api.MapGet("/profiles/flamegraph", FlameGraphAsync).WithName("GetFlameGraph").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Resources);
+        api.MapGet("/profiles/series", Series).WithName("GetProfileSeries").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Resources);
         return api;
     }
 

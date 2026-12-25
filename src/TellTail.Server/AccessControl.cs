@@ -22,7 +22,13 @@ public enum DataAccess
     /// </summary>
     Scoped,
 
-    /// <summary>Reads what a row filter can't narrow (profiles, storage totals): refused (403) to a caller whose policy filters rows.</summary>
+    /// <summary>
+    /// Reads data a row filter narrows only by where it was sent from (profiles): narrowed by a filter that reads only
+    /// that (<see cref="AccessScope.ResourceFilter"/>), refused (403) to a caller whose filter reads anything else.
+    /// </summary>
+    Resources,
+
+    /// <summary>Reads what a row filter can't narrow (storage totals, HTTP checks): refused (403) to a caller whose policy filters rows.</summary>
     Unfiltered,
 
     /// <summary>Reads what no access policy applies to (metrics): refused to any caller a policy restricts.</summary>
@@ -57,7 +63,7 @@ public static class AccessControl
         ("errors", AccessNeed.Scoped, AccessScope.ErrorGroupSources),
         ("serviceMap", AccessNeed.Scoped, ScopedTraceQuery.ServiceMapAttributes),
         ("servicePerformance", AccessNeed.Scoped, []),
-        ("profiles", AccessNeed.Unfiltered, []),
+        ("profiles", AccessNeed.Resources, []),
         ("httpChecks", AccessNeed.Unfiltered, HttpCheckRunner.EventAttributes),
         ("storage", AccessNeed.Unfiltered, []),
         ("metrics", AccessNeed.Unrestricted, []),
@@ -116,11 +122,12 @@ public static class AccessControl
             var metadata = http.GetEndpoint()?.Metadata.GetMetadata<DataAccessMetadata>();
             try
             {
-                if (metadata?.Access is DataAccess.Unfiltered or DataAccess.Unrestricted || metadata is { Access: DataAccess.Scoped, Sources.Count: > 0 })
+                if (metadata?.Access is DataAccess.Resources or DataAccess.Unfiltered or DataAccess.Unrestricted || metadata is { Access: DataAccess.Scoped, Sources.Count: > 0 })
                 {
                     var scope = await http.RequestServices.GetRequiredService<RequestAccessScope>().GetAsync(http.RequestAborted);
                     var need = metadata.Access switch
                     {
+                        DataAccess.Resources => AccessNeed.Resources,
                         DataAccess.Unfiltered => AccessNeed.Unfiltered,
                         DataAccess.Unrestricted => AccessNeed.Unrestricted,
                         _ => AccessNeed.Scoped,

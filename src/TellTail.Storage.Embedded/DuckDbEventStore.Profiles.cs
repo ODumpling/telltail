@@ -3,6 +3,7 @@ using System.Text.Json;
 using DuckDB.NET.Data;
 using TellTail.Core.Events;
 using TellTail.Core.Profiles;
+using TellTail.Query;
 using TellTail.Query.Sql;
 
 namespace TellTail.Storage.Embedded;
@@ -25,6 +26,47 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     // What a flame graph's filter and stack picking read (ProfileConditions), and its stacks.
     private static readonly string[] ProfileStackColumns =
         ["timestamp", "end_time", "service", "profile_type", "unit", "stack_id", "stack", "stack_size", "value", "trace_id", "span_id"];
+
+    // A caller's scope (AccessScope.ResourceFilter) reads only these, which profile samples have as events do: translated
+    // for events, it reads them by the same names.
+    private static SqlFilter? ProfileScope(Predicate? scope) =>
+        scope is null ? null : SqlTranslator.Translate(scope, DuckDbDialect.Instance, "scope");
+
+    // The columns a read takes, with those its scope reads (a ResourceFilter: the timestamp, which every read takes, the
+    // service, the environment and the resource map), so a scope on the service doesn't read every sample's resource map.
+    private static IReadOnlyList<string> ProfileColumnsRead(IReadOnlyList<string> columns, Predicate? scope)
+    {
+        if (scope is null)
+        {
+            return columns;
+        }
+
+        var reads = scope.Properties().Select(r => r.Property).ToList();
+        return
+        [
+            .. columns
+                .Union(["timestamp"])
+                .Union(reads.Any(p => p is BuiltInProperty { Field: BuiltIn.Service }) ? ["service"] : [])
+                .Union(reads.Any(p => p is BuiltInProperty { Field: BuiltIn.Environment }) ? ["environment"] : [])
+                .Union(reads.Any(p => p is ResourceProperty) ? ["resource"] : []),
+        ];
+    }
+
+    // conditions (joined by AND), then the scope's; its parameters added to command.
+    private static string ProfileWhere(DuckDBCommand command, string conditions, SqlFilter? scope)
+    {
+        if (scope is null)
+        {
+            return conditions;
+        }
+
+        foreach (var parameter in scope.Parameters)
+        {
+            command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+        }
+
+        return conditions.Length == 0 ? $"({scope.Sql})" : $"{conditions} AND ({scope.Sql})";
+    }
 
     private static readonly string ProfileSchema = ProfileTableSql("profile_samples") +
         """
@@ -166,14 +208,16 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var source = await ProfileSourceAsync(connection, ["timestamp", "service", "profile_type", "unit", "value", "profile_id"], query.From, query.To, cancellationToken);
-        var conditions = TimeConditions(query.From, query.To);
+        var scope = ProfileScope(query.Scope);
+        var source = await ProfileSourceAsync(
+            connection, ProfileColumnsRead(["timestamp", "service", "profile_type", "unit", "value", "profile_id"], query.Scope), query.From, query.To, cancellationToken);
 
         await using var command = connection.CreateCommand();
+        var where = ProfileWhere(command, string.Join(" AND ", TimeConditions(query.From, query.To)), scope);
         command.CommandText =
             $"SELECT service, profile_type, unit, count(DISTINCT profile_id), {ClampedSum("sum(value)")}, max(timestamp) "
             + $"FROM ({source.Rows})"
-            + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
+            + (where.Length == 0 ? "" : " WHERE " + where)
             + " GROUP BY service, profile_type, unit ORDER BY service NULLS LAST, profile_type, unit LIMIT $limit";
         command.Parameters.Add(new DuckDBParameter("limit", query.Limit));
         AddTimeParameters(command, query.From, query.To);
@@ -207,8 +251,8 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var source = await ProfileSourceAsync(connection, ProfileStackColumns, filter.ReadFrom, filter.To, cancellationToken);
-        var where = ProfileConditions(filter, overlapping: true);
+        var scope = ProfileScope(filter.Scope);
+        var source = await ProfileSourceAsync(connection, ProfileColumnsRead(ProfileStackColumns, filter.Scope), filter.ReadFrom, filter.To, cancellationToken);
 
         // One pass over the light columns sums (stack_id, value) by stack, with each stack's stored size, the total and
         // the stack count over every group; p_read is the size read up to and including each top stack. Only the stacks
@@ -216,6 +260,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         // in segments written before frame ids); the first stack past it comes back without frames (for the total and
         // count when no stack fits) and ends the read. Ties break on stack_id, and the cut is the same stack in ClickHouse.
         await using var command = connection.CreateCommand();
+        var where = ProfileWhere(command, ProfileConditions(filter, overlapping: true), scope);
         command.CommandText =
             $"""
             WITH top AS MATERIALIZED (
@@ -322,12 +367,15 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var source = await ProfileSourceAsync(connection, ["timestamp", "end_time", "service", "profile_type", "unit", "value", "trace_id", "span_id"], filter.From, filter.To, cancellationToken);
+        var scope = ProfileScope(filter.Scope);
+        var source = await ProfileSourceAsync(
+            connection, ProfileColumnsRead(["timestamp", "end_time", "service", "profile_type", "unit", "value", "trace_id", "span_id"], filter.Scope), filter.From, filter.To,
+            cancellationToken);
 
         await using var command = connection.CreateCommand();
         command.CommandText =
             $"SELECT {DuckDbDialect.Instance.TimeBucket("timestamp", "$step")} AS p_time, {ClampedSum("sum(value)")} "
-            + $"FROM ({source.Rows}) WHERE {ProfileConditions(filter, overlapping: false)} GROUP BY p_time ORDER BY p_time";
+            + $"FROM ({source.Rows}) WHERE {ProfileWhere(command, ProfileConditions(filter, overlapping: false), scope)} GROUP BY p_time ORDER BY p_time";
         AddProfileParameters(command, filter, overlapping: false);
         command.Parameters.Add(new DuckDBParameter("step", (long)step.TotalMilliseconds));
 

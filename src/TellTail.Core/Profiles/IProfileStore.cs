@@ -1,3 +1,5 @@
+using TellTail.Query;
+
 namespace TellTail.Core.Profiles;
 
 /// <summary>Write side of a profile storage backend.</summary>
@@ -57,6 +59,9 @@ public sealed record ProfileTypeQuery
 
     /// <summary>Only profiles starting before this time.</summary>
     public DateTimeOffset? To { get; init; }
+
+    /// <summary>Only samples this matches (as <see cref="ProfileFilter.Scope"/>); every sample when null.</summary>
+    public Predicate? Scope { get; init; }
 }
 
 /// <summary>Which samples a flame graph or series reads.</summary>
@@ -86,6 +91,12 @@ public sealed record ProfileFilter
 
     /// <summary>Only samples taken in this span (lower-case hex).</summary>
     public string? SpanId { get; init; }
+
+    /// <summary>
+    /// Only samples this matches (a caller's access scope, <c>AccessScope.ResourceFilter</c>): a filter reading only
+    /// <c>@Service</c>, <c>@Environment</c>, <c>@Resource.&lt;key&gt;</c> and <c>@Timestamp</c>; every sample when null.
+    /// </summary>
+    public Predicate? Scope { get; init; }
 
     /// <summary>
     /// Where a flame graph starts reading: <see cref="Lookback"/> before <see cref="From"/>, so profiles that started
