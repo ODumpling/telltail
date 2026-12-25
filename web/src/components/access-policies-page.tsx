@@ -301,8 +301,12 @@ function GroupsInput({
           onPaste={(e) => {
             const pasted = e.clipboardData.getData('text')
             if (/\r?\n/.test(pasted)) {
+              // Several lines: each a group, with what was typed around the cursor kept as part of them.
               e.preventDefault()
-              add(pasted)
+              const input = e.currentTarget
+              const start = input.selectionStart ?? text.length
+              const end = input.selectionEnd ?? start
+              add(text.slice(0, start) + pasted + text.slice(end))
             }
           }}
           placeholder="CN=Contractors,OU=Groups,DC=corp,DC=example,DC=com"
