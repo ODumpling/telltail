@@ -223,6 +223,16 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
         Assert.True(exitCode == 1 && output.Contains("But its database users couldn't be made", StringComparison.Ordinal), output);
         after["Tenants:DatabaseUsers:Secret"] = "the tenants' database users' secret, for the moves' tests";
+
+        // Only to its own database, as a start does.
+        using (var server = new ClickHouse.Driver.ClickHouseClient(new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(after["Storage:ClickHouse:ConnectionString"]) { Database = "default" }.ConnectionString))
+        {
+            await server.ExecuteNonQueryAsync($"RENAME TABLE {tenant.DatabaseName}.{TenantStorage.OwnerTable} TO {tenant.DatabaseName}.away", cancellationToken: Ct);
+            (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
+            Assert.True(exitCode == 1 && output.Contains("isn't there, or isn't marked as its own", StringComparison.Ordinal), output);
+            await server.ExecuteNonQueryAsync($"RENAME TABLE {tenant.DatabaseName}.away TO {tenant.DatabaseName}.{TenantStorage.OwnerTable}", cancellationToken: Ct);
+        }
+
         (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
         Assert.True(exitCode == 0 && output.Contains("There already: acme.", StringComparison.Ordinal), output);
         var own = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), _data);

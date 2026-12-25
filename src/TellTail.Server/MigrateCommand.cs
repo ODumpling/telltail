@@ -380,7 +380,10 @@ public static class MigrateCommand
         {
             try
             {
-                await storage.EnsureUsersAsync(storage.Of(tenant), CancellationToken.None);
+                // Only its own databases, as a start does: the settings may name another server since.
+                var stores = storage.Of(tenant);
+                await storage.CheckAsync(stores, CancellationToken.None);
+                await storage.EnsureUsersAsync(stores, CancellationToken.None);
             }
             catch (Exception e)
             {
