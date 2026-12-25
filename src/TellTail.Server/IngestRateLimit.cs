@@ -44,6 +44,35 @@ public sealed class IngestRateLimit
         }
     }
 
+    /// <summary>
+    /// <see cref="TryAdmit"/> and <see cref="Debit"/> at once: requests that arrive together don't all see the same
+    /// positive balance and all get in.
+    /// </summary>
+    public bool TryTake(long amount)
+    {
+        lock (_lock)
+        {
+            Refill();
+            if (_balance <= 0)
+            {
+                return false;
+            }
+
+            _balance -= Math.Max(0, amount);
+            return true;
+        }
+    }
+
+    /// <summary>Gives back what <see cref="TryTake"/> took for a request that then wasn't taken after all.</summary>
+    public void Refund(long amount)
+    {
+        lock (_lock)
+        {
+            Refill();
+            _balance = Math.Min(PerSecond, _balance + Math.Max(0, amount));
+        }
+    }
+
     /// <summary>Takes <paramref name="amount"/> from the balance, which may go below zero.</summary>
     public void Debit(long amount)
     {
@@ -73,8 +102,7 @@ public sealed class IngestRateLimit
         }
     }
 
-    /// <summary><see cref="RetryAfter"/> as the header's value.</summary>
-    internal string RetryAfterHeader() => ((int)RetryAfter().TotalSeconds).ToString(CultureInfo.InvariantCulture);
+
 
     private void Refill()
     {
@@ -113,7 +141,7 @@ internal static class IngestRateLimits
             if (queue.Records is { } records && !records.TryAdmit())
             {
                 http.RequestServices.GetRequiredService<IngestMetrics>().Throttled("records");
-                await RefuseAsync(http, records);
+                await RefuseAsync(http, queue);
                 return;
             }
 
@@ -126,7 +154,7 @@ internal static class IngestRateLimits
             if (!bytes.TryAdmit())
             {
                 http.RequestServices.GetRequiredService<IngestMetrics>().Throttled("bytes");
-                await RefuseAsync(http, bytes);
+                await RefuseAsync(http, queue);
                 return;
             }
 
@@ -146,10 +174,10 @@ internal static class IngestRateLimits
 
     // In the form each kind of client reads: gRPC's status (UNAVAILABLE, as for a full queue: exporters retry it), an OTLP
     // Status body, or problem details.
-    private static Task RefuseAsync(HttpContext http, IngestRateLimit limit)
+    private static Task RefuseAsync(HttpContext http, IngestQueue queue)
     {
         var response = http.Response;
-        response.Headers.RetryAfter = limit.RetryAfterHeader();
+        response.Headers.RetryAfter = queue.RateRetryAfterHeader();
         if (http.Request.ContentType is { } type && type.StartsWith("application/grpc", StringComparison.OrdinalIgnoreCase))
         {
             // Trailers-only: the status in the headers, and no message.

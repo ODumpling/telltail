@@ -82,5 +82,13 @@ public sealed class ClickHouseOptions
         {
             yield return $"{SectionName}:{nameof(QuerySettings)}: '{name}' isn't a ClickHouse setting name (letters, digits and _).";
         }
+
+        // A limit that breaks off (returns what it has read so far) instead of failing would cut results short without a
+        // word: searches, aggregates and alert rules alike.
+        foreach (var name in QuerySettings.Where(s => s.Key.EndsWith("_overflow_mode", StringComparison.OrdinalIgnoreCase)
+            && s.Value.Trim().Equals("break", StringComparison.OrdinalIgnoreCase)).Select(s => s.Key))
+        {
+            yield return $"{SectionName}:{nameof(QuerySettings)}: {name.ToLowerInvariant()}=break would cut results (and alert rules' counts) short without saying so; leave it at throw.";
+        }
     }
 }

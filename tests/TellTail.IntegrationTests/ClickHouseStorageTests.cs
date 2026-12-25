@@ -465,6 +465,22 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var problem = await refused.Content.ReadFromJsonAsync<JsonElement>(Ct);
         Assert.Equal((QueryLimits.RangeCode, "Query too large"), (problem.GetProperty("code").GetString(), problem.GetProperty("title").GetString()));
         Assert.DoesNotContain("groupArray", problem.GetProperty("detail").GetString(), StringComparison.Ordinal);
+
+        // The user's memory (other queries' too) used up: busy, try again, not too large.
+        var userOptions = new ClickHouseOptions
+        {
+            ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")),
+            QuerySettings = { ["max_memory_usage_for_user"] = "20000000" },
+        };
+        using var userStore = await ClickHouseEventStore.OpenAsync(userOptions, Ct);
+        var userMemory = await Assert.ThrowsAsync<ClickHouseServerException>(
+            () => userStore.ReadAsync("SELECT groupArray(number) FROM numbers(10000000)", null, Drain, Ct));
+        Assert.Equal(241, ClickHouseEventStore.ServerErrorCode(userMemory));
+        await using var busyServer = TellTailFactory.With(new Dictionary<string, string>(), services => services.ReadEventsWith(_ => new Refusing(userMemory)));
+        var busy = await busyServer.CreateAuthenticatedClient().GetAsync("/api/events", Ct);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, busy.StatusCode);
+        Assert.Equal(QueryLimits.BusyCode, (await busy.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("code").GetString());
+        Assert.Equal(TimeSpan.FromSeconds(5), busy.Headers.RetryAfter?.Delta);
     }
 
     private sealed class Refusing(Exception failure) : IEventQuery
@@ -477,6 +493,21 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
 
         public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
             Task.FromException<PropertyCatalog>(failure);
+    }
+
+    [Fact]
+    public void Query_settings_that_cut_results_short_or_are_not_names_are_refused()
+    {
+        var options = new ClickHouseOptions
+        {
+            ConnectionString = "Host=localhost",
+            QuerySettings = { ["max_threads"] = "4", ["timeout_overflow_mode"] = "Break", ["read_overflow_mode"] = "throw", ["max threads"] = "4" },
+        };
+
+        var problems = options.Validate().ToList();
+
+        Assert.Contains(problems, p => p.Contains("timeout_overflow_mode=break", StringComparison.Ordinal));
+        Assert.Contains(problems, p => p.Contains("'max threads'", StringComparison.Ordinal));
     }
 
     [Theory]

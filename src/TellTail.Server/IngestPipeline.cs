@@ -212,7 +212,7 @@ public static class IngestPipeline
                 return new(StatusCodes.Status429TooManyRequests, "Ingest queue is full; retry later.");
             case EnqueueResult.Throttled:
                 services.GetRequiredService<IngestMetrics>().Throttled("records");
-                http.Response.Headers.RetryAfter = queue.Records!.RetryAfterHeader();
+                http.Response.Headers.RetryAfter = queue.RateRetryAfterHeader();
                 return new(StatusCodes.Status429TooManyRequests, IngestRateLimit.Title);
             case EnqueueResult.OverLimit:
                 return new(StatusCodes.Status507InsufficientStorage, StorageQuota.Message);

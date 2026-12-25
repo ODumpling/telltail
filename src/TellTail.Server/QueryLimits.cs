@@ -23,7 +23,8 @@ public static partial class QueryLimits
 
     /// <summary>
     /// 503: a query waited too long for its turn: a rate change analysis (<see cref="RateChangeGate"/>), or any query past
-    /// <c>Query:MaxConcurrent</c> (<see cref="QueryGate"/>).
+    /// <c>Query:MaxConcurrent</c> (<see cref="QueryGate"/>); also a query ClickHouse stopped because the user's or the
+    /// server's memory was used up (other queries' too), with <c>Retry-After: 5</c>.
     /// </summary>
     public const string BusyCode = "busy";
 
@@ -99,13 +100,37 @@ public static partial class QueryLimits
                 // E.g. more archived data than one query may download: refused before reading it, like a range too wide.
                 return TooLarge(http, ex.Message);
             }
+            catch (ClickHouseServerException ex) when (ClickHouseEventStore.ServerErrorCode(ex) == MemoryLimitExceeded && OthersMemory(ex.Message))
+            {
+                // The user's or the server's memory, used up by other queries too (or the overcommit tracker picked this
+                // one): the query may run in a moment, so busy, not too large.
+                LogBusyMemory(http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(QueryLimits)), http.Request.Path.Value);
+                if (http.Response.HasStarted)
+                {
+                    http.Abort();
+                    return TypedResults.Empty;
+                }
+
+                http.Response.Headers.RetryAfter = "5";
+                return TypedResults.Problem(
+                    statusCode: StatusCodes.Status503ServiceUnavailable,
+                    title: "Storage busy",
+                    detail: "ClickHouse stopped the query: other queries are using the memory it may use. Try again in a moment.",
+                    extensions: new Dictionary<string, object?> { ["code"] = BusyCode });
+            }
             catch (ClickHouseServerException ex) when (ClickHouseEventStore.ServerErrorCode(ex) == MemoryLimitExceeded)
             {
-                // Past ClickHouse's memory cap (an operator's max_memory_usage, Storage:ClickHouse:QuerySettings, or the
-                // server's own) even after the store's spill retries: the query asks too much, not the server failing.
+                // Past the memory one query may use (an operator's max_memory_usage, Storage:ClickHouse:QuerySettings, or
+                // the profile's) even after the store's spill retries: the query asks too much, not the server failing.
                 return TooLarge(http, "ClickHouse stopped the query: it needed more memory than a query may use there. Narrow the time range or the filter.");
             }
         });
+
+    // MEMORY_LIMIT_EXCEEDED for the user's or the server's memory ("Memory limit (for user) exceeded", "(total)", "User
+    // memory limit", the overcommit tracker), not this query's own cap ("(for query)", "Query memory limit").
+    private static bool OthersMemory(string message) =>
+        message.Contains("(total)", StringComparison.OrdinalIgnoreCase) || message.Contains("for user", StringComparison.OrdinalIgnoreCase)
+        || message.Contains("user memory", StringComparison.OrdinalIgnoreCase) || message.Contains("overcommit", StringComparison.OrdinalIgnoreCase);
 
     private const int MemoryLimitExceeded = 241;
 
@@ -169,6 +194,9 @@ public static partial class QueryLimits
 
     [LoggerMessage(LogLevel.Information, "Query on {Path} refused: {Reason}")]
     private static partial void LogTooLarge(ILogger logger, string? path, string reason);
+
+    [LoggerMessage(LogLevel.Information, "Query on {Path} refused: ClickHouse's memory for the user or the server was used up")]
+    private static partial void LogBusyMemory(ILogger logger, string? path);
 
     [LoggerMessage(LogLevel.Information, "Query on {Path} refused: no turn came free in time ({MaxConcurrent} at once, Query:MaxConcurrent)")]
     private static partial void LogBusy(ILogger logger, string? path, int maxConcurrent);

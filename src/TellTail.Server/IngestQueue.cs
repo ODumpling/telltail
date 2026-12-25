@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -89,6 +90,13 @@ public sealed partial class IngestQueue
     public IngestRateLimit? Bytes { get; }
 
     /// <summary>
+    /// <c>Retry-After</c> for a request a rate limit refused: the longer of the two limits' waits, so a client that waits
+    /// as told isn't refused again by the other.
+    /// </summary>
+    internal string RateRetryAfterHeader() =>
+        ((int)Math.Max(Records?.RetryAfter().TotalSeconds ?? 0, Bytes?.RetryAfter().TotalSeconds ?? 0)).ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>
     /// Queues <paramref name="events"/> (stored together, all or none) unless the queue is full or closed, the storage
     /// limit is reached or the record rate limit is used up (<see cref="Records"/>, from which accepted ones are taken).
     /// <paramref name="committed"/> completes once they are durably stored, or faults if storing failed. Every ingest path
@@ -130,7 +138,9 @@ public sealed partial class IngestQueue
             return EnqueueResult.OverLimit;
         }
 
-        if (Records is { } rate && !rate.TryAdmit())
+        // Taken in one step with the check (TryTake), so requests arriving together can't all get in on one small
+        // balance, and given back if the queue doesn't take them after all.
+        if (Records is { } rate && !rate.TryTake(count))
         {
             return EnqueueResult.Throttled;
         }
@@ -138,6 +148,7 @@ public sealed partial class IngestQueue
         if (Interlocked.Add(ref _depth, count) > _capacity)
         {
             Interlocked.Add(ref _depth, -count);
+            Records?.Refund(count);
             return EnqueueResult.Full;
         }
 
@@ -149,16 +160,17 @@ public sealed partial class IngestQueue
         catch
         {
             Interlocked.Add(ref _depth, -count);
+            Records?.Refund(count);
             throw;
         }
 
         if (!_channel.Writer.TryWrite(pending))
         {
             Interlocked.Add(ref _depth, -count);
+            Records?.Refund(count);
             return EnqueueResult.Closed;
         }
 
-        Records?.Debit(count);
         committed = pending.Committed;
         return EnqueueResult.Accepted;
     }
