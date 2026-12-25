@@ -49,7 +49,7 @@ function stubApi(routes: Record<string, Handler>, auth: () => Response = signedI
 }
 
 // What the server refuses a caller whose policies filter rows: what a row filter can't narrow, and metrics.
-const rowFiltered: NamedRead[] = ['errors', 'serviceMap', 'profiles', 'httpChecks', 'storage', 'metrics']
+const rowFiltered: NamedRead[] = ['errors', 'profiles', 'httpChecks', 'storage', 'metrics']
 
 /**
  * A Viewer whose access policies filter rows (or only hide attributes), and the reads the server says they refuse: by
@@ -200,10 +200,11 @@ describe('Access policies for a restricted user', () => {
 
     const nav = await screen.findByRole('navigation', { name: 'Main' })
     await waitFor(() => expect(nav).toHaveTextContent('Events'))
-    for (const label of ['Errors', 'Service map', 'Metrics', 'Profiles', 'Checks']) expect(nav).not.toHaveTextContent(label)
-    // Service performance counts only the requests the policies allow.
+    for (const label of ['Errors', 'Metrics', 'Profiles', 'Checks']) expect(nav).not.toHaveTextContent(label)
+    // Service performance and the service map count only the spans the policies allow.
     expect(nav).toHaveTextContent('Traces')
     expect(nav).toHaveTextContent('Services')
+    expect(nav).toHaveTextContent('Service map')
   })
 
   it('keep unfiltered pages for a policy that only hides attributes, but not metrics', async () => {
@@ -228,6 +229,14 @@ describe('Access policies for a restricted user', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('An access policy hides attributes this page is made from')
   })
 
+  it('say a page a row filter narrows is refused for a hidden attribute, also with a row filter', async () => {
+    stubApi({}, restricted(true, [...rowFiltered, 'serviceMap']))
+
+    renderApp('/service-map')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('An access policy hides attributes this page is made from')
+  })
+
   it('hide the links to those pages from the ones they can open', async () => {
     const id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'
     const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
@@ -249,16 +258,20 @@ describe('Access policies for a restricted user', () => {
       unmount()
       return links.filter((link) => /^(Open its error group|View profile) |^Service map .*range/.test(link)).length
     }
-    const pages: [string, () => Promise<HTMLElement>][] = [
-      [`/events?event=${id}`, () => screen.findByText('System.Exception: boom')],
-      [`/traces/${traceId}`, () => screen.findByRole('complementary', { name: 'Span details' })],
-      ['/traces?range=1h', () => screen.findByRole('heading', { name: 'Traces' })],
+    // Each page, and a user it refuses the linked page to: the service map narrows by a row filter, and is refused only
+    // when a policy hides an attribute it is made from.
+    const pages: [string, () => Promise<HTMLElement>, () => Response][] = [
+      [`/events?event=${id}`, () => screen.findByText('System.Exception: boom'), restricted(true)],
+      [`/traces/${traceId}`, () => screen.findByRole('complementary', { name: 'Span details' }), restricted(true)],
+      ['/traces?range=1h', () => screen.findByRole('heading', { name: 'Traces' }), restricted(false, ['serviceMap', 'metrics'])],
     ]
 
-    for (const [path, ready] of pages) {
+    for (const [path, ready, refused] of pages) {
       expect({ path, links: await opened(path, ready, signedIn) }).toEqual({ path, links: 1 })
-      expect({ path, links: await opened(path, ready, restricted(true)) }).toEqual({ path, links: 0 })
+      expect({ path, links: await opened(path, ready, refused) }).toEqual({ path, links: 0 })
     }
+    const [path, ready] = pages[2]
+    expect({ path, links: await opened(path, ready, restricted(true)) }).toEqual({ path, links: 1 })
   })
 
   it('explain a page opened directly', async () => {

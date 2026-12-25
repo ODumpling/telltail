@@ -1,3 +1,5 @@
+using TellTail.Query;
+
 namespace TellTail.Core.Traces;
 
 /// <summary>
@@ -58,6 +60,13 @@ public sealed record ServiceMapQuery
 
     /// <summary>Most nodes and most edges, the busiest first.</summary>
     public int Limit { get; init; } = DefaultLimit;
+
+    /// <summary>
+    /// A TQL filter parsed for <see cref="TqlTarget.Spans"/> (a caller's access policy) that every span the map reads must
+    /// match, before its copies are told apart: a span outside it is neither counted nor anyone's parent or child, so a
+    /// span whose parent is outside it counts as one whose parent isn't stored (an entry). Null for every span.
+    /// </summary>
+    public Predicate? Scope { get; init; }
 
     /// <summary>Where parents and children are looked up: the range widened by <see cref="Margin"/>, within the representable times.</summary>
     public (DateTimeOffset From, DateTimeOffset To) LookupWindow =>
