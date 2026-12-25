@@ -266,6 +266,7 @@ internal sealed partial class TenantStorage
         {
             await server.ExecuteNonQueryAsync(
                 $"CREATE USER IF NOT EXISTS {user.Name} IDENTIFIED WITH sha256_password BY '{user.Password}' DEFAULT DATABASE {database}", null, null, cancellationToken);
+
             await server.ExecuteNonQueryAsync($"GRANT ALL ON {database}.* TO {user.Name}", null, null, cancellationToken);
 
             // Dictionaries can read other databases as a user of their own; the store has none.
@@ -274,6 +275,12 @@ internal sealed partial class TenantStorage
             {
                 await server.ExecuteNonQueryAsync($"GRANT SELECT ON system.{table} TO {user.Name}", null, null, cancellationToken);
             }
+
+            // KILL QUERY, with which the store stops a cancelled query, reads these; the row policy keeps it to the user's own
+            // queries, as everyone's are listed there.
+            await server.ExecuteNonQueryAsync(
+                $"CREATE ROW POLICY IF NOT EXISTS {user.Name} ON system.processes FOR SELECT USING user = currentUser() TO {user.Name}", null, null, cancellationToken);
+            await server.ExecuteNonQueryAsync($"GRANT SELECT(query_id, user, query) ON system.processes TO {user.Name}", null, null, cancellationToken);
         }
 
         TenantStorageException NotSignedIn(ClickHouseServerException ex) => new(
@@ -291,7 +298,8 @@ internal sealed partial class TenantStorage
             {
                 throw new TenantStorageException(
                     $"The server's ClickHouse user can't make the tenant's own user {user.Name} (Tenants:DatabaseUsers:Enabled): it needs access_management, "
-                    + $"and its rights on databases WITH GRANT OPTION ({FirstLine(ex.Message)}). Grant them, or turn Tenants:DatabaseUsers:Enabled off.",
+                    + $"and WITH GRANT OPTION its rights on databases and SELECT on the system tables it grants ({string.Join(", ", ClickHouseSystemTables)}, processes) "
+                    + $"({FirstLine(ex.Message)}). Grant them, or turn Tenants:DatabaseUsers:Enabled off.",
                     ex);
             }
         }
@@ -332,6 +340,7 @@ internal sealed partial class TenantStorage
 
         try
         {
+            await server.ExecuteNonQueryAsync($"DROP ROW POLICY IF EXISTS {tenant.DatabaseName} ON system.processes", null, null, cancellationToken);
             await server.ExecuteNonQueryAsync($"DROP USER IF EXISTS {tenant.DatabaseName}", null, null, cancellationToken);
         }
         catch (ClickHouseServerException ex) when (ex.ErrorCode == AccessDenied)

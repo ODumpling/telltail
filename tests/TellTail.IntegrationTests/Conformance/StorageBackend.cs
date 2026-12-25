@@ -521,6 +521,9 @@ public sealed class TenantUserClickHouseBackend : ClickHouseBackend
     protected override ClickHouseBuilder Configure(ClickHouseBuilder builder) =>
         builder.WithResourceMapping(Encoding.UTF8.GetBytes(RequireGrants), FilePath.Of("/etc/clickhouse-server/config.d/require-grants.xml"));
 
+    /// <summary>A new database and its tenant user's connection string, for tests of the store's own.</summary>
+    public (string Database, string ConnectionString) NewTenantStore() => NewStore();
+
     protected override (string Database, string ConnectionString) NewStore()
     {
         var id = Guid.NewGuid();

@@ -70,6 +70,8 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
             }
         }
 
+        Assert.Equal(1L, await ClickHousePoliciesAsync(settings, name));
+
         // Deleted with its users.
         Assert.Equal(HttpStatusCode.OK, (await root.PostAsJsonAsync("/api/tenants/acme/disable", new { }, Ct)).StatusCode);
         clock.Advance(TenantSupervisor.StoppedAfter);
@@ -77,6 +79,7 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
         Assert.True(deleted.StatusCode == HttpStatusCode.NoContent, await deleted.Content.ReadAsStringAsync(Ct));
         Assert.False(await PostgresUserExistsAsync(name));
         Assert.Equal(0, await ClickHouseUsersAsync(settings, name));
+        Assert.Equal(0L, await ClickHousePoliciesAsync(settings, name));
         Assert.True(await PostgresUserExistsAsync(globex.Tenant.DatabaseName));
     }
 
@@ -142,6 +145,7 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
         Assert.True(deleted.StatusCode == HttpStatusCode.NoContent, await deleted.Content.ReadAsStringAsync(Ct));
         Assert.False(await PostgresUserExistsAsync(name));
         Assert.Equal(0, await ClickHouseUsersAsync(settings, name));
+        Assert.Equal(0L, await ClickHousePoliciesAsync(settings, name));
     }
 
     [Theory]
@@ -291,5 +295,14 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("name", name);
         return Convert.ToInt64(await client.ExecuteScalarAsync("SELECT count() FROM system.users WHERE name LIKE {name:String}", parameters, null, Ct), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>How many ClickHouse row policies there are of the user <paramref name="name"/> (the one on system.processes).</summary>
+    private static async Task<long> ClickHousePoliciesAsync(Dictionary<string, string> settings, string name)
+    {
+        using var client = ClickHouseAdmin(settings);
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("name", name);
+        return Convert.ToInt64(await client.ExecuteScalarAsync("SELECT count() FROM system.row_policies WHERE short_name = {name:String}", parameters, null, Ct), CultureInfo.InvariantCulture);
     }
 }
