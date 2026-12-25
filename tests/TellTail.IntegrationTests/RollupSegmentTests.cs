@@ -275,6 +275,59 @@ public sealed class RollupSegmentTests : IDisposable
         Assert.Equal(48L, (await store.RollupSizesAsync(Ct))[broken].Rows);
     }
 
+    // A broken key with more days than a pass takes, older than another rollup's: its other days take no room in the
+    // failing pass, so the other rollup is sealed in it; the broken day waits RollupRetryFailedAfter, the key's other
+    // days are sealed in the next passes.
+    [Fact]
+    public async Task A_failing_key_with_many_days_takes_no_room_in_the_pass()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var days = DuckDbEventStore.RollupFilesPerPass + 6;
+        var broken = await HotRowsAsync(store, new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero), days);
+        var fine = await HotRowsAsync(store, new DateTimeOffset(2025, 6, 1, 0, 0, 0, TimeSpan.Zero), days: 2);
+        await store.RunSqlForBenchmarksAsync($"UPDATE rollup_rows SET texts = ['api', 'extra'] WHERE key = '{broken:D}'::UUID AND bucket = '2025-01-01 05:00:00+00'::TIMESTAMPTZ", Ct);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
+        Assert.Equal(48L, (await store.ListRollupSegmentsAsync(fine, Ct)).Sum(f => f.Rows));
+        Assert.Empty(await store.ListRollupSegmentsAsync(broken, Ct));
+
+        // The broken day is left alone for a while; the key's other days go.
+        var next = await store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct);
+        Assert.Equal((DuckDbEventStore.RollupFilesPerPass, true), (next.Sealed, next.More));
+        await SealAllAsync(store);
+        Assert.Equal((days - 1) * 24L, (await store.ListRollupSegmentsAsync(broken, Ct)).Sum(f => f.Rows));
+        Assert.Equal(days * 24L, (await store.RollupSizesAsync(Ct))[broken].Rows);
+
+        // Tried again later: still failing.
+        store.RollupClock = () => DateTimeOffset.UtcNow + DuckDbEventStore.RollupRetryFailedAfter;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
+    }
+
+    // Files of one rollup that fail to merge (a catalog row's count is off) don't stop the other rollups' merges or the
+    // pass's checkpoint; the pass fails with the error, and that rollup's merges wait RollupRetryFailedAfter.
+    [Fact]
+    public async Task A_failing_merge_holds_no_other_rollup_back()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var broken = await HotRowsAsync(store, new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero), DuckDbEventStore.RollupFilesPerPass);
+
+        // Its days fill the pass: sealed, not merged yet (more to do).
+        var first = await store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct);
+        Assert.Equal((DuckDbEventStore.RollupFilesPerPass, 0, true), (first.Sealed, first.Merged, first.More));
+        var brokenFiles = await store.ListRollupSegmentsAsync(broken, Ct);
+        await store.RunSqlForBenchmarksAsync($"UPDATE rollup_segments SET rows = rows + 1 WHERE id = '{brokenFiles[0].Id:D}'::UUID", Ct);
+        var fine = await HotRowsAsync(store, new DateTimeOffset(2025, 6, 1, 0, 0, 0, TimeSpan.Zero), days: 3);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
+        Assert.Contains($"Rollup {broken}'s files from 2025-01-01", error.Message, StringComparison.Ordinal);
+        Assert.Single(await store.ListRollupSegmentsAsync(fine, Ct));
+        Assert.Equal(brokenFiles.Select(f => f.Id), (await store.ListRollupSegmentsAsync(broken, Ct)).Select(f => f.Id));
+
+        Assert.False((await store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct)).More);
+        store.RollupClock = () => DateTimeOffset.UtcNow + DuckDbEventStore.RollupRetryFailedAfter;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
+    }
+
     // Seals every day with hot rows, whatever its age, a pass at a time.
     private static async Task SealAllAsync(DuckDbEventStore store)
     {

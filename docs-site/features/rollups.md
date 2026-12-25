@@ -202,11 +202,13 @@ doesn't grow the hot database (or slow its checkpoints and backups):
   days ago, and before how far it is built, goes to a file of its own: `segments/rollups/<data key>/seg-<id>.parquet`
   (zstd, cataloged in `rollup_segments`), at most 64 files a pass. A rollup's files of one UTC month are then merged while
   they hold at most 1,000,000 rows together. The hot database is checkpointed after, so the room the rows took is free
-  for new rows (the file doesn't shrink: see [Storage usage](/operations/storage-usage)).
+  for new rows (the file doesn't shrink: see [Storage usage](/operations/storage-usage)). A day that fails to seal, or a
+  rollup's files that fail to merge, are logged and tried again an hour later; the other rollups go on.
 - A query reads the hot rows and the files its range overlaps, in one snapshot: a result is the same wherever the
   buckets are.
-- Late events and **Rebuild** replace a range as before: the files the range overlaps are loaded back into the hot
-  database first (and sealed again once the day is old enough, a day after at the earliest).
+- Late events replace a range as before: the files the range overlaps are loaded back into the hot database first (and
+  sealed again once the day is old enough, a day after at the earliest). **Rebuild** builds the rollup under a new data
+  key, all hot until its old days are sealed; the old key's files are deleted with the old key.
 - Retention deletes the files wholly before a rollup's **Keep for**; one that straddles it stays until it is wholly before
   it (queries never read its expired buckets). Deleting a rollup, or building it again, deletes its files.
 - The files stay on local disk: [tiered storage](/operations/tiered-storage) archives event segments only.

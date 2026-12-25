@@ -33,6 +33,9 @@ public sealed partial class DuckDbEventStore
     /// <summary>A day unsealed (a write replaced part of it) this recently isn't sealed again: late events often come in bursts.</summary>
     public static readonly TimeSpan RollupResealAfter = TimeSpan.FromHours(24);
 
+    /// <summary>A day that failed to seal, or a rollup's files that failed to merge, are tried again this much later.</summary>
+    public static readonly TimeSpan RollupRetryFailedAfter = TimeSpan.FromHours(1);
+
     /// <summary>The most files a seal pass writes (seals and merges together) before it checkpoints and returns.</summary>
     public const int RollupFilesPerPass = 64;
 
@@ -67,6 +70,11 @@ public sealed partial class DuckDbEventStore
     // restart: harmless.
     private readonly ConcurrentDictionary<(Guid Key, DateTimeOffset Day), DateTimeOffset> _rollupUnsealed = new();
 
+    // When a day failed to seal, or a key's files to merge, by RollupClock: not tried again until RollupRetryFailedAfter
+    // later, so one bad day or file neither holds the other rollups back nor fails every pass. Lost on restart: tried again.
+    private readonly ConcurrentDictionary<(Guid Key, DateTimeOffset Day), DateTimeOffset> _rollupSealFailed = new();
+    private readonly ConcurrentDictionary<Guid, DateTimeOffset> _rollupMergeFailed = new();
+
     /// <summary>
     /// Seals old rollup buckets out of the hot database: per rollup, each whole UTC day with hot rows that ends at or
     /// before both its watermark and <paramref name="now"/> − <see cref="RollupSealAge"/> (and wasn't unsealed in the last
@@ -88,18 +96,26 @@ public sealed partial class DuckDbEventStore
             int sealedFiles = 0, merged = 0;
             long rows = 0;
 
-            // A day that fails to seal doesn't hold the others back: its key is skipped for the rest of the pass, the rest
-            // are sealed and compacted, and the pass then fails with the first error (to be logged, and tried again).
+            // A day that fails to seal doesn't hold the others back: its key's other days are skipped for the rest of the
+            // pass (taking no room in it), the day isn't tried again for a while, the rest are sealed and compacted, and the
+            // pass then fails with the errors (to be logged).
             var failures = new List<Exception>();
             var failedKeys = new HashSet<Guid>();
-            foreach (var (key, day) in days.Take(budget))
+            var more = false;
+            foreach (var (key, day) in days)
             {
-                budget--;
                 if (failedKeys.Contains(key))
                 {
                     continue;
                 }
 
+                if (budget == 0)
+                {
+                    more = true;
+                    break;
+                }
+
+                budget--;
                 try
                 {
                     var written = await RetryScanRaceAsync(() => SealRollupDayAsync(key, day, cancellationToken), cancellationToken);
@@ -112,14 +128,28 @@ public sealed partial class DuckDbEventStore
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     failedKeys.Add(key);
+                    _rollupSealFailed[(key, day)] = RollupClock();
                     failures.Add(new InvalidOperationException(string.Create(CultureInfo.InvariantCulture, $"Rollup {key}'s day {day:yyyy-MM-dd} couldn't be sealed: {ex.Message}"), ex));
                 }
             }
 
-            if (budget > 0)
+            // The files sealed took the whole pass: their merges (if any) are the next pass's.
+            if (budget == 0)
             {
-                merged = await CompactRollupsAsync(budget, cancellationToken);
-                budget -= merged;
+                more = true;
+            }
+            else
+            {
+                try
+                {
+                    merged = await CompactRollupsAsync(budget, failures, cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    failures.Add(ex);
+                }
+
+                more |= merged >= budget;
             }
 
             if (sealedFiles + merged > 0)
@@ -129,10 +159,10 @@ public sealed partial class DuckDbEventStore
 
             if (failures.Count > 0)
             {
-                throw failures.Count == 1 ? failures[0] : new AggregateException(failures);
+                throw failures.Count == 1 ? failures[0] : new AggregateException("Rollups couldn't all be sealed and merged.", failures);
             }
 
-            return new RollupSealResult(sealedFiles, merged, rows, More: days.Count > RollupFilesPerPass || budget <= 0);
+            return new RollupSealResult(sealedFiles, merged, rows, More: more);
         }
         finally
         {
@@ -170,6 +200,11 @@ public sealed partial class DuckDbEventStore
                 continue;
             }
 
+            if (_rollupSealFailed.TryGetValue((key, start), out var failed) && failed > wallClock - RollupRetryFailedAfter)
+            {
+                continue;
+            }
+
             days.Add((key, start));
         }
 
@@ -177,6 +212,11 @@ public sealed partial class DuckDbEventStore
         foreach (var entry in _rollupUnsealed.Where(e => e.Value <= wallClock - RollupResealAfter))
         {
             _rollupUnsealed.TryRemove(entry);
+        }
+
+        foreach (var entry in _rollupSealFailed.Where(e => e.Value <= wallClock - RollupRetryFailedAfter))
+        {
+            _rollupSealFailed.TryRemove(entry);
         }
 
         return days;
@@ -241,13 +281,21 @@ public sealed partial class DuckDbEventStore
     internal Action<string>? RollupSealStep { get; set; }
 
     // Merges each key's files of one UTC month, a run of them at a time (in time order, with no hot rows of the key between
-    // them) while their rows add up to at most RollupCompactedRows; at most `budget` outputs. Returns the files written.
-    private async Task<int> CompactRollupsAsync(int budget, CancellationToken cancellationToken)
+    // them) while their rows add up to at most RollupCompactedRows; at most `budget` outputs. Returns the files written. A
+    // run that fails to merge adds its error to `failures`, and its key's files aren't merged again for a while.
+    private async Task<int> CompactRollupsAsync(int budget, List<Exception> failures, CancellationToken cancellationToken)
     {
         var files = await RetryScanRaceAsync(() => ListRollupSegmentsAsync(null, cancellationToken), cancellationToken);
         var hotDays = await RetryScanRaceAsync(() => HotRollupDaysAsync(cancellationToken), cancellationToken);
+        var clock = RollupClock();
+        foreach (var entry in _rollupMergeFailed.Where(e => e.Value <= clock - RollupRetryFailedAfter))
+        {
+            _rollupMergeFailed.TryRemove(entry);
+        }
+
         var written = 0;
         foreach (var run in files
+            .Where(f => !_rollupMergeFailed.ContainsKey(f.Key))
             .GroupBy(f => (f.Key, f.From.UtcDateTime.Year, f.From.UtcDateTime.Month))
             .SelectMany(g => MergeRuns([.. g.OrderBy(f => f.From)], hotDays.GetValueOrDefault(g.Key.Key) ?? [])))
         {
@@ -256,8 +304,22 @@ public sealed partial class DuckDbEventStore
                 break;
             }
 
-            await RetryScanRaceAsync(() => MergeRollupSegmentsAsync(run, cancellationToken), cancellationToken);
-            written++;
+            if (_rollupMergeFailed.ContainsKey(run[0].Key))
+            {
+                continue;
+            }
+
+            try
+            {
+                await RetryScanRaceAsync(() => MergeRollupSegmentsAsync(run, cancellationToken), cancellationToken);
+                written++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _rollupMergeFailed[run[0].Key] = RollupClock();
+                failures.Add(new InvalidOperationException(
+                    string.Create(CultureInfo.InvariantCulture, $"Rollup {run[0].Key}'s files from {run[0].From:yyyy-MM-dd} to {run[^1].To:yyyy-MM-dd} couldn't be merged: {ex.Message}"), ex));
+            }
         }
 
         return written;
