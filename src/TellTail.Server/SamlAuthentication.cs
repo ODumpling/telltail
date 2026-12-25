@@ -203,6 +203,7 @@ public static class SamlAuthentication
         SamlReplayGuard replays,
         IAuditLog audit,
         TimeProvider time,
+        IOptions<SamlOptions> options,
         ILogger<SamlServiceProvider> logger,
         CancellationToken cancellationToken)
     {
@@ -235,7 +236,10 @@ public static class SamlAuthentication
             return await RefuseAsync(audit, identity, "the assertion was used before (replayed)", cancellationToken);
         }
 
-        var ticketed = identity with { Groups = [], AssertionId = assertionId };
+        // The ticket keeps those the role mapping lists (the operator's few): an older node's /complete, in a rolling
+        // upgrade, maps roles from them alone. This version's takes every group from the record.
+        var mapped = options.Value.Roles.Values.SelectMany(v => v).ToHashSet(StringComparer.Ordinal);
+        var ticketed = identity with { Groups = [.. identity.Groups.Where(mapped.Contains)], AssertionId = assertionId };
         return new SeeOther($"{CompletePath}?ticket={Uri.EscapeDataString(saml.ProtectTicket(ticketed))}");
     }
 
@@ -275,13 +279,19 @@ public static class SamlAuthentication
 
         if (identity.AssertionId is { } assertionId)
         {
-            if (await replays.GroupsAsync(identity.Issuer, assertionId, cancellationToken) is not { } groups)
+            if (await replays.TakeGroupsAsync(identity.Issuer, assertionId, cancellationToken) is not { } groups)
             {
                 logger.LogWarning("SAML sign-in refused for {NameId}: the groups of assertion {AssertionId} are no longer recorded", identity.NameId, assertionId);
                 return await RefuseAsync(audit, identity, "the sign-in took too long (its groups are no longer recorded)", cancellationToken);
             }
 
             identity = identity with { Groups = [.. groups] };
+        }
+        else
+        {
+            // An older node's ticket (a rolling upgrade): its groups may be only some, so they map the role but the
+            // user's groups stay as recorded before.
+            identity = identity with { GroupsOmitted = true };
         }
 
         var signedIn = await signIn.SignInAsync(identity, cancellationToken);

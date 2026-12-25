@@ -184,6 +184,52 @@ public sealed class SamlTests : IAsyncDisposable
         Assert.Equal("Editor", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
         var groups = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "m").Groups;
         Assert.Equal([.. many, "contractors", "editors"], groups);
+
+        // Held only until the sign-in took them.
+        using var scope = server.Services.CreateScope();
+        Assert.All(await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().UsedSamlMessages.ToListAsync(Ct), m => Assert.Null(m.Groups));
+    }
+
+    [Fact]
+    public async Task A_sign_in_whose_groups_are_no_longer_recorded_is_refused()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        var (browser, requestId) = await StartAsync(server);
+        var acs = await PostAsync(browser, FakeSamlIdp.Encode(_idp.Respond(Valid(requestId) with { NameId = "late", Attributes = new() { [Groups] = ["ops"] } })));
+        Assert.Equal(HttpStatusCode.SeeOther, acs.StatusCode);
+        using (var scope = server.Services.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().UsedSamlMessages
+                .ExecuteUpdateAsync(u => u.SetProperty(m => m.Groups, (List<string>?)null), Ct);
+        }
+
+        var complete = await browser.GetAsync(acs.Headers.Location, Ct);
+
+        Assert.Equal("/login?error=failed", complete.Headers.Location!.OriginalString);
+        Assert.Null((await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+        Assert.Equal("SAML refused: the sign-in took too long (its groups are no longer recorded)", (await Audit(admin, "outcome=failure")).First().Item4);
+    }
+
+    [Fact]
+    public async Task An_older_nodes_ticket_maps_the_role_from_its_groups_but_keeps_those_recorded()
+    {
+        var server = Server(("AutoProvision", "true"), ("Roles:Editor:0", "editors"));
+        var admin = server.CreateAuthenticatedClient();
+        await SignInAsync(server, id => Valid(id) with { NameId = "u", Attributes = new() { [Groups] = ["editors", "ops"] } });
+        var before = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "u");
+
+        // A rolling upgrade: an older node's assertion consumer sent the groups in the ticket, and no assertion to find them by.
+        var (browser, requestId) = await StartAsync(server);
+        var ticket = server.Services.GetRequiredService<SamlServiceProvider>()
+            .ProtectTicket(new SamlIdentity(requestId, FakeSamlIdp.EntityId, "u", null, "u", null, ["editors"]));
+        var complete = await browser.GetAsync($"/api/auth/saml/complete?ticket={Uri.EscapeDataString(ticket)}", Ct);
+
+        Assert.Equal(HttpStatusCode.Redirect, complete.StatusCode);
+        Assert.Equal("Editor", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
+        var after = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "u");
+        Assert.Equal(["editors", "ops"], after.Groups);
+        Assert.Equal(before.GroupsUpdatedAt, after.GroupsUpdatedAt);
     }
 
     [Fact]
@@ -1288,6 +1334,9 @@ public sealed class SamlTests : IAsyncDisposable
         }
 
         Assert.StartsWith("/api/auth/saml/complete?ticket=", acs.Headers.Location!.OriginalString, StringComparison.Ordinal);
+
+        // However many groups the assertion has: the ticket carries those the role mapping lists only.
+        Assert.InRange(acs.Headers.Location!.OriginalString.Length, 1, 2048);
         var complete = await browser.GetAsync(acs.Headers.Location, Ct);
         Assert.Equal(HttpStatusCode.Redirect, complete.StatusCode);
         return (browser, complete);

@@ -315,8 +315,8 @@ internal sealed class SamlIdentityProvider(
 /// the user's groups as recorded before stay.
 /// </param>
 /// <param name="AssertionId">
-/// In the ticket to <c>/complete</c>, the assertion whose recorded groups (<see cref="SamlReplayGuard.GroupsAsync"/>) stand
-/// in for <see cref="Groups"/>, which the ticket leaves empty: its URL can't carry many.
+/// In the ticket to <c>/complete</c>, the assertion whose recorded groups (<see cref="SamlReplayGuard.TakeGroupsAsync"/>)
+/// stand in for <see cref="Groups"/>, of which the ticket keeps only those the role mapping lists: its URL can't carry many.
 /// </param>
 internal sealed record SamlIdentity(
     string RequestId, string Issuer, string NameId, string? NameIdFormat, string? UserName, string? Email, string[] Groups, bool GroupsOmitted = false, string? AssertionId = null);
@@ -843,15 +843,24 @@ internal sealed class SamlReplayGuard(MetadataDbContext db, TimeProvider time, I
         }
     }
 
-    /// <summary>The groups <see cref="TryUseAsync"/> recorded with assertion <paramref name="id"/>, or null when there are none (any more).</summary>
-    public async Task<List<string>?> GroupsAsync(string issuer, string id, CancellationToken cancellationToken)
+    /// <summary>
+    /// The groups <see cref="TryUseAsync"/> recorded with assertion <paramref name="id"/>, cleared from its record (kept no
+    /// longer than the sign-in needs them); null when there are none (any more).
+    /// </summary>
+    public async Task<List<string>?> TakeGroupsAsync(string issuer, string id, CancellationToken cancellationToken)
     {
         var key = Key("assertion", issuer, id);
         var now = time.GetUtcNow();
-        return await db.UsedSamlMessages.AsNoTracking()
+        var groups = await db.UsedSamlMessages.AsNoTracking()
             .Where(m => m.Id == key && m.ExpiresAt >= now)
             .Select(m => m.Groups)
             .FirstOrDefaultAsync(cancellationToken);
+        if (groups is not null)
+        {
+            await db.UsedSamlMessages.Where(m => m.Id == key).ExecuteUpdateAsync(s => s.SetProperty(m => m.Groups, (List<string>?)null), cancellationToken);
+        }
+
+        return groups;
     }
 
     private static string Key(string kind, string issuer, string id) =>

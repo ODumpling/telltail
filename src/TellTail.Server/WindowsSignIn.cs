@@ -147,7 +147,8 @@ internal sealed partial record WindowsGroups(IReadOnlyCollection<string> Sids, I
     /// Whether <paramref name="sid"/> is one a token holds for how this logon happened rather than for who the user is:
     /// the authentication package (<c>S-1-5-64-*</c>: NTLM, SChannel, Digest), asserted identity (<c>S-1-18-*</c>), the
     /// logon session (<c>S-1-5-5-*</c>), the integrity level (<c>S-1-16-*</c>), or the logon type (<c>S-1-5-2</c> network,
-    /// <c>-3</c> batch, <c>-4</c> interactive, <c>-6</c> service, <c>-14</c> remote interactive). Not recorded as the
+    /// <c>-3</c> batch, <c>-4</c> interactive, <c>-6</c> service, <c>-14</c> remote interactive), a certificate logon
+    /// (<c>S-1-5-65-1</c>), or Kerberos claims (<c>S-1-5-21-0-0-0-496</c> compounded authentication, <c>-497</c> claims valid). Not recorded as the
     /// user's groups (#363): they would change between a Kerberos and an NTLM sign-in.
     /// </summary>
     public static bool DescribesTheLogon(string sid)
@@ -157,7 +158,7 @@ internal sealed partial record WindowsGroups(IReadOnlyCollection<string> Sids, I
             || value.StartsWith("S-1-18-", StringComparison.Ordinal)
             || value.StartsWith("S-1-5-5-", StringComparison.Ordinal)
             || value.StartsWith("S-1-16-", StringComparison.Ordinal)
-            || value is "S-1-5-2" or "S-1-5-3" or "S-1-5-4" or "S-1-5-6" or "S-1-5-14";
+            || value is "S-1-5-2" or "S-1-5-3" or "S-1-5-4" or "S-1-5-6" or "S-1-5-14" or "S-1-5-65-1" or "S-1-5-21-0-0-0-496" or "S-1-5-21-0-0-0-497";
     }
 
     public static WindowsGroupKind KindOf(string configured)
