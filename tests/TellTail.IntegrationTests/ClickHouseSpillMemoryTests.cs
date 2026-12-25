@@ -208,7 +208,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         {
             try
             {
-                await ScalarAsync(connectionString, "SELECT count() FROM spans WHERE trace_id IN (SELECT DISTINCT trace_id FROM spans)",
+                await ScalarAsync(connectionString, "SELECT count() FROM spans WHERE trace_id IN (SELECT trace_id FROM spans)",
                     new Dictionary<string, object> { [ClickHouseEventStore.CandidateSetSetting] = bytes, [ClickHouseEventStore.CandidateSetOverflowSetting] = "throw" });
                 return true;
             }

@@ -362,6 +362,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             var candidatesIn = windowStart is { } start
                 ? [.. candidates, $"start >= {ClickHouseDialect.Bound("{window_from:DateTime64(9, 'UTC')}", start)}"]
                 : candidates;
+            // The candidates' ids, not DISTINCT: IN keeps each once in its set, which CandidateSetSetting caps. A DISTINCT
+            // would hold them all again, uncapped, so the query could pass its memory limit before the cap refuses it.
             var copies = FirstCopies(
                 "trace_id, span_id, parent_span_id, name, service, start, duration_ns, status, "
                     + $"{(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")} AS is_match, ({inScope}) AS in_scope",
@@ -369,7 +371,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
                 $"""
                 FROM spans
                 WHERE trace_id IN (
-                    SELECT DISTINCT trace_id FROM spans
+                    SELECT trace_id FROM spans
                     {(candidatesIn.Count == 0 ? "" : "WHERE " + string.Join(" AND ", candidatesIn))}
                 )
                 """,
