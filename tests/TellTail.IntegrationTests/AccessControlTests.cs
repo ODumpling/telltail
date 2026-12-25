@@ -1345,6 +1345,13 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         }
 
         Assert.True(applied >= 6, $"{applied} built-ins could be filtered on");
+
+        // Of the functions, only hour_of_day and day_of_week read a column without naming it (the timestamp, allowed): a new
+        // function fails here until ResourceFilter is checked against what it reads.
+        Assert.Equal(
+            [TqlFunction.Lower, TqlFunction.Upper, TqlFunction.Length, TqlFunction.Substring, TqlFunction.IndexOf, TqlFunction.HourOfDay,
+                TqlFunction.DayOfWeek, TqlFunction.TypeOf, TqlFunction.Extract, TqlFunction.ToNumber, TqlFunction.ToText],
+            Enum.GetValues<TqlFunction>());
         Assert.NotNull(Of("@Resource.cloud.region = 'eu' and @Service in ['a', 'b']", "hour_of_day(@Timestamp) < 12 or @Environment = 'prod'").ResourceFilter);
         Assert.Null(Of("@Service = 'a'", "Tenant = 'a'").ResourceFilter);
         Assert.Null(Of("@Service = 'a' or @Message like 'x%'").ResourceFilter);
