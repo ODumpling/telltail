@@ -1,7 +1,8 @@
 # Config as code
 
-Signals, dashboards, notification channels, alert rules and [rollups](/features/rollups) can be exported as JSON
-**templates** and imported into another server (or the same one): keep them in git, review changes as diffs, set up a new environment from them, or
+Signals, dashboards, notification channels, alert rules, [rollups](/features/rollups) and [scheduled reports](/features/reports)
+can be exported as JSON **templates** and imported into another server (or the same one): keep them in git, review
+changes as diffs, set up a new environment from them, or
 apply them when a server starts.
 
 Templates are made to be read and edited by people:
@@ -9,7 +10,7 @@ Templates are made to be read and edited by people:
 - **No secrets.** Tokens, signing secrets and URLs that hold a key are never exported, and a template can't hold them
   ([below](#secrets)).
 - **Names, not ids.** Objects are matched by name, and refer to each other by name: an alert rule lists its channels
-  and signals by name, so templates work on any server.
+  and signals by name, a report its dashboard, signals and channels, so templates work on any server.
 - **Stable.** Objects are sorted by name and properties come in a fixed order, so exporting the same objects again
   gives the same text.
 
@@ -62,11 +63,25 @@ each kind:
   ],
   "rollups": [
     { "name": "Checkout by level", "query": "select count(*) where Service = 'checkout' group by @Level", "interval": "5m", "retainDays": 400 }
+  ],
+  "reports": [
+    {
+      "title": "Checkout weekly",
+      "kind": "dashboard",
+      "dashboard": "Checkout",
+      "variables": { "env": ["prod"] },
+      "format": "pdf",
+      "cron": "0 8 * * 1",
+      "timeZone": "Europe/Berlin",
+      "timeRange": "previous-week",
+      "channels": ["Ops mail"],
+      "owner": "alice"
+    }
   ]
 }
 ```
 
-A **single-object** document holds one object in `spec`, with `kind` `Signal`, `Dashboard`, `Channel`, `AlertRule` or `Rollup`:
+A **single-object** document holds one object in `spec`, with `kind` `Signal`, `Dashboard`, `Channel`, `AlertRule`, `Rollup` or `Report`:
 
 ```json
 {
@@ -85,8 +100,10 @@ The fields are those of the API (see the [API reference](/reference/api)), witho
 | Channel | `name`, `kind`, `url`, `recipients`, `plugin` (the plugin instance's name), `severity`, `project`, `issueType`, `labels`, `username`, `titleTemplate`, `bodyTemplate`, `secrets` |
 | AlertRule | `title`, `query`, `operator`, `threshold`, `window`, `interval`, `suppressFor`, `muted`, `signals` and `channels` (by name), and `anomaly` (`sensitivity`, `direction`, `minHistory`, `minDeviation`) for an [anomaly rule](/features/dashboards-alerts#anomaly-rules); for a [new-or-regressed error group rule](/features/dashboards-alerts#new-or-regressed-error-groups), `kind: "errorGroups"` and its `service` and `environment` (its `query` is empty) |
 | Rollup | `name`, `query`, `interval` (`5m`, `1h`, `1d`), `retainDays` (empty: for good), `description`; see [Rollups](/features/rollups#defining-a-rollup) |
+| Report | `title`, `kind` (`dashboard` or `query`), `dashboard` (by title) and `variables` (values by name; an empty list: All) for a dashboard report, `query` and `signals` (by title) for a query report, `format`, `cron` or `intervalMinutes`, `timeZone`, `timeRange`, `recipients`, `channels` (email channels, by name), `enabled` and `owner` ([below](#scheduled-reports)) |
 
-Fields that are empty are left out of exports; left out of a template, they are empty (`muted`: `false`).
+Fields that are empty are left out of exports; left out of a template, they are empty (`muted`: `false`; a report's
+`enabled`: `true`, `timeZone`: `UTC`, `query`: every event).
 
 `muted` is operational state (on-call mutes a noisy rule, then unmutes it): an import uses it only when it creates the
 rule. Updating a rule keeps whether it is muted on the server, so templates applied at every startup don't undo a mute,
@@ -110,6 +127,7 @@ templates/
   channels/ops-mail.json
   alerts/checkout-error-spike.json
   rollups/checkout-by-level.json
+  reports/checkout-weekly.json
 ```
 
 File names come from the names (lower case, letters and digits, `-` between words; `-2` and so on when two names give
@@ -134,7 +152,7 @@ group, as **Signals** does: every signal in it takes the new spelling, which the
 (`Renamed group Level → level (3 signals)`). The template's spelling wins for a signal it creates too, so a group that
 exists spelled another way is renamed the same way, and applying the templates again changes nothing. Signals in the templates that spell one group in different ways are an
 error, since the group can have only one spelling. An alert rule's `signals` and
-`channels` are looked up the same way, among the server's objects and those created by the same import. An import
+`channels`, and a report's `dashboard`, `signals` and `channels`, are looked up the same way, among the server's objects and those created by the same import (signals first, then channels, dashboards, alert rules, rollups and reports). An import
 never deletes anything: an object removed from the templates stays on the server until you delete it. The one exception
 is the [startup apply](#rollups-managed-by-the-startup-apply), which deletes the rollups it manages once its directory no
 longer declares them.
@@ -179,9 +197,39 @@ exists spelled another way takes the server's spelling, since renaming the group
 Signals and dashboards belong to the server, not to a user: everyone sees them, and Editors change them, whoever
 created them. An import doesn't change that; it doesn't add them to any [workspace](/features/workspaces), which aren't
 part of templates (nor are HTTP checks, [computed fields](/features/computed-fields), saved queries, pinned events or
-settings). Notification channels and alert
-rules are seen by everyone too, but only Editors see a channel's URL and settings, which is why exporting needs the
-Editor role.
+settings). Notification channels, alert
+rules and reports are seen by everyone too, but only Editors see a channel's URL and settings and a report's
+recipients, which is why exporting needs the Editor role.
+
+## Scheduled reports
+
+A [report](/features/reports) template holds its settings, never its run state (when it last ran, how that went, which
+run is next). Its dashboard, signals and channels are named, and must exist on the server or in the same import; a
+channel that isn't an email channel is an error on `channels`. It is checked as a save in the UI is, so email must be
+set up on the server (`Alerts:Email:*`) for an enabled report, and `Reports:MaxReports` holds.
+
+**Who it reads as.** A report's queries read as its owner, through their [access policies](/operations/access-policies#scheduled-reports):
+
+- An import through **Settings › Templates**, the API or the CLI makes the importer its owner, as a save does. A
+  template's `owner` naming someone else is ignored, with a warning: otherwise an Editor could make a report read as
+  an Admin. An Editor an access policy restricts can't update a report whose owner may read more than they may (an
+  error on `title`), and their export of reports leaves such reports out, so they can import it again.
+- A [startup apply](#startup-apply) has no user of its own, so a report it **creates** reads as the template's
+  `owner`: a user name (ignoring case) of an enabled Editor or Admin. When there is none (no `owner`, or no such
+  user yet), the report is saved without an owner: while sign-in is on it doesn't run until an Editor saves it, and
+  the import warns *Needs an owner: it doesn't run until an Editor saves it.* (a warning, so `Templates:Strict`
+  doesn't stop a fresh environment whose users don't exist yet), and the **Reports** page marks it **Needs owner**. A
+  report it **updates** keeps its owner, with a warning if the template's `owner` names someone else or that owner can
+  no longer run it (deleted, disabled or no longer an Editor): to hand a report over, its new owner saves it. One that
+  has none takes the template's `owner` once that user exists.
+- An export writes the owner's user name as `owner`.
+
+**`enabled`**, like an alert rule's `muted`, is operational state: an import uses it only when it creates the
+report. An update keeps whether it is enabled on the server, and the dry run doesn't list it.
+
+**Recipients** are exported and imported as they are, as an email channel's are. Email addresses are personal data: to
+keep them out of git, leave `recipients` out of report templates and name email `channels` only, whose recipients are
+set on each server (in their own templates, or under **Alerts › Channels**).
 
 ## Secrets
 
@@ -259,7 +307,7 @@ Some of this isn't carried by a second export, from the server the template was 
 ## Startup apply
 
 A server can import a directory of templates when it starts, so a new environment comes up with its signals,
-dashboards and alerts, and changes reviewed in git are applied by a restart or a deploy:
+dashboards, alerts and reports, and changes reviewed in git are applied by a restart or a deploy:
 
 ```json
 {
@@ -278,7 +326,7 @@ of a scaled deployment can apply it (imports run one at a time) and a restart is
 `Templates:CreateOnly`, objects that exist are left alone, so edits made in the UI survive restarts.
 
 The outcome is logged (`Templates applied from /etc/telltail/templates: Created 2, updated 1, unchanged 9, skipped 0`, with a warning
-for each channel that still needs its secret, and `deleted 1` when it deletes a [managed rollup](#rollups-managed-by-the-startup-apply)), and recorded in the audit log when it changed something or failed.
+for each channel that still needs its secret and each report that still needs an owner, and `deleted 1` when it deletes a [managed rollup](#rollups-managed-by-the-startup-apply)), and recorded in the audit log when it changed something or failed.
 If the templates are invalid, nothing is applied; the errors are logged and audited and the server starts anyway, or,
 with `Templates:Strict=true`, doesn't start. See [Configuration](/reference/configuration#templates) for the settings.
 
