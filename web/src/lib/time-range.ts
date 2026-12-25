@@ -117,3 +117,14 @@ export function describeTimeRange(range: TimeRange) {
   if (range.to) return `Before ${formatShort(range.to)}`
   return 'All time'
 }
+
+/**
+ * The range an event's error group opens on: the default (the last 24 hours) for a recent event, else the day around it,
+ * so the group shows this occurrence (to a user whose access policies filter rows, a group has none outside it).
+ */
+export function errorGroupRange(timestamp: string, now = Date.now()): TimeRange {
+  const at = Date.parse(timestamp)
+  const halfDay = 12 * 3_600_000
+  if (!Number.isFinite(at) || now - at < 2 * halfDay - 3_600_000) return {}
+  return { from: new Date(at - halfDay).toISOString(), to: new Date(Math.min(at + halfDay, now)).toISOString() }
+}

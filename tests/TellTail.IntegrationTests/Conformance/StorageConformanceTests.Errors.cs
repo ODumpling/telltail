@@ -25,8 +25,9 @@ public abstract partial class StorageConformanceTests<TBackend>
            at Orders.Program.Main(String[] args) in /src/Orders/Program.cs:line 12
         """;
 
-    private static string ErrorEvent(string message, string? exception, DateTimeOffset at, string service) =>
-        JsonSerializer.Serialize(new { message, level = "Error", exception, timestamp = at, service, environment = "prod" });
+    private static string ErrorEvent(string message, string? exception, DateTimeOffset at, string service, string? tenant = null) => tenant is null
+        ? JsonSerializer.Serialize(new { message, level = "Error", exception, timestamp = at, service, environment = "prod" })
+        : JsonSerializer.Serialize(new { message, level = "Error", exception, timestamp = at, service, environment = "prod", Tenant = tenant });
 
     private Task<Dataset> ErrorDataAsync()
     {
@@ -44,12 +45,12 @@ public abstract partial class StorageConformanceTests<TBackend>
         ];
         return Backend.DatasetAsync(
             "errors",
-            $"[{ErrorEvent("Placing failed", PlaceFailed.Replace("{0}", "1").Replace("{1}", "40"), E0, "orders")},"
+            $"[{ErrorEvent("Placing failed", PlaceFailed.Replace("{0}", "1").Replace("{1}", "40"), E0, "orders", "a")},"
                 + $"{ErrorEvent("Fine", null, E0.AddMinutes(1), "orders")}]",
             spans,
-            $"[{ErrorEvent("Placing failed", PlaceFailed.Replace("{0}", "2").Replace("{1}", "41"), E0.AddMinutes(30), "billing")},"
+            $"[{ErrorEvent("Placing failed", PlaceFailed.Replace("{0}", "2").Replace("{1}", "41"), E0.AddMinutes(30), "billing", "a")},"
                 + $"{ErrorEvent("Timed out", "System.TimeoutException: Request 7 timed out", E0.AddMinutes(20), "gateway")}]",
-            $"[{ErrorEvent("Placing failed", PlaceFailed.Replace("{0}", "3").Replace("{1}", "42"), E0.AddMinutes(50), "orders")}]");
+            $"[{ErrorEvent("Placing failed", PlaceFailed.Replace("{0}", "3").Replace("{1}", "42"), E0.AddMinutes(50), "orders", "b")}]");
     }
 
     private static string GroupOf(string exception) =>
@@ -150,6 +151,13 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal((placing, 2L, 2L, E0, E0.AddMinutes(50)), (place.Fingerprint, place.Count, place.Events, place.FirstSeen, place.LastSeen));
         Assert.Equal(["orders"], place.Services);
         Assert.Equal([(placing, 0, 1L), (placing, 3, 1L)], (await orders.ErrorGroupTrendAsync(trend, Ct)).Select(b => (b.Fingerprint, b.Index, b.Count)).OrderBy(b => b.Item2));
+
+        // A scope on an event attribute (read from the attributes as stored, in segments too): tenant a's two, across services.
+        var tenant = Scoped("Tenant = 'a'");
+        var placed = Assert.Single((await tenant.ListErrorGroupsAsync(range, Ct)).Groups);
+        Assert.Equal((placing, 2L, E0, E0.AddMinutes(30)), (placed.Fingerprint, placed.Count, placed.FirstSeen, placed.LastSeen));
+        Assert.Equal(["billing", "orders"], placed.Services.Order(StringComparer.Ordinal));
+        Assert.Equal([(placing, 0, 1L), (placing, 2, 1L)], (await tenant.ErrorGroupTrendAsync(trend, Ct)).Select(b => (b.Fingerprint, b.Index, b.Count)).OrderBy(b => b.Item2));
 
         // A scope on an attribute only spans have: the span's group, from the spans' half alone.
         var routed = Scoped("has(`http.route`)");

@@ -49,9 +49,22 @@ export function ErrorGroupPage({ fingerprint }: { fingerprint: string }) {
     return (
       <div className="flex flex-col gap-4 p-6">
         {back}
-        <p role="alert" className="text-sm text-muted-foreground">
-          No error group {fingerprint}. It may never have occurred, or the metadata was restored from before it did.
-        </p>
+        {valid && auth?.user?.access?.filtersRows ? (
+          // A row filter: the server knows of a group only by an occurrence the user may read in the range.
+          <>
+            <p role="alert" className="text-sm text-muted-foreground">
+              No occurrence of error group {fingerprint} that you can read in this range ({describeTimeRange(range)}). Try a wider one.
+            </p>
+            <TimeRangePicker
+              value={range}
+              onChange={(next) => void navigate({ search: { range: next.range, from: next.from, to: next.to } })}
+            />
+          </>
+        ) : (
+          <p role="alert" className="text-sm text-muted-foreground">
+            No error group {fingerprint}. It may never have occurred, or the metadata was restored from before it did.
+          </p>
+        )}
       </div>
     )
   }
