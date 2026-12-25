@@ -19,8 +19,9 @@ ClickHouse, and the API answers `409` (`not_embedded`).
 - The **segment catalogs** and the **hot tables** (what isn't sealed into a segment yet), exported at one point in time.
 - Each [rollup](/features/rollups)'s **buckets and progress** (how far it is built, where its expired buckets end, and
   its layout), exported at the same point: the buckets are those of the events in the snapshot, including the buckets
-  of events retention had already deleted (rollups are meant to outlast the events). See
-  [Rollups](#rollups) for how they're restored.
+  of events retention had already deleted (rollups are meant to outlast the events). Their [sealed buckets'
+  files](/features/rollups#in-the-embedded-store) (`segments/rollups`) are copied like segment files, from manifest
+  format 4 on. See [Rollups](#rollups) for how they're restored.
 - **How far retention may have deleted events** when it was taken (the server's record of it, which rollups never
   build late events in again before, and the retention policy then), read once the tables are exported, in the
   manifest.
@@ -38,8 +39,9 @@ state, and configuration.
 
 Snapshots taken before they held rollups (manifest format 1) still restore: their rollups are built again from the
 restored events, as then. Those taken before they held how far retention may have deleted events (format 2) still
-restore too, with the limit that came with them (see [Rollups](#rollups)). A snapshot taken by a newer TellTail (a
-newer manifest format) is refused, naming the version that took it, rather than restored without what it holds:
+restore too, with the limit that came with them (see [Rollups](#rollups)), and so do those taken before rollups had
+sealed buckets (format 3): every bucket in them is hot, and the restored server seals the old ones out. A snapshot
+taken by a newer TellTail (a newer manifest format) is refused, naming the version that took it, rather than restored without what it holds:
 restore it with that version or newer.
 
 ## How a snapshot is consistent

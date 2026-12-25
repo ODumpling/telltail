@@ -258,7 +258,8 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// Disk usage: exact hot row counts and the segment catalogs (events, spans, metric data points and profile samples) from one snapshot (a concurrent seal
-    /// can't count rows twice or not at all), plus the current size of the hot database files and of the segments' sidecar files.
+    /// can't count rows twice or not at all), plus the current size of the hot database files and of the segments' sidecar files,
+    /// and the rollup segment files' bytes.
     /// </summary>
     public Task<StorageUsage> GetUsageAsync(CancellationToken cancellationToken = default) =>
         RetryScanRaceAsync(() => GetUsageOnceAsync(cancellationToken), cancellationToken);
@@ -290,6 +291,13 @@ public sealed partial class DuckDbEventStore
             hotFreeBytes = Convert.ToInt64(await size.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
         }
 
+        long rollupBytes;
+        await using (var rollups = connection.CreateCommand())
+        {
+            rollups.CommandText = "SELECT coalesce(sum(bytes), 0)::BIGINT FROM rollup_segments";
+            rollupBytes = Convert.ToInt64(await rollups.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+        }
+
         var segments = await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken);
         var spanSegments = await ReadSegmentsAsync(connection, SpanSignal, id: null, cancellationToken);
         var metricSegments = await ReadSegmentsAsync(connection, MetricSignal, id: null, cancellationToken);
@@ -308,6 +316,7 @@ public sealed partial class DuckDbEventStore
             SpanSidecarBytes = SidecarFileBytes(spanSegments),
             MetricSidecarBytes = SidecarFileBytes(metricSegments),
             ProfileSidecarBytes = SidecarFileBytes(profileSegments),
+            RollupSegmentBytes = rollupBytes,
         };
     }
 

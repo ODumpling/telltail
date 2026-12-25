@@ -99,10 +99,21 @@ export type AuthState = {
 }
 
 /**
- * The console's sign-in: `user`, the super-admin signed in; `baseDomain`, which tenants' host names end with;
- * `noSuperAdmins`, nobody can sign in yet (the first one is added on the server).
+ * The console's sign-in: `user`, the super-admin signed in (`external`: with single sign-on, so without a password or
+ * access tokens); `baseDomain`, which tenants' host names end with; `noSuperAdmins`, nobody can sign in yet (the first
+ * one is added on the server); `sso`, the console's own single sign-on, when it is set up.
  */
-export type ConsoleState = { user: { userName: string } | null; baseDomain: string; noSuperAdmins: boolean }
+export type ConsoleState = {
+  user: { userName: string; external?: boolean } | null
+  baseDomain: string
+  noSuperAdmins: boolean
+  sso?: { displayName: string; loginUrl: string } | null
+}
+
+/** Starts the console's single sign-on (a full-page navigation); comes back to `returnUrl`, one of its pages. */
+export function consoleSsoHref(sso: { loginUrl: string }, returnUrl: string): string {
+  return `${sso.loginUrl}?returnUrl=${encodeURIComponent(returnUrl)}`
+}
 
 /** Starts single sign-on (a full-page navigation); comes back to `redirect` (a same-app path) once signed in. */
 export function oidcLoginHref(redirect?: string): string {
@@ -1641,7 +1652,8 @@ export type SpanStorage = {
 
 /**
  * `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events, spans, metrics and profiles.
- * `sidecarBytes`: the event segments' token filters, beside `segmentBytes`.
+ * `sidecarBytes`: the event segments' token filters, beside `segmentBytes`. `rollupBytes`: embedded rollup segment files
+ * (rollup buckets sealed out of the hot database), in `totalBytes`; 0 on ClickHouse.
  */
 export type StorageUsage = {
   totalRows: number
@@ -1652,6 +1664,7 @@ export type StorageUsage = {
   segmentRows: number
   segmentBytes: number
   sidecarBytes: number
+  rollupBytes: number
   /** Newest data first. */
   segments: Segment[]
   spans: SpanStorage
@@ -2858,7 +2871,8 @@ export type RollupInput = {
  * Counts, sums, minimums and maximums of a `select` query per bucket of `interval`, which long-range queries read.
  * `status`: `pending` (not started), `building` (catching up), `ready`, `failing` (the last pass couldn't build it;
  * `error` says why, and each pass tries again), or `error` (`error` says why its query no longer parses); `builtTo`:
- * every bucket before it is built.
+ * every bucket before it is built; `rows` and `bytes`: what its buckets take (`null` until it starts); `large`: past 1 GiB or
+ * 100,000,000 rows, worth a second look at its group-by keys, interval and retention.
  */
 export type Rollup = {
   id: number
@@ -2874,6 +2888,9 @@ export type Rollup = {
   managed: boolean
   createdAt: string
   updatedAt: string
+  rows: number | null
+  bytes: number | null
+  large: boolean
 }
 
 export const rollupsQuery = queryOptions({
@@ -3678,7 +3695,8 @@ export async function consoleLogout(): Promise<void> {
   await send('DELETE', '/api/console/session')
 }
 
-export type SuperAdmin = { id: number; userName: string; createdAt: string }
+/** `external`: made by single sign-on, which signs them in; they have no password. */
+export type SuperAdmin = { id: number; userName: string; createdAt: string; external?: boolean }
 
 export const superAdminsQuery = queryOptions({
   queryKey: ['console', 'super-admins'],

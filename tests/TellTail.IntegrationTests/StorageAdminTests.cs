@@ -85,6 +85,32 @@ public sealed class StorageAdminTests : IDisposable
         Assert.Equal(storage.HotBytes + storage.Profiles.TotalBytes, storage.TotalBytes);
     }
 
+    // #356: rollup buckets sealed out of the hot database count as rollup bytes, in the store's total.
+    [Fact]
+    public async Task Counts_rollup_segment_files()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var client = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        Assert.Equal(0, (await Get(client)).RollupBytes);
+
+        var shape = TellTail.Query.Rollups.RollupShape.Parse("select count(*) group by @Service", TimeSpan.FromHours(1));
+        var key = Guid.NewGuid();
+        var start = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        await store.StartRollupAsync(key, shape.Signature, start, cancellationToken: Ct);
+        var states = string.Join(", ", Enumerable.Repeat("1.0", shape.States.Count));
+        await store.RunSqlForBenchmarksAsync(
+            $"INSERT INTO rollup_rows SELECT '{key:D}'::UUID, '2025-01-01 00:00:00+00'::TIMESTAMPTZ + to_hours(h), ['api'], []::DOUBLE[], [{states}] FROM range(72) t(h)", Ct);
+        await store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct);
+
+        var files = await store.ListRollupSegmentsAsync(key, Ct);
+        Assert.NotEmpty(files);
+        var storage = await Get(client);
+        Assert.Equal(files.Sum(f => f.Bytes), storage.RollupBytes);
+        Assert.Equal(FileBytes(DuckDbEventStore.RollupSegmentsFolder, ".parquet"), storage.RollupBytes);
+        Assert.Equal(storage.HotBytes + storage.RollupBytes, storage.TotalBytes);
+    }
+
     // #312: profile segments written in row groups cut below the default are counted with their bytes (part of the segments'),
     // and each lists its row group size; one not cut lists none. A viewer sees them too.
     [Fact]

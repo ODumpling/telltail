@@ -172,24 +172,57 @@ such times reads the one that counted the most events ([Which queries read a rol
 
 ## Storage
 
-The buckets are kept with the events, in the event store: in the embedded store's database (tables `rollup_rows` and
-`rollup_state`), or in ClickHouse (the same tables, `ReplacingMergeTree`, and `rollup_floors` for where expired buckets end). The
-definitions are metadata, in [metadata backups](/operations/backup); the buckets are kept under each definition's data
+The buckets are kept with the events, in the event store: in the embedded store ([below](#in-the-embedded-store)), or
+in ClickHouse (tables `rollup_rows` and `rollup_state`, `ReplacingMergeTree`, and `rollup_floors` for where expired
+buckets end). The definitions are metadata, in [metadata backups](/operations/backup); the buckets are kept under each definition's data
 key, which changes whenever the rollup is built again (a new query or interval, or **Rebuild**).
 
 - [Event data snapshots](/operations/snapshots#rollups) (embedded store) hold the buckets and each rollup's progress
-  (how far it is built, where its expired buckets end, and its layout), exported with the events at one point in time.
-  Restored, they wait for the definitions with their data keys: the server's own, or those a metadata backup restored
+  (how far it is built, where its expired buckets end, and its layout), exported with the events at one point in time
+  (sealed buckets' files are copied as segment files are: manifest format 4, which a server that predates it refuses as
+  newer). Restored, they wait for the definitions with their data keys: the server's own, or those a metadata backup restored
   afterwards brings (the restore keeps their data keys). Such a rollup is built on from where the snapshot left it, so
   buckets of events retention had deleted before the snapshot still answer (the snapshot carries how far retention may
   have deleted events, so late events aren't built in there either); one changed since (another data key, or a
   layout this version stores differently) is built again from the events. Buckets no definition claims within 30 days
   of the restore are deleted. A snapshot taken before snapshots held rollups restores without them: they're built again
   from the events (buckets of events retention had deleted are gone).
-- An [event migration](/operations/migration#rollups) to ClickHouse copies them at the cut-over, with each rollup's
-  progress (how far it is built, where its expired buckets end, its layout, and whether it waits for a metadata restore
-  after a snapshot restore), so on ClickHouse each is built on from where it was: buckets of events retention had deleted
+- An [event migration](/operations/migration#rollups) to ClickHouse copies them at the cut-over (hot and sealed alike), with each
+  rollup's progress (how far it is built, where its expired buckets end, its layout, and whether it waits for a metadata
+  restore after a snapshot restore), so on ClickHouse each is built on from where it was: buckets of events retention had deleted
   still answer, and late events noted and not yet built in are built in there. ClickHouse's own backups hold the tables.
+
+### In the embedded store
+
+A rollup's recent buckets are rows of the hot database (`hot.duckdb`, table `rollup_rows`, with each rollup's progress in
+`rollup_state`); its older ones are sealed out of it into Parquet files, so a rollup kept for years at a short interval
+doesn't grow the hot database (or slow its checkpoints and backups):
+
+- Every `Storage:Seal:Interval` (15 minutes by default), each whole UTC day of a rollup's buckets that ended at least 7
+  days ago, and before how far it is built, goes to a file of its own: `segments/rollups/<data key>/seg-<id>.parquet`
+  (zstd, cataloged in `rollup_segments`), at most 64 files a pass. A rollup's files of one UTC month are then merged while
+  they hold at most 1,000,000 rows together. The hot database is checkpointed after, so the room the rows took is free
+  for new rows (the file doesn't shrink: see [Storage usage](/operations/storage-usage)). A day that fails to seal is
+  logged and tried again an hour later, after the rollup's other days (so its good days still go); a rollup whose days
+  keep failing waits an hour as a whole, as do a rollup's files that fail to merge. The other rollups go on.
+- A query reads the hot rows and the files its range overlaps, in one snapshot: a result is the same wherever the
+  buckets are.
+- Late events replace a range as before: the files the range overlaps are loaded back into the hot database first (and
+  sealed again once the day is old enough, a day after at the earliest). **Rebuild** builds the rollup under a new data
+  key, all hot until its old days are sealed; the old key's files are deleted with the old key.
+- Retention deletes the files wholly before a rollup's **Keep for**; one that straddles it stays until it is wholly before
+  it (queries never read its expired buckets). Deleting a rollup, or building it again, deletes its files.
+- The files stay on local disk: [tiered storage](/operations/tiered-storage) archives event segments only.
+- Rollups built before this version have every bucket hot; the seal passes move the old ones out, a pass at a time.
+  Going back to an older version once some were sealed isn't supported: it opens the data folder but doesn't read the
+  files, so queries over those buckets would miss them. Restore an [event data snapshot](/operations/snapshots) taken
+  before the upgrade instead, or **Rebuild** each rollup there, and again once upgraded (late events the older version
+  built into sealed days would otherwise be counted twice; the files of rollups it deleted or rebuilt are deleted by the
+  next seal pass).
+
+The Rollups page shows each rollup's size: its rows, and about how many bytes they take (on the embedded store, its files
+plus its hot rows at the same bytes a row; on ClickHouse, its share of the table by rows). Past 1 GiB or 100,000,000 rows
+it warns: fewer group-by keys, a longer interval or a shorter **Keep for** would make it smaller.
 
 ## Settings
 
