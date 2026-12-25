@@ -815,7 +815,7 @@ internal sealed class SamlReplayGuard(MetadataDbContext db, TimeProvider time, I
 {
     /// <summary>
     /// Records <paramref name="id"/> of <paramref name="kind"/> from <paramref name="issuer"/>, with an assertion's
-    /// <paramref name="groups"/> for <see cref="GroupsAsync"/>; false when it was used already (or couldn't be recorded).
+    /// <paramref name="groups"/> for <see cref="TakeGroupsAsync"/>; false when it was used already (or couldn't be recorded).
     /// </summary>
     public async Task<bool> TryUseAsync(
         string kind, string issuer, string id, DateTimeOffset expiresAt, CancellationToken cancellationToken, IReadOnlyList<string>? groups = null)

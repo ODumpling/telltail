@@ -504,7 +504,14 @@ public static class SamlAuthentication
                 }
             }
 
-            if (identity.GroupsOmitted)
+            if (identity.GroupsOmitted && identity.AssertionId is null)
+            {
+                // Every ticket this version makes names its assertion: this one is an older node's, in a rolling upgrade.
+                logger.LogInformation(
+                    "SAML sign-in of {UserName} through a ticket an older TellTail node made (a rolling upgrade): the user's groups stay as recorded before",
+                    user.UserName);
+            }
+            else if (identity.GroupsOmitted)
             {
                 logger.LogWarning(
                     "SAML sign-in of {UserName}: the identity provider left {Attribute} out of the assertion (too many groups) and points elsewhere for them;"
