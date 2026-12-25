@@ -202,8 +202,9 @@ doesn't grow the hot database (or slow its checkpoints and backups):
   days ago, and before how far it is built, goes to a file of its own: `segments/rollups/<data key>/seg-<id>.parquet`
   (zstd, cataloged in `rollup_segments`), at most 64 files a pass. A rollup's files of one UTC month are then merged while
   they hold at most 1,000,000 rows together. The hot database is checkpointed after, so the room the rows took is free
-  for new rows (the file doesn't shrink: see [Storage usage](/operations/storage-usage)). A day that fails to seal, or a
-  rollup's files that fail to merge, are logged and tried again an hour later; the other rollups go on.
+  for new rows (the file doesn't shrink: see [Storage usage](/operations/storage-usage)). A day that fails to seal is
+  logged and tried again an hour later (a rollup whose days keep failing, all of them), as are a rollup's files that fail
+  to merge; the other rollups go on.
 - A query reads the hot rows and the files its range overlaps, in one snapshot: a result is the same wherever the
   buckets are.
 - Late events replace a range as before: the files the range overlaps are loaded back into the hot database first (and

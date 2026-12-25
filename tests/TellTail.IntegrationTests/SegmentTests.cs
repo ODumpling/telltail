@@ -476,6 +476,35 @@ public sealed class SegmentSealerTests : IDisposable
         Assert.Equal((0L, 0L), (sealedStore.ProfileHotRowCount, sealedStore.ProfileHotStackBytes));
     }
 
+    // #356: the sealer seals old rollup days a Storage:Seal:Interval after start, at once again while a pass leaves more
+    // (more days than a pass takes), and merges them; it stops cleanly.
+    [Fact]
+    public async Task Old_rollup_days_are_sealed_a_pass_after_another_until_none_are_left()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath, new Dictionary<string, string> { ["Storage:Seal:Interval"] = "00:00:01" });
+        var store = Store(server);
+        var shape = TellTail.Query.Rollups.RollupShape.Parse("select count(*) group by @Service", TimeSpan.FromHours(1));
+        var key = Guid.NewGuid();
+        var start = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var days = DuckDbEventStore.RollupFilesPerPass + 6;
+        await store.StartRollupAsync(key, shape.Signature, start, cancellationToken: Ct);
+        var states = string.Join(", ", Enumerable.Repeat("1.0", shape.States.Count));
+        await store.RunSqlForBenchmarksAsync(
+            $"INSERT INTO rollup_rows SELECT '{key:D}'::UUID, '2025-01-01 00:00:00+00'::TIMESTAMPTZ + to_hours(h), ['api'], []::DOUBLE[], [{states}] FROM range({days * 24}) t(h)", Ct);
+        await store.RunSqlForBenchmarksAsync($"UPDATE rollup_state SET watermark = '2025-06-01 00:00:00+00'::TIMESTAMPTZ WHERE key = '{key:D}'::UUID", Ct);
+
+        // January, February and the days of March: a file each once merged.
+        IReadOnlyList<RollupSegment> files = [];
+        for (var i = 0; i < 300 && !(files.Count == 3 && files.Sum(f => f.Rows) == days * 24L); i++)
+        {
+            await Task.Delay(100, Ct);
+            files = await store.ListRollupSegmentsAsync(key, Ct);
+        }
+
+        Assert.Equal(days * 24L, files.Sum(f => f.Rows));
+        Assert.Equal([1, 2, 3], files.Select(f => f.From.UtcDateTime.Month));
+    }
+
     private static DuckDbEventStore Store(TellTailFactory server) => server.Services.GetRequiredService<DuckDbEventStore>();
 
     private static async Task WaitForSegment(TellTailFactory server)

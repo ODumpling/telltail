@@ -75,6 +75,11 @@ public sealed partial class DuckDbEventStore
     private readonly ConcurrentDictionary<(Guid Key, DateTimeOffset Day), DateTimeOffset> _rollupSealFailed = new();
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _rollupMergeFailed = new();
 
+    // Keys whose second day failed to seal within RollupRetryFailedAfter of another (the trouble isn't one day's: a full disk,
+    // the key's folder unwritable): none of their days are tried until RollupRetryFailedAfter later. One failed day alone
+    // doesn't hold the key's other days back (they'd fail behind it every hour when only it is bad).
+    private readonly ConcurrentDictionary<Guid, DateTimeOffset> _rollupKeyFailed = new();
+
     /// <summary>
     /// Seals old rollup buckets out of the hot database: per rollup, each whole UTC day with hot rows that ends at or
     /// before both its watermark and <paramref name="now"/> − <see cref="RollupSealAge"/> (and wasn't unsealed in the last
@@ -128,7 +133,13 @@ public sealed partial class DuckDbEventStore
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     failedKeys.Add(key);
-                    _rollupSealFailed[(key, day)] = RollupClock();
+                    var failedAt = RollupClock();
+                    if (_rollupSealFailed.Any(f => f.Key.Key == key && f.Key.Day != day && f.Value > failedAt - RollupRetryFailedAfter))
+                    {
+                        _rollupKeyFailed[key] = failedAt;
+                    }
+
+                    _rollupSealFailed[(key, day)] = failedAt;
                     failures.Add(new InvalidOperationException(string.Create(CultureInfo.InvariantCulture, $"Rollup {key}'s day {day:yyyy-MM-dd} couldn't be sealed: {ex.Message}"), ex));
                 }
             }
@@ -200,7 +211,8 @@ public sealed partial class DuckDbEventStore
                 continue;
             }
 
-            if (_rollupSealFailed.TryGetValue((key, start), out var failed) && failed > wallClock - RollupRetryFailedAfter)
+            if ((_rollupSealFailed.TryGetValue((key, start), out var failed) && failed > wallClock - RollupRetryFailedAfter)
+                || (_rollupKeyFailed.TryGetValue(key, out var keyFailed) && keyFailed > wallClock - RollupRetryFailedAfter))
             {
                 continue;
             }
@@ -217,6 +229,11 @@ public sealed partial class DuckDbEventStore
         foreach (var entry in _rollupSealFailed.Where(e => e.Value <= wallClock - RollupRetryFailedAfter))
         {
             _rollupSealFailed.TryRemove(entry);
+        }
+
+        foreach (var entry in _rollupKeyFailed.Where(e => e.Value <= wallClock - RollupRetryFailedAfter))
+        {
+            _rollupKeyFailed.TryRemove(entry);
         }
 
         return days;

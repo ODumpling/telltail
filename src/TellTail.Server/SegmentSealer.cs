@@ -38,16 +38,22 @@ public sealed partial class SegmentSealer(
 
         // On a loop of its own: a pass waits for any rollup write running, which event seals never wait for.
         var rollups = SealRollupsLoopAsync(interval, stoppingToken);
-        using var timer = new PeriodicTimer(period, time);
-        while (await timer.WaitForNextTickAsync(stoppingToken))
+        try
         {
-            foreach (var target in targets)
+            using var timer = new PeriodicTimer(period, time);
+            while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                await TickAsync(target, interval, maxRows, stoppingToken);
+                foreach (var target in targets)
+                {
+                    await TickAsync(target, interval, maxRows, stoppingToken);
+                }
             }
         }
-
-        await rollups;
+        finally
+        {
+            // Stopping (the timer throws): a rollup pass running ends before the store it uses is disposed.
+            await rollups;
+        }
     }
 
     private async Task SealRollupsLoopAsync(TimeSpan interval, CancellationToken stoppingToken)
@@ -59,8 +65,9 @@ public sealed partial class SegmentSealer(
                 await Task.Delay(wait, time, stoppingToken);
             }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
         {
+            // Stopping: a pass the stop cut short fails however the store reports it; the next start goes on.
         }
     }
 

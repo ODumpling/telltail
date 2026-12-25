@@ -303,6 +303,27 @@ public sealed class RollupSegmentTests : IDisposable
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
     }
 
+    // A second day of a key failing within RollupRetryFailedAfter of another (not one bad day: a full disk, say) holds all
+    // of the key's days back for RollupRetryFailedAfter, so passes don't fail a day further on every time.
+    [Fact]
+    public async Task A_key_whose_days_keep_failing_waits_as_a_whole()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var key = await HotRowsAsync(store, new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero), days: 5);
+        await store.RunSqlForBenchmarksAsync(
+            $"UPDATE rollup_rows SET texts = ['api', 'extra'] WHERE key = '{key:D}'::UUID AND bucket IN ('2025-01-01 05:00:00+00'::TIMESTAMPTZ, '2025-01-02 05:00:00+00'::TIMESTAMPTZ)", Ct);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
+        var waiting = await store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct);
+        Assert.Equal((0, false), (waiting.Sealed, waiting.More));
+        Assert.Empty(await store.ListRollupSegmentsAsync(key, Ct));
+
+        // An hour on, its good days are sealed again (behind the first bad one, which fails first).
+        store.RollupClock = () => DateTimeOffset.UtcNow + DuckDbEventStore.RollupRetryFailedAfter;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, RollupSealing.All, Ct));
+    }
+
     // Files of one rollup that fail to merge (a catalog row's count is off) don't stop the other rollups' merges or the
     // pass's checkpoint; the pass fails with the error, and that rollup's merges wait RollupRetryFailedAfter.
     [Fact]
