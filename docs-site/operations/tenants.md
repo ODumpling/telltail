@@ -27,7 +27,7 @@ Each tenant runs as a whole TellTail inside the server process, with its own sto
 - A tenant that isn't up (the server is starting; its database is gone; its settings are wrong) answers `503`, which agents take as "try again". One that fails is started again after 5 seconds, then ever longer, up to 5 minutes. The others go on.
 - API keys are always required in a tenant, also with `Ingest:RequireApiKey=false`.
 
-What tenants share is the machine: CPU, disk, network and the process itself. One that ingests or queries heavily can slow the others down. `Query:*` limits, `Storage:MaxBytes` and the memory limits [below](#limits) hold it in bounds; customers that must not feel each other at all need servers of their own.
+What tenants share is the machine: CPU, disk, network and the process itself, and in scaled mode the ClickHouse, PostgreSQL and Redis servers. One that ingests or queries heavily can slow the others down. The [limits](#limits) below hold each in bounds: its queries at once, its ingest rate, its ClickHouse query settings, its storage and memory. They bound a tenant, they don't isolate it: the embedded store's threads are a share of the same cores, and customers that must not feel each other at all need servers of their own.
 
 ## Turn it on
 
@@ -144,6 +144,20 @@ Tenants__Settings__acme__Storage__MaxBytes=1099511627776
 | Memory of an embedded store | `Tenants:MemoryBytes` (1 GiB) for each tenant; the default tenant's takes 40% of the machine's memory unless `Storage:MemoryBytes` says otherwise (80% without tenants). A tenant given its own `Storage:MemoryBytes` isn't counted in what fits |
 | Threads of an embedded store | A quarter of the cores for each tenant, 1 to 4; `Storage:Threads` |
 | Storage | `Storage:MaxBytes`, for each tenant or one: past it, ingest is refused (`507`; gRPC `RESOURCE_EXHAUSTED`) until retention makes room. Syslog and GELF messages are dropped and counted; Kafka and object storage inputs wait |
+| Queries at once | `Query:MaxConcurrent`: more wait for a turn within `Query:Timeout`, then get `503` (`busy`). Live tail, alerts, reports and rollups aren't counted |
+| Ingest rate | `Ingest:MaxRecordsPerSecond` and `Ingest:MaxBytesPerSecond`: past either, ingest gets `429` with `Retry-After` (gRPC `UNAVAILABLE`); listeners and inputs wait ([details](/ingest/#delivery-and-back-pressure)) |
+| ClickHouse queries | `Storage:ClickHouse:QuerySettings:<setting>`, sent with each of the tenant's reads: `max_threads`, `priority`, `max_execution_time`, `max_memory_usage`, `workload`, or a settings `profile` made on the server. A setting ClickHouse refuses fails that tenant, and the console shows ClickHouse's message. Quotas aren't settings: put them on a ClickHouse user, one for each tenant with [database users](#database-users) (`CREATE QUOTA … TO telltail_<name>_<id>`); without them every tenant shares the server's user, and its quota |
+
+All of them are off by default, and settable for every tenant (`Tenants:Defaults`) or one (`Tenants:Settings:<tenant>`). They are per node: in scaled mode a tenant on three nodes may take three times its rate and queries.
+
+```sh
+# Every tenant: 4 queries at once, 20,000 records and 20 MB a second, ClickHouse reads on 4 threads and at most 4 GB each.
+Tenants__Defaults__Query__MaxConcurrent=4
+Tenants__Defaults__Ingest__MaxRecordsPerSecond=20000
+Tenants__Defaults__Ingest__MaxBytesPerSecond=20000000
+Tenants__Defaults__Storage__ClickHouse__QuerySettings__max_threads=4
+Tenants__Defaults__Storage__ClickHouse__QuerySettings__max_memory_usage=4000000000
+```
 
 An idle tenant costs roughly the memory of its caches and connections, not its limit. Count connections in scaled mode: each tenant holds up to 10 to PostgreSQL on each node, and one more for its leader election.
 
@@ -173,8 +187,8 @@ What the server's users need:
 - **A new secret** gives every tenant new passwords. Stop all nodes, change it on each, start them: they set the passwords again as the tenants start. Nodes with different secrets keep setting each other's passwords back.
 - **Turn it on or off on all nodes in the same restart.** Turned off again, tenants go back to the server's credentials, which still have every right through the memberships; their users stay until the tenant is deleted. Deleting a tenant drops its users, also with the setting off.
 - **Another server's user** (new credentials for the server) isn't a member of the tenants' roles, so it can't open their databases, even with the setting off. Give it each one first, as the old user or a superuser: `GRANT telltail_<name>_<id> TO <it> WITH ADMIN OPTION` (PostgreSQL 16 and later: `WITH ADMIN TRUE, INHERIT TRUE, SET TRUE`). Before dropping the old one, take away the default privileges it set up in each tenant's database, or `DROP ROLE` refuses: there, as the old user, `ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM telltail_<name>_<id>`, and the same `ON SEQUENCES`.
-- **Settings of the server's user** (a ClickHouse settings profile or quota, PostgreSQL's `ALTER ROLE … SET`, such as `statement_timeout`) aren't the tenants' users': give them theirs, or set limits on the server instead.
-- **ClickHouse with `access_control_improvements.users_without_row_policies_can_read_rows` off** (as older configurations have it), a row policy on a table hides its rows from every user without one, so a policy on `system.processes` would hide the server's own queries from it. There the tenants' users get neither the policy nor `system.processes`, and a cancelled query of a tenant's runs to its end on ClickHouse: keep `max_execution_time` in their settings profile. The server finds out as it starts tenants (and keeps the answer a few minutes), and then takes `system.processes` and its policy from every tenant's user. So after turning the setting off, restart every TellTail node too (a node that still takes it for on may leave a tenant's policy behind, hiding the queries from everyone else until a tenant next starts), or do it yourself for each `telltail_<name>_<id>`: `REVOKE SELECT ON system.processes FROM …`, then `DROP ROW POLICY … ON system.processes`.
+- **Settings of the server's user** (a ClickHouse settings profile or quota, PostgreSQL's `ALTER ROLE … SET`, such as `statement_timeout`) aren't the tenants' users': give them theirs, or set limits on the server instead. For ClickHouse reads, `Storage:ClickHouse:QuerySettings` ([limits](#limits)) sends settings, a `profile` among them, without either.
+- **ClickHouse with `access_control_improvements.users_without_row_policies_can_read_rows` off** (as older configurations have it), a row policy on a table hides its rows from every user without one, so a policy on `system.processes` would hide the server's own queries from it. There the tenants' users get neither the policy nor `system.processes`, and a cancelled query of a tenant's runs to its end on ClickHouse: keep `max_execution_time` in their settings profile or in `Storage:ClickHouse:QuerySettings` ([limits](#limits)). The server finds out as it starts tenants (and keeps the answer a few minutes), and then takes `system.processes` and its policy from every tenant's user. So after turning the setting off, restart every TellTail node too (a node that still takes it for on may leave a tenant's policy behind, hiding the queries from everyone else until a tenant next starts), or do it yourself for each `telltail_<name>_<id>`: `REVOKE SELECT ON system.processes FROM …`, then `DROP ROW POLICY … ON system.processes`.
 - **ClickHouse with replicas**: users are made without `ON CLUSTER`. Keep them in replicated access storage (`user_directories` → `replicated`), or they exist only on the replica the server's connection reached.
 - **Connection pools** (PgBouncer and the like) and `pg_hba.conf` must let the tenants' users in: an `auth_query` pool finds them by itself, a `userlist.txt` needs each.
 

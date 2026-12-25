@@ -15,6 +15,7 @@ public sealed class IngestMetrics
     private readonly Counter<long> _committed;
     private readonly Counter<long> _failed;
     private readonly Counter<long> _rejected;
+    private readonly Counter<long> _throttled;
     private readonly Counter<long> _tooManyRecords;
     private readonly Counter<long> _tooLargeToParse;
     private readonly Histogram<long> _batchSize;
@@ -36,6 +37,9 @@ public sealed class IngestMetrics
         _committed = _meter.CreateCounter<long>("telltail.ingest.records.committed", "{record}", "Records (events or spans) durably stored.");
         _failed = _meter.CreateCounter<long>("telltail.ingest.records.failed", "{record}", "Records whose batch failed to store.");
         _rejected = _meter.CreateCounter<long>("telltail.ingest.requests.rejected", "{request}", "Requests refused because the queue was full.");
+        _throttled = _meter.CreateCounter<long>(
+            "telltail.ingest.requests.throttled", "{request}",
+            "HTTP and gRPC ingest requests refused (429, gRPC UNAVAILABLE) by Ingest:MaxRecordsPerSecond (limit=records) or Ingest:MaxBytesPerSecond (limit=bytes).");
         _tooManyRecords = _meter.CreateCounter<long>(
             "telltail.ingest.requests.too_many_records", "{request}", "Requests refused (413, gRPC RESOURCE_EXHAUSTED) for more records than the ingest queue holds.");
         _tooLargeToParse = _meter.CreateCounter<long>(
@@ -171,6 +175,12 @@ public sealed class IngestMetrics
     internal void Failed(string signal, int records) => _failed.Add(records, new KeyValuePair<string, object?>("signal", signal));
 
     internal void Rejected() => _rejected.Add(1);
+
+    /// <param name="limit">
+    /// <c>records</c> (<see cref="IngestOptions.MaxRecordsPerSecond"/>) or <c>bytes</c> (<see cref="IngestOptions.MaxBytesPerSecond"/>),
+    /// recorded as the <c>limit</c> tag.
+    /// </param>
+    internal void Throttled(string limit) => _throttled.Add(1, new KeyValuePair<string, object?>("limit", limit));
 
     internal void TooManyRecords() => _tooManyRecords.Add(1);
 

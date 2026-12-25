@@ -25,6 +25,14 @@ public sealed class QueryLimitOptions
     /// </summary>
     public int MaxRows { get; set; } = EventAggregation.MaxLimit;
 
+    /// <summary>
+    /// Most queries the read endpoints (and the changes that read events first: a pin, an error group's status, an alert
+    /// preview) run at once on this node; 0 (default) for no limit. One more waits for a turn, and
+    /// the wait counts against <see cref="Timeout"/>: one not let in by then is refused (503, code <c>busy</c>). An export
+    /// holds its turn until it is sent. Live tail, alerts, reports and rollups don't take turns.
+    /// </summary>
+    public int MaxConcurrent { get; set; }
+
     /// <summary>"7 days", "30 seconds", "250 ms": the largest whole unit, for messages.</summary>
     public static string Describe(TimeSpan span) => span switch
     {
