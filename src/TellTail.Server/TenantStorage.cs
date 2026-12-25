@@ -492,10 +492,10 @@ internal sealed partial class TenantStorage
     // made by a run that was cut off, taken up again. Each returns whether it was there already, as this tenant's.
 
     /// <summary>
-    /// The tenant's stores opened as the server's own user, whatever <see cref="TenantDatabaseUserOptions.Enabled"/> says: what
-    /// moves its data in (MigrateCommand) needs more than its user may (the copy's checks read <c>system.processes</c>), and
-    /// what that makes is handed to its user when it starts (<see cref="EnsureUsersAsync"/>), as for a tenant made before
-    /// the setting was on.
+    /// The tenant's stores opened as the server's own user, whatever <see cref="TenantDatabaseUserOptions.Enabled"/> says, for
+    /// moving its data in (MigrateCommand): its user may not be there yet (it is made when the tenant starts, which it can't
+    /// before the move), and the copy's checks read columns of <c>system.processes</c> it may not. What the copy makes is
+    /// handed to its user afterwards (<see cref="EnsureUsersAsync"/>), as for a tenant made before the setting was on.
     /// </summary>
     public TenantStores AsServer(Tenant tenant) => new(
         tenant,

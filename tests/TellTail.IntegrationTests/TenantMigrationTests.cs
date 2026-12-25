@@ -140,19 +140,42 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         after["Tenants:DatabaseUsers:Secret"] = "the tenants' database users' secret, for the moves' tests";
         Assert.Equal(0, (await Migrate(after, "registry", "--to", "postgres")).ExitCode);
 
-        // Copied in as the server's user; handed to its own users when it starts.
+        // Copied in as the server's user, then handed to its own users once it is all moved, before it starts.
         foreach (var (what, to) in new[] { ("events", "clickhouse"), ("metadata", "postgres") })
         {
             var (exitCode, output) = await Migrate(after, what, "--to", to, "--tenant", "acme");
-            Assert.True(exitCode == 0, output);
+            Assert.True(exitCode == 0 && !output.Contains("database users couldn't be made", StringComparison.Ordinal), output);
+        }
+
+        var storage = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), _data);
+        var tenant = (await new TenantRegistry(storage, TimeProvider.System).FindAsync("acme", Ct))!;
+        Assert.False(File.Exists(EventMigrationState.PathIn(storage.Of(tenant).DataPath)));
+        await using (var postgres = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(after["Metadata:ConnectionString"]) { Database = tenant.DatabaseName, Pooling = false }.ConnectionString))
+        {
+            await postgres.OpenAsync(Ct);
+            await using var owners = new NpgsqlCommand(
+                """
+                SELECT (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()),
+                       (SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tableowner <> @user)
+                """, postgres);
+            owners.Parameters.AddWithValue("user", tenant.DatabaseName);
+            await using var reader = await owners.ExecuteReaderAsync(Ct);
+            Assert.True(await reader.ReadAsync(Ct));
+            Assert.Equal((tenant.DatabaseName, 0L), (reader.GetString(0), reader.GetInt64(1)));
         }
 
         await using var server = TellTailFactory.WithDataPath(_data, after);
         await server.SuperAdminAsync();
         await AssertServedAsync(server, "acme");
-        var stores = server.Services.GetRequiredService<TenantStorage>().Of((await server.Services.GetRequiredService<TenantRegistry>().FindAsync("acme", Ct))!);
-        Assert.Equal(stores.Tenant.DatabaseName, new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(stores.ClickHouse!).Username);
-        Assert.Equal(stores.Tenant.DatabaseName, new NpgsqlConnectionStringBuilder(stores.Postgres).Username);
+        var stores = server.Services.GetRequiredService<TenantStorage>().Of(tenant);
+        Assert.Equal(tenant.DatabaseName, new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(stores.ClickHouse!).Username);
+        Assert.Equal(tenant.DatabaseName, new NpgsqlConnectionStringBuilder(stores.Postgres).Username);
+
+        // And it writes there as them.
+        var admin = await server.SignInAsync("acme");
+        Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/signals", new { title = "after the move", filter = "@Level = 'Warning'" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(server.Tenant("acme"), await Tenancy.ApiKeyAsync(admin), "after the move"));
+        await Tenancy.EventuallyAsync(async () => (await Tenancy.MessagesAsync(admin)).Contains("after the move"), "the new event");
     }
 
     [Fact]

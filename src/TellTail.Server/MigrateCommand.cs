@@ -308,6 +308,21 @@ public static class MigrateCommand
             moved = null;
         }
 
+        // Where it can start now, its database users (Tenants:DatabaseUsers) take its new databases over now, not at its next
+        // start: one moved while disabled would leave them open to any user until then, and a right the server's user lacks
+        // is told to who can give it. Nodes starting it meanwhile take their turns (EnsureUsersAsync).
+        if (moved is not null && moved.StorageProvider == storage.StorageProvider && moved.MetadataProvider == storage.MetadataProvider)
+        {
+            try
+            {
+                await storage.EnsureUsersAsync(storage.Of(moved), CancellationToken.None);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                await error.WriteLineAsync($"  Its database users couldn't be made, and it doesn't start until they are: {e.GetBaseException().Message}");
+            }
+        }
+
         await output.WriteLineAsync(
             moved is null ? "  Moved."
             : storage.MoveCommands(moved) is [_, ..] rest ? $"  Moved. It starts once the rest of its data is moved too: {string.Join(", then ", rest)}."
@@ -482,6 +497,17 @@ public static class MigrateCommand
             if (await record() is { } failed)
             {
                 return failed;
+            }
+
+            // No longer read (a tenant names its store; its folder isn't the move's any more), and it holds the server's
+            // ClickHouse credentials, which a tenant's folder doesn't keep otherwise. Left by a crash here, it does no harm.
+            try
+            {
+                File.Delete(EventMigrationState.PathIn(stores.DataPath));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                await output.WriteLineAsync($"  {EventMigrationState.PathIn(stores.DataPath)} is no longer read: delete it, as it holds the server's ClickHouse credentials.");
             }
 
             await output.WriteLineAsync(
