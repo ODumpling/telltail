@@ -308,6 +308,33 @@ public abstract partial class StorageConformanceTests<TBackend>
         await Assert.ThrowsAsync<AccessDeniedException>(() => noPeers.GetServiceMapAsync(range, Ct));
     }
 
+    [Fact]
+    public async Task Scoped_service_map_measures_a_call_by_its_client_span_when_the_answer_is_hidden()
+    {
+        // web's GET /checkout (host a) over its client span naming peer.service api (host a), answered by api's failed span (host b).
+        var data = await Backend.DatasetAsync("access-service-map-calls", new[]
+        {
+            Span("f0000000000000000000000000000001", "00000000000000c0", T0.AddMinutes(1), 100, service: "web"),
+            Span("f0000000000000000000000000000001", "00000000000000c1", T0.AddMinutes(1), 80, parent: "00000000000000c0", name: "GET api", service: "web", kind: SpanKinds.Client)
+                with { Attributes = new Dictionary<string, JsonElement> { ["peer.service"] = JsonSerializer.SerializeToElement("api") } },
+            Span("f0000000000000000000000000000001", "00000000000000c2", T0.AddMinutes(1), 30, parent: "00000000000000c1", service: "api", status: SpanStatuses.Error, host: "b"),
+        });
+        var range = new ServiceMapQuery { From = T0, To = T0.AddHours(1) };
+        static string Map(ServiceMap map) =>
+            string.Join(", ", map.Nodes.Select(n => $"{n.Name} {n.Stats?.Requests}/{n.Stats?.Errors}"))
+            + " | " + string.Join(", ", map.Edges.Select(e => $"{e.Source}->{e.Target} {e.Stats.Requests}/{e.Stats.Errors} {e.Stats.P50Ns / 1e6:0}ms"));
+        Task<ServiceMap> MapAsync(string filter) =>
+            new ScopedTraceQuery(data.Traces, new FixedAccessScope(AccessScope.Of([new AccessRule(1, "Scope", filter, [])]))).GetServiceMapAsync(range, Ct);
+
+        // The api span answers the call: the edge is its numbers.
+        Assert.Equal("api 1/1, web 1/0 | web->api 1/1 30ms", Map(await data.Traces.GetServiceMapAsync(range, Ct)));
+        // Hidden, the call is to what the client span names, measured by it, as for a service that sends no spans.
+        Assert.Equal("api 1/0, web 1/0 | web->api 1/0 80ms", Map(await MapAsync("@Resource.host = 'a'")));
+        // Scopes on other columns the map reads (a policy reads only what events and spans both have).
+        Assert.Equal("api 1/1 | ", Map(await MapAsync("@Service = 'api'")));
+        Assert.Equal("api 1/0, web 1/0 | web->api 1/0 80ms", Map(await MapAsync("@SpanId != '00000000000000c2'")));
+    }
+
     // A trace with an api span over a db span (an error), and one of a db span alone.
     private Task<Dataset> AccessTracesAsync() => Backend.DatasetAsync("access-traces",
         new[] { Span(TraceA, "0000000000000001", T0, 400, service: "api"), Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, service: "db") },

@@ -105,9 +105,9 @@ public static class AccessControl
     /// <summary>
     /// Refuses (403) a request to an <see cref="DataAccess.Unfiltered"/> or <see cref="DataAccess.Unrestricted"/>
     /// endpoint the caller's scope can't be applied to, or to one made from an attribute the scope hides (its
-    /// <see cref="DataAccessMetadata.Sources"/>, <see cref="DataAccess.Scoped"/> ones too), before it runs; answers a read a scoped service refused
-    /// (<see cref="AccessDeniedException"/>) with a 403, and a query a read refused (<see cref="TqlException"/>: a hidden
-    /// attribute) with a 400 saying where. After authorization: the caller is known.
+    /// <see cref="DataAccessMetadata.Sources"/>, <see cref="DataAccess.Scoped"/> ones too), before it runs; answers a
+    /// read a scoped service refused (<see cref="AccessDeniedException"/>) with a 403, and a query a read refused
+    /// (<see cref="TqlException"/>: a hidden attribute) with a 400 saying where. After authorization: the caller is known.
     /// </summary>
     public static WebApplication UseAccessControl(this WebApplication app)
     {

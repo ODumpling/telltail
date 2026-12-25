@@ -575,15 +575,22 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
         const string Window = "/api/traces/service-map?from=2026-12-03T11:30:00Z&to=2026-12-03T12:30:00Z";
 
+        // Each node: its requests/errors.
         static string Nodes(JsonElement map) =>
-            string.Join(", ", map.GetProperty("nodes").EnumerateArray().Select(n => $"{n.GetProperty("name").GetString()} {n.GetProperty("stats").GetProperty("requests").GetInt64()}"));
+            string.Join(", ", map.GetProperty("nodes").EnumerateArray().Select(n =>
+                $"{n.GetProperty("name").GetString()} {n.GetProperty("stats").GetProperty("requests").GetInt64()}/{n.GetProperty("stats").GetProperty("errors").GetInt64()}"));
 
-        Assert.Equal("checkout 1", Nodes(await viewer.GetFromJsonAsync<JsonElement>(Window, Ct)));
+        Assert.Equal("checkout 1/1", Nodes(await _admin.GetFromJsonAsync<JsonElement>(Window, Ct)));
+        Assert.Equal("checkout 1/1", Nodes(await viewer.GetFromJsonAsync<JsonElement>(Window, Ct)));
+
+        // Only the client span: it is the entry (its failed parent isn't read), so checkout has a request without an error.
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "Orders", filter = "not has(`http.route`)", roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal("checkout 1/0", Nodes(await viewer.GetFromJsonAsync<JsonElement>(Window, Ct)));
 
         // A filter none of its spans match: an empty map, though the admin sees it.
         (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "Orders", filter = "`http.route` = '/other'", roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
         Assert.Equal("", Nodes(await viewer.GetFromJsonAsync<JsonElement>(Window, Ct)));
-        Assert.Equal("checkout 1", Nodes(await _admin.GetFromJsonAsync<JsonElement>(Window, Ct)));
+        Assert.Equal("checkout 1/1", Nodes(await _admin.GetFromJsonAsync<JsonElement>(Window, Ct)));
 
         // Hiding an attribute the map is named by refuses it, row filter or not.
         (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "Orders", filter = "`http.route` = '/orders/{id}'", hiddenAttributes = new[] { "`server.address`" }, roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
