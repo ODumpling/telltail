@@ -34,6 +34,7 @@ internal sealed partial class TenantStorage
     private const int AccessDenied = 497;
     private static readonly int[] BadCredentials = [192, 193, 516];
     private const int UnknownUser = 192;
+    private const int UnknownRole = 511;
 
     /// <summary>The system tables a tenant's ClickHouse store reads (ClickHouseEventStore): granted, should the server require it.</summary>
     internal static readonly string[] ClickHouseSystemTables = ["tables", "parts", "mutations", "settings", "server_settings"];
@@ -311,26 +312,34 @@ internal sealed partial class TenantStorage
             {
                 // Grants and policies made while it was on: all tenants' users' go, not only this one's, and the grants first, as
                 // without a policy on the table a grant shows every query. Only tenants' users: named as databases, with no
-                // more than the store's own policy.
-                foreach (var name in await ClickHouseNamesAsync(
-                    server, $"SELECT DISTINCT user_name FROM system.grants WHERE database = 'system' AND table = 'processes' AND match(user_name, '{TenantUserPattern}')", cancellationToken))
-                {
-                    try
-                    {
-                        await server.ExecuteNonQueryAsync($"REVOKE SELECT ON system.processes FROM {QuoteClickHouse(name)}", null, null, cancellationToken);
-                    }
-                    catch (ClickHouseServerException ex) when (ex.ErrorCode == UnknownUser)
-                    {
-                        // Its tenant was deleted meanwhile, on another node.
-                    }
-                }
-
+                // more than the store's own policy. The grants once more after: a node that still took the setting for on may
+                // have granted meanwhile, its policy dropped here (it checks for its policy after its grant, so one of the two
+                // takes the grant back). With replicated access storage reached on different replicas, a short lag is left.
+                await RevokeTenantsProcessesAsync();
                 foreach (var name in await ClickHouseNamesAsync(
                     server,
                     $"SELECT short_name FROM system.row_policies WHERE database = 'system' AND table = 'processes' AND match(short_name, '{TenantUserPattern}') AND apply_to_list = [short_name]",
                     cancellationToken))
                 {
                     await server.ExecuteNonQueryAsync($"DROP ROW POLICY IF EXISTS {QuoteClickHouse(name)} ON system.processes", null, null, cancellationToken);
+                }
+
+                await RevokeTenantsProcessesAsync();
+            }
+        }
+
+        async Task RevokeTenantsProcessesAsync()
+        {
+            foreach (var name in await ClickHouseNamesAsync(
+                server, $"SELECT DISTINCT user_name FROM system.grants WHERE database = 'system' AND table = 'processes' AND match(user_name, '{TenantUserPattern}')", cancellationToken))
+            {
+                try
+                {
+                    await server.ExecuteNonQueryAsync($"REVOKE SELECT ON system.processes FROM {QuoteClickHouse(name)}", null, null, cancellationToken);
+                }
+                catch (ClickHouseServerException ex) when (ex.ErrorCode is UnknownUser or UnknownRole)
+                {
+                    // Its tenant was deleted meanwhile, on another node (a name that is no user is looked up as a role).
                 }
             }
         }

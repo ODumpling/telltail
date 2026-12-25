@@ -61,6 +61,16 @@ public sealed class TenantUserClickHouseTests(TenantUserClickHouseBackend backen
     }
 
     [Fact]
+    public async Task Taking_a_right_from_a_user_that_is_gone_says_it_is_no_role()
+    {
+        // TenantStorage takes system.processes from tenants' users that another node may be deleting: it ignores this error.
+        using var server = backend.Client("default");
+        var ex = await Assert.ThrowsAsync<ClickHouseServerException>(
+            () => server.ExecuteNonQueryAsync("REVOKE SELECT ON system.processes FROM telltail_nobody_00000000", null, null, Ct));
+        Assert.Equal(511, ex.ErrorCode);
+    }
+
+    [Fact]
     public Task Other_users_still_see_a_tenants_queries_running() => TenantQueries.OthersSeeAsync(backend);
 }
 
