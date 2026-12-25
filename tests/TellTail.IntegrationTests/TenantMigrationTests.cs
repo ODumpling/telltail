@@ -229,7 +229,9 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         // Damaged: neither resumed nor started over.
         var state = EventMigrationState.PathIn(stores.DataPath);
         var saved = await File.ReadAllTextAsync(state, Ct);
-        foreach (var content in new[] { "{ not json", "null" })
+        var noServer = System.Text.Json.Nodes.JsonNode.Parse(saved)!;
+        noServer["connectionString"] = null;
+        foreach (var content in new[] { "{ not json", "null", noServer.ToJsonString() })
         {
             await File.WriteAllTextAsync(state, content, Ct);
             (refused, said) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");

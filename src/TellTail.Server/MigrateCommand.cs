@@ -397,7 +397,8 @@ public static class MigrateCommand
             try
             {
                 state = EventMigrationState.Read(stores.DataPath);
-                if (state is null && File.Exists(EventMigrationState.PathIn(stores.DataPath)))
+                // Neither written by anything (only by hand): a parser would take a missing server for its defaults.
+                if (state is null ? File.Exists(EventMigrationState.PathIn(stores.DataPath)) : string.IsNullOrWhiteSpace(state.ConnectionString))
                 {
                     throw new System.Text.Json.JsonException("null");
                 }
