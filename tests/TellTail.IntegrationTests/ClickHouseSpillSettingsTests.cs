@@ -524,6 +524,13 @@ public sealed class ClickHouseSpillSettingsTests
         Assert.Equal([null], WindowStarts(server));
         Assert.Equal(1, store.HeavyTraceSearchesFree);
 
+        // So with a heavy scope (an access policy's) and a light filter.
+        var heavyScope = new TraceSearch { Limit = 2, To = End, Now = End, Filter = TqlParser.Parse("a = 1", TqlTarget.Spans), Scope = HeavySearch.Filter };
+        Assert.Empty(await store.ListTracesAsync(heavyScope, Ct));
+        Assert.Equal([0, 0], turns);
+        Assert.Equal([null, null], WindowStarts(server));
+        Assert.Equal(1, store.HeavyTraceSearchesFree);
+
         // Cancelled as the second window's query is sent: no other follows.
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         var sending = 0;
@@ -536,7 +543,7 @@ public sealed class ClickHouseSpillSettingsTests
         };
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.ListTracesAsync(new TraceSearch { Limit = 2, To = End, Now = End }, cancel.Token));
         Assert.Equal(2, sending);
-        Assert.True(server.Sql.Count <= 3, string.Join(Environment.NewLine, server.Sql));
+        Assert.True(server.Sql.Count <= 4, string.Join(Environment.NewLine, server.Sql));
     }
 
     [Fact]
