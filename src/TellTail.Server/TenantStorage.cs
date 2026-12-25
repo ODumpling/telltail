@@ -9,6 +9,7 @@ using Npgsql;
 using TellTail.Core.Storage;
 using TellTail.Data;
 using TellTail.Data.Tenants;
+using TellTail.Migration.Events;
 using TellTail.Storage.ClickHouse;
 
 namespace TellTail.Server;
@@ -149,6 +150,16 @@ internal sealed class TenantStorage
                         + (OutOfReach(tenant) is null ? ", or delete the tenant." : " (to delete the tenant too).")));
         }
 
+        // A move to ClickHouse that copied, verified and cut over, then stopped before the registry recorded it: events
+        // stored here from now on would be missing there.
+        if (Embedded && CutOver(stores.DataPath))
+        {
+            throw new TenantStorageException(
+                "Its events were copied to ClickHouse by a move that stopped before it was recorded. Finish it with "
+                + $"TellTail.Server migrate events --to clickhouse --tenant {tenant.Slug} (with the server's settings for ClickHouse); or, to keep it on "
+                + $"the embedded store and copy its events again later, delete {EventMigrationState.PathIn(stores.DataPath)}.");
+        }
+
         if (!stores.KeptInFolder && !File.Exists(Path.Combine(stores.DataPath, OwnerFileName)))
         {
             Directory.CreateDirectory(stores.DataPath);
@@ -164,6 +175,19 @@ internal sealed class TenantStorage
         if (stores.ClickHouse is not null)
         {
             Require(tenant, (await OwnerOfClickHouseAsync(tenant.DatabaseName, cancellationToken)).Owner, $"ClickHouse database {tenant.DatabaseName}");
+        }
+    }
+
+    /// <summary>Whether a move of the events in the folder to ClickHouse cut over; an unreadable state file says no.</summary>
+    private static bool CutOver(string dataPath)
+    {
+        try
+        {
+            return EventMigrationState.Read(dataPath) is { Phase: EventMigrationPhase.CutOver };
+        }
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 

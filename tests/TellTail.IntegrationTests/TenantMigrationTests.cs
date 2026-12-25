@@ -263,6 +263,19 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         var (failed, why) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
         Assert.True(failed == 1 && why.Contains("on purpose", StringComparison.Ordinal), why);
         await SqliteAsync(registryFile, "DROP TRIGGER refuse");
+
+        // A server back on its old settings doesn't start it: what it stored would be missing in ClickHouse.
+        await using (var old = TellTailFactory.WithDataPath(_data, Before()))
+        {
+            var root = await old.SuperAdminAsync();
+            JsonElement entry = default;
+            await Tenancy.EventuallyAsync(
+                async () => (entry = await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("status").GetString() == "failed", "acme to fail");
+            Assert.Contains(
+                "stopped before it was recorded. Finish it with TellTail.Server migrate events --to clickhouse --tenant acme",
+                entry.GetProperty("error").GetString(), StringComparison.Ordinal);
+        }
+
         var storage = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), _data);
         var tenant = (await new TenantRegistry(storage, TimeProvider.System).FindAsync("acme", Ct))!;
         var clickHouseServer = new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(after["Storage:ClickHouse:ConnectionString"]) { Database = "default" };

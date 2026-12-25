@@ -210,36 +210,42 @@ public static class MigrateCommand
             refused = $"Its folder {stores.DataPath} isn't there, or isn't marked as its own ({TenantStorage.OwnerFileName}).";
         }
 
-        var failure = refused;
+        Failure? failed;
         if (refused is not null)
         {
-            await error.WriteLineAsync($"  Not moved: {refused}");
+            failed = new(refused, Final: true);
         }
         else
         {
+            // Recorded while the source is still held: a server on the old settings can't start the tenant before the registry
+            // says where its data is now, after which it can't start it at all.
+            async Task<Failure?> RecordAsync() =>
+                await registry.SetProviderAsync(tenant.Id, data, from, to, CancellationToken.None)
+                    ? null
+                    : new($"Copied, but its entry in the registry was changed meanwhile (it is being deleted, or is gone), so it isn't recorded as moved. If it is gone, drop the database {stores.Tenant.DatabaseName} this made.", Final: true);
             try
             {
-                failure = events
-                    ? await MoveEventsAsync(stores, storage, unknownFrames, output, error, cancellationToken)
-                    : await MoveMetadataAsync(stores, storage, output, cancellationToken);
-                if (failure is null && !await registry.SetProviderAsync(tenant.Id, data, from, to, CancellationToken.None))
-                {
-                    failure = $"Copied, but its entry in the registry was changed meanwhile (it is being deleted, or is gone), so it isn't recorded as moved. If it is gone, drop the database {stores.Tenant.DatabaseName} this made.";
-                }
+                failed = events
+                    ? await MoveEventsAsync(stores, storage, unknownFrames, RecordAsync, output, error, cancellationToken)
+                    : await MoveMetadataAsync(stores, storage, RecordAsync, output, cancellationToken);
             }
             catch (OperationCanceledException)
             {
-                failure = "Interrupted.";
+                failed = new("Interrupted.");
             }
             catch (Exception e)
             {
-                failure = e.GetBaseException().Message;
+                failed = new(e.GetBaseException().Message);
             }
+        }
 
-            if (failure is not null)
-            {
-                await error.WriteLineAsync($"  Not moved: {failure}" + (failure.Contains("Run the same command again", StringComparison.Ordinal) ? "" : " Run the same command again once that is solved: it goes on from there."));
-            }
+        var failure = failed?.Why;
+        if (failed is not null)
+        {
+            await error.WriteLineAsync(
+                failed.Shown ? "  Not moved."
+                : failed.Final ? $"  Not moved: {failed.Why}"
+                : $"  Not moved: {failed.Why} Run the same command again once that is solved: it goes on from there.");
         }
 
         try
@@ -266,21 +272,27 @@ public static class MigrateCommand
         return Moved.Done;
     }
 
-    /// <summary>Copies the tenant's metadata into its Postgres database; null when done, or why not.</summary>
-    private static async Task<string?> MoveMetadataAsync(TenantStores stores, TenantStorage storage, TextWriter output, CancellationToken cancellationToken)
+    /// <summary>Why a tenant's data wasn't moved.</summary>
+    /// <param name="Shown">Printed already, with what to do.</param>
+    /// <param name="Final">Says what to do; running the same command again isn't it.</param>
+    private sealed record Failure(string Why, bool Shown = false, bool Final = false);
+
+    /// <summary>Copies the tenant's metadata into its Postgres database, then <paramref name="record"/>s it; null when done, or why not.</summary>
+    private static async Task<Failure?> MoveMetadataAsync(
+        TenantStores stores, TenantStorage storage, Func<Task<Failure?>> record, TextWriter output, CancellationToken cancellationToken)
     {
         var file = Path.Combine(stores.DataPath, SqliteMetadataDbContext.FileName);
         if (!File.Exists(file))
         {
-            return $"There is no metadata database at {file}.";
+            return new($"There is no metadata database at {file}.");
         }
 
         // The server may run while this does, on its new settings, where the tenant doesn't start; on its old ones it does. Held
-        // until the copy is done: nothing else writes to the file meanwhile (a server on its old settings starting the tenant).
+        // until the move is recorded: nothing else writes to the file meanwhile (a server on its old settings starting the tenant).
         var held = TenantCommand.OpenExclusive(file);
         if (held is null)
         {
-            return $"{file} is in use: is the server still running with Metadata:Provider=Sqlite? Stop it, or start it with its new settings, first.";
+            return new($"{file} is in use: is the server still running with Metadata:Provider=Sqlite? Stop it, or start it with its new settings, first.");
         }
 
         try
@@ -295,6 +307,11 @@ public static class MigrateCommand
             foreach (var table in await MetadataMigrator.CopyToPostgresAsync(source, postgres, overwrite: true, cancellationToken))
             {
                 await output.WriteLineAsync($"    {table.Table}: {table.Rows} rows");
+            }
+
+            if (await record() is { } failed)
+            {
+                return failed;
             }
         }
         finally
@@ -311,27 +328,11 @@ public static class MigrateCommand
     /// Moves the tenant's events into its ClickHouse database in one go, with its embedded store held open meanwhile, so
     /// nothing else can write to it: copy, verify and cut over (<see cref="RunEventsAsync"/>). Null when done, or why not.
     /// </summary>
-    private static async Task<string?> MoveEventsAsync(
-        TenantStores stores, TenantStorage storage, UnknownFrameNames unknownFrames, TextWriter output, TextWriter error, CancellationToken cancellationToken)
+    private static async Task<Failure?> MoveEventsAsync(
+        TenantStores stores, TenantStorage storage, UnknownFrameNames unknownFrames, Func<Task<Failure?>> record, TextWriter output, TextWriter error,
+        CancellationToken cancellationToken)
     {
-        // Cut over by a run that stopped before the registry recorded it.
-        if (EventMigrationState.Read(stores.DataPath) is { Phase: EventMigrationPhase.CutOver } state)
-        {
-            if (!ClickHouseMigration.SameTarget(state.ConnectionString, stores.ClickHouse!))
-            {
-                return $"Its events were moved to another ClickHouse database ({EventMigrationState.FileName} in its folder): which of them holds them isn't clear.";
-            }
-
-            if (!await storage.IsOwnClickHouseAsync(stores.Tenant, cancellationToken))
-            {
-                return $"Its events were copied to the ClickHouse database {stores.Tenant.DatabaseName} by an earlier run ({EventMigrationState.FileName} in its folder), "
-                    + "and that database isn't there any more, or isn't marked as its own. To copy them again, delete that file.";
-            }
-
-            await output.WriteLineAsync($"  Its events were copied and verified by an earlier run, which stopped before recording it.");
-            return null;
-        }
-
+        // Held until the move is recorded, also when an earlier run copied everything: nothing else writes to the store meanwhile.
         DuckDbEventStore store;
         try
         {
@@ -339,14 +340,35 @@ public static class MigrateCommand
         }
         catch (Exception e) when (e is DuckDBException or DataFolderInUseException)
         {
-            return $"Its embedded store in {stores.DataPath} is in use: is the server still running with Storage:Provider=Embedded? Stop it, or start it with its new settings, first.";
+            return new($"Its embedded store in {stores.DataPath} is in use: is the server still running with Storage:Provider=Embedded? Stop it, or start it with its new settings, first.");
         }
 
         using (store)
         {
+            // Cut over by a run that stopped before the registry recorded it. A server on the old settings doesn't start it since
+            // (TenantStorage.CheckAsync), so nothing was written to the store after.
+            if (EventMigrationState.Read(stores.DataPath) is { Phase: EventMigrationPhase.CutOver } state)
+            {
+                if (!ClickHouseMigration.SameTarget(state.ConnectionString, stores.ClickHouse!))
+                {
+                    return new($"Its events were moved to another ClickHouse database ({EventMigrationState.FileName} in its folder): which of them holds them isn't clear.", Final: true);
+                }
+
+                if (!await storage.IsOwnClickHouseAsync(stores.Tenant, cancellationToken))
+                {
+                    return new(
+                        $"Its events were copied to the ClickHouse database {stores.Tenant.DatabaseName} by an earlier run ({EventMigrationState.FileName} in its folder), "
+                        + "and that database isn't there any more, or isn't marked as its own. To copy them again, delete that file, then run this again.",
+                        Final: true);
+                }
+
+                await output.WriteLineAsync($"  Its events were copied and verified by an earlier run, which stopped before recording it.");
+                return await record();
+            }
+
             if (store.ArchivedTotals.Segments > 0)
             {
-                return $"{store.ArchivedTotals.Segments} of its segments are in object storage (Storage:Archive): moving them isn't supported.";
+                return new($"{store.ArchivedTotals.Segments} of its segments are in object storage (Storage:Archive): moving them isn't supported.", Final: true);
             }
 
             var again = await storage.PrepareClickHouseAsync(stores.Tenant, cancellationToken);
@@ -355,11 +377,11 @@ public static class MigrateCommand
                 await output.WriteLineAsync("  An earlier run didn't finish: this one goes on from there.");
             }
 
-            // What it says last on failure is why: the audit log has that too.
+            // What it says last on failure is why, and what to do: the audit log has that too.
             var said = new LastLine(error);
             return await RunEventsAsync(stores.DataPath, stores.ClickHouse, cutover: true, unknownFrames, output, said, cancellationToken, store) == 0
-                ? null
-                : said.Text ?? "The copy didn't finish.";
+                ? await record()
+                : new(said.Text ?? "The copy didn't finish.", Shown: said.Text is not null);
         }
     }
 
@@ -375,6 +397,20 @@ public static class MigrateCommand
         public override void Write(char value)
         {
             inner.Write(value);
+            Keep(value);
+        }
+
+        public override void Write(string? value)
+        {
+            inner.Write(value);
+            foreach (var c in value ?? "")
+            {
+                Keep(c);
+            }
+        }
+
+        private void Keep(char value)
+        {
             if (value == '\n')
             {
                 if (_line.ToString().Trim() is { Length: > 0 } line)
@@ -387,14 +423,6 @@ public static class MigrateCommand
             else
             {
                 _line.Append(value);
-            }
-        }
-
-        public override void Write(string? value)
-        {
-            foreach (var c in value ?? "")
-            {
-                Write(c);
             }
         }
 
@@ -468,7 +496,9 @@ public static class MigrateCommand
             return 1;
         }
 
-        if (TenantCommand.InUse(file))
+        // Held through the copy, so a server started meanwhile can't change what is being copied.
+        var registry = TenantCommand.OpenExclusive(file);
+        if (registry is null)
         {
             await error.WriteLineAsync($"{file} is in use: stop the server first.");
             return 1;
@@ -477,7 +507,8 @@ public static class MigrateCommand
         await output.WriteLineAsync($"Copying the tenant registry from {file} to PostgreSQL {target} (schema {PostgresTenantRegistryDbContext.Schema}) ...");
         try
         {
-            await using var source = new SqliteTenantRegistryDbContext(SqliteTenantRegistryDbContext.OptionsFor(storage.Root));
+            await using var source = new SqliteTenantRegistryDbContext(
+                new DbContextOptionsBuilder<SqliteTenantRegistryDbContext>().UseSqlite(registry).Options);
             await using var postgres = new PostgresTenantRegistryDbContext(PostgresTenantRegistryDbContext.OptionsFor(storage.Postgres));
             foreach (var table in await MetadataMigrator.CopyRegistryToPostgresAsync(source, postgres, overwrite, cancellationToken))
             {
@@ -503,6 +534,7 @@ public static class MigrateCommand
         }
         finally
         {
+            await registry.DisposeAsync();
             SqliteConnection.ClearAllPools();
         }
 
