@@ -38,6 +38,10 @@ public static partial class TqlParser
         // While a piped query's stages are parsed: the fields its names can name.
         private PipeScope? _scope;
 
+        // While a column of stats is named by its text (StatsColumnOf): its aggregate is looked up, not written, so it may
+        // be first() or last(), and its names may be of any scope before (see Scoped).
+        private bool _naming;
+
         // The characters the query's lookups bind (see QueryLookups.MaxLength), and the rows bound of each table by key
         // column: a table looked up again by the same column sends the same rows (the same parameters), counted once.
         private long _lookupLength;
@@ -58,17 +62,30 @@ public static partial class TqlParser
         }
 
         // A property named in a piped query: the field of its name, if any; after stats, only a column.
+        // While a column is named by its text, a name in it may be of a scope further back: a later stats keeps a column of
+        // the stats before it as a key (by sum(Bytes)), and Bytes is a name of the events before that.
         private Property Scoped(Property property)
         {
             var text = property.ToString()!;
-            if (_scope!.Events is null)
+            for (var scope = _scope!; ; scope = scope.Events)
             {
-                return property is AttributeProperty { Path.Count: 1 } && _scope.Fields.TryGetValue(text, out var field)
-                    ? field with { Span = property.Span }
-                    : property;
-            }
+                if (scope.Events is null)
+                {
+                    return property is AttributeProperty { Path.Count: 1 } && scope.Fields.TryGetValue(text, out var field)
+                        ? field with { Span = property.Span }
+                        : property;
+                }
 
-            return _scope.Fields.TryGetValue(text, out var column) ? column with { Span = property.Span } : throw NotAColumn(text, property.Span);
+                if (scope.Fields.TryGetValue(text, out var column))
+                {
+                    return column with { Span = property.Span };
+                }
+
+                if (!_naming)
+                {
+                    throw NotAColumn(text, property.Span);
+                }
+            }
         }
 
         private TqlException NotAColumn(string text, TextSpan span)
@@ -83,8 +100,10 @@ public static partial class TqlParser
         private ComputedProperty StatsColumnOf(Token token, PipeScope events)
         {
             var rows = _scope;
+            var naming = _naming;
             TqlNode node;
             _scope = events;
+            _naming = true;
             try
             {
                 node = IsWord(token, "time") ? ParseTimeBucket(token) : ParseAggregateCall(token);
@@ -92,9 +111,17 @@ public static partial class TqlParser
             finally
             {
                 _scope = rows;
+                _naming = naming;
             }
 
+            // A name within a name (sum(Bytes) in max(sum(Bytes))) may be a column of a scope further back, as Scoped finds;
+            // the outermost is a column of these rows or no name.
             var text = node.ToString()!;
+            while (naming && !rows!.Fields.ContainsKey(text) && rows.Events is { Events: not null } before)
+            {
+                rows = before;
+            }
+
             return rows!.Fields.TryGetValue(text, out var column) ? column with { Span = node.Span } : throw NotAColumn(text, node.Span);
         }
 

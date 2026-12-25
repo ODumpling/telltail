@@ -1102,8 +1102,9 @@ public static partial class TqlParser
                     : Unexpected("Expected an aggregate: count, sum, avg, min, max, percentile, first or last, such as count(*).", name);
             }
 
-            // A piped query's later stats (or a column of one) aggregates the rows of the stats before, which have no time.
-            if (function is AggregateFunction.First or AggregateFunction.Last && _scope is { Events: not null })
+            // A piped query's later stats aggregates the rows of the stats before, which have no time. A column's name
+            // (a key of the stats before, named by its text) is only looked up, so it may read first() or last().
+            if (function is AggregateFunction.First or AggregateFunction.Last && _scope is { Events: not null } && !_naming)
             {
                 throw new TqlException("first() and last() take events in time order; the rows of stats have none.", name.Span);
             }

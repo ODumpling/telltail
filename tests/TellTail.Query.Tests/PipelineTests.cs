@@ -51,6 +51,12 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) as n by @Service | sort n desc | limit 3 | stats sum(n) as top3 | stats count(*)", "| stats count(*) as n by @Service | sort n desc | limit 3 | stats sum(n) as top3 | stats count(*)")]
     [InlineData("| stats count(*) as n by Http.Route | eval k = n * 2 | stats count(distinct k), count(Http.Route) by Http.Route", "| stats count(*) as n by Http.Route | eval k = n * 2 | stats count(distinct k), count(Http.Route) by Http.Route")]
     [InlineData("| stats count(*) as n by @Service | stats count(*) by n / 10 as tens, n % 2 | where tens > 0", "| stats count(*) as n by @Service | stats count(*) by n / 10 as tens, n % 2 | where (tens > 0)")]
+    [InlineData(
+        "| stats last(@Message) by @Service | stats count(*) by last(@Message) | where last(@Message) <> 'x' | sort last(@Message) | stats count(distinct last(@Message)), max(count(*))",
+        "| stats last(@Message) by @Service | stats count(*) by last(@Message) | where (last(@Message) != 'x') | sort last(@Message) | stats count(distinct last(@Message)), max(count(*))")]
+    [InlineData(
+        "| stats sum(Bytes) by @Service | stats count(*) by sum(Bytes) | stats max(count(*)) by sum(Bytes) | where sum(Bytes) > 0 and max(count(*)) > 1 | stats count(*) by max(count(*)) | where max(count(*)) > 2",
+        "| stats sum(Bytes) by @Service | stats count(*) by sum(Bytes) | stats max(count(*)) by sum(Bytes) | where ((sum(Bytes) > 0) and (max(count(*)) > 1)) | stats count(*) by max(count(*)) | where (max(count(*)) > 2)")]
     public void Prints_back_as_it_parses(string tql, string canonical)
     {
         Assert.True(TqlParser.IsPipeline(tql));
@@ -108,7 +114,10 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) by @Service | eval x = 1 | stats sum(x) | where x > 1", "x isn't a column of the rows stats gives; name one of sum(x)")]
     [InlineData("| stats count(*) by @Service | stats max(sum(Bytes))", "sum(Bytes) isn't a column of the rows stats gives")]
     [InlineData("| stats count(*) by @Service | stats first(@Service)", "first() and last() take events in time order; the rows of stats have none.")]
-    [InlineData("| stats count(*) by @Service | stats count(*) | where last(@Service) = 'x'", "first() and last() take events in time order; the rows of stats have none.")]
+    [InlineData("| stats count(*) by @Service | stats count(*) | where last(@Service) = 'x'", "last(@Service) isn't a column of the rows stats gives; name one of count(*)")]
+    [InlineData("| stats count(*) by @Service | stats count(*) by @Service | where max(Bytes) > 1", "max(Bytes) isn't a column of the rows stats gives; name one of @Service, count(*)")]
+    [InlineData("| stats sum(Bytes) by @Service | stats count(*) by sum(Bytes) | where sum(Elapsed) > 1", "sum(Elapsed) isn't a column of the rows stats gives; name one of sum(Bytes), count(*)")]
+    [InlineData("| stats last(@Message) by @Service | stats count(*) by last(@Message) | stats last(count(*))", "first() and last() take events in time order; the rows of stats have none.")]
     [InlineData("| stats count(*) by @Service | stats count(*) by time(1h)", "time() needs a time column: the stats before didn't group by time(...).")]
     [InlineData("| stats count(*) by time(1h), @Service | stats count(*) by @Service | stats count(*) by time(1d)", "time() needs a time column: the stats before didn't group by time(...).")]
     [InlineData("| stats count(*) by time(1h) | stats count(*) by time(90m)", "time(90m) isn't a whole number of the time(1h) buckets before it.")]

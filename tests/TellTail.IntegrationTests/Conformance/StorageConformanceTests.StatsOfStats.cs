@@ -30,9 +30,17 @@ public abstract partial class StorageConformanceTests<TBackend>
         var byText = await PipelineAsync("| stats count(*) by @Service | stats max(count(*)), sum(count(*) * 2) | eval top = max(count(*))");
         var none = await PipelineAsync("| stats count(*) as n by @Service | where n > 100 | stats count(*), sum(n), max(n), count(distinct n)");
 
+        // A key kept from the stats before, named by its text two stats on, is the same column as one named with as.
+        var keptByText = await PipelineAsync(
+            "| stats count(distinct @Level) by @Service | stats count(*) as services by count(distinct @Level) | where count(distinct @Level) > 0 | stats sum(services), max(count(distinct @Level))");
+        var keptByName = await PipelineAsync(
+            "| stats count(distinct @Level) as d by @Service | stats count(*) as services by d | where d > 0 | stats sum(services), max(d)");
+
         Assert.Equal(["2.5|10|4|1|2.5"], Rows(mean));
         Assert.Equal(["4|20|4"], Rows(byText));
         Assert.Equal(["0|null|null|0"], Rows(none));
+        Assert.Single(Rows(keptByText));
+        Assert.Equal(Rows(keptByName), Rows(keptByText));
     }
 
     /// <summary>
