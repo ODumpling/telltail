@@ -274,8 +274,15 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         Task AppendAsync(string action, string details, DateTimeOffset at, AuditOutcome outcome = AuditOutcome.Success) => registry.AppendAsync(
             new AuditEntry
             {
-                Timestamp = at, ActorType = AuditActorType.System, ActorName = "test", Action = action,
-                TargetType = AuditTargets.Tenant, TargetId = "acme", TargetName = "Acme", Outcome = outcome, Details = details,
+                Timestamp = at,
+                ActorType = AuditActorType.System,
+                ActorName = "test",
+                Action = action,
+                TargetType = AuditTargets.Tenant,
+                TargetId = "acme",
+                TargetName = "Acme",
+                Outcome = outcome,
+                Details = details,
             },
             Ct);
 
