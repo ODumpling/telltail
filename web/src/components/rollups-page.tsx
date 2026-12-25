@@ -192,6 +192,11 @@ function RollupRow({ rollup, canEdit, editing, onEdit }: { rollup: Rollup; canEd
     <TableRow>
       <TableCell className="align-top">
         <span className="font-medium">{rollup.name}</span>
+        {rollup.managed && (
+          <Badge variant="outline" className="ml-2" title="Declared in the template directory applied at startup: a start that applies it sets this rollup back to what it declares.">
+            Managed by startup templates
+          </Badge>
+        )}
         {rollup.description && <p className="mt-1 max-w-xs text-sm whitespace-normal text-muted-foreground">{rollup.description}</p>}
       </TableCell>
       <TableCell className="max-w-md align-top">
@@ -231,7 +236,12 @@ function RollupRow({ rollup, canEdit, editing, onEdit }: { rollup: Rollup; canEd
               disabled={busy}
               aria-label={`Delete ${rollup.name}`}
               onClick={() => {
-                if (window.confirm(`Delete the rollup ${rollup.name}? Queries read the events instead, and its buckets are deleted.`)) remove.mutate()
+                if (
+                  window.confirm(
+                    `Delete the rollup ${rollup.name}? Queries read the events instead, and its buckets are deleted.${rollup.managed ? ' It is managed by startup templates: the next start creates it again, unless the template directory no longer declares it.' : ''}`,
+                  )
+                )
+                  remove.mutate()
               }}
             >
               Delete
@@ -380,6 +390,12 @@ function RollupForm({ rollup, onDone, onFailedLate }: { rollup: Rollup | null; o
       </div>
 
       {control('description', 'Description (optional)', text('description', 'For the Requests dashboard'))}
+
+      {rollup?.managed && (
+        <p role="note" className="text-sm text-amber-700 dark:text-amber-400">
+          Managed by startup templates: changes made here are overwritten by the next start that applies them. Change it in the template directory instead.
+        </p>
+      )}
 
       {rollup && (
         <p className="text-sm text-muted-foreground">Changing the query or interval builds the rollup again from the events stored now.</p>

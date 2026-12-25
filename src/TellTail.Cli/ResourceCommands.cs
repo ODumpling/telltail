@@ -37,8 +37,9 @@ public static class ResourceCommands
     {
         var command = Crud(
             host, global, "rollups", "rollup", "api/rollups", "Rollups (buckets long-range queries read): list, get, create, update, delete, rebuild.",
-            ["ID", "NAME", "INTERVAL", "STATUS", "BUILT TO", "QUERY"],
-            r => [Id(r), Str(r, "name"), Str(r, "interval"), Str(r, "status"), Str(r, "builtTo"), Str(r, "query")]);
+            ["ID", "NAME", "INTERVAL", "STATUS", "BUILT TO", "MANAGED", "QUERY"],
+            r => [Id(r), Str(r, "name"), Str(r, "interval"), Str(r, "status"), Str(r, "builtTo"),
+                r.TryGetProperty("managed", out var managed) && managed.ValueKind == JsonValueKind.True ? "templates" : "", Str(r, "query")]);
         var id = IdArgument("The rollup's id");
         command.Subcommands.Add(new Command("rebuild", "Build a rollup's buckets again from the events stored now.") { id }.WithAction(async (parse, cancellationToken) =>
         {

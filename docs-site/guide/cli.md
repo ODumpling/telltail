@@ -188,7 +188,7 @@ show tokens.
 
 ## Templates
 
-[Config as code](/features/templates): export signals, dashboards, notification channels and alert rules as JSON
+[Config as code](/features/templates): export signals, dashboards, notification channels, alert rules and rollups as JSON
 templates (no secrets, references by name), keep them in git, and import them into any server. Both need the Editor
 role.
 
@@ -200,9 +200,9 @@ telltail templates import templates                  # create or update each obj
 ```
 
 - `export` writes a bundle to standard output, to a file (`--file`, `-f`) or, with `--dir` (`-d`), one file per object
-  under `signals/`, `dashboards/`, `channels/` and `alerts/`. `--dir` also removes `*.json` files left in those folders
+  under `signals/`, `dashboards/`, `channels/`, `alerts/` and `rollups/`. `--dir` also removes `*.json` files left in those folders
   by an earlier export (objects since deleted or renamed), so the directory mirrors the server. `--kind` (repeatable)
-  exports only `signals`, `dashboards`, `channels` or `alerts`.
+  exports only `signals`, `dashboards`, `channels`, `alerts` or `rollups`.
 - `import` takes files, directories (every `*.json` under them) and `-` for standard input, checks them before sending
   anything (errors name the file and path), and imports them all at once. It prints a table of what it did or would do
   (`create`, `update`, `unchanged`, `skip` or `invalid`, with the changed fields), then the warnings (a channel that
