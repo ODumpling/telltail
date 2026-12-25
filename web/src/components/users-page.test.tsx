@@ -70,6 +70,30 @@ const body = (fetchMock: ReturnType<typeof stubApi>, method: string, url: string
   JSON.parse(String(fetchMock.mock.calls.find(([u, init]) => String(u) === url && init?.method === method)?.[1]?.body)) as unknown
 
 describe('Settings > Users', () => {
+  it('shows the groups a user’s last single sign-on recorded, and as of when', async () => {
+    const asOf = '2026-12-20T10:00:00Z'
+    stubApi('Admin', {
+      'GET /api/users': () =>
+        Response.json([
+          user({}),
+          user({ id: 'u2', userName: 'bob', role: 'Viewer', sso: true, groups: ['ops', 'staff'], groupsUpdatedAt: asOf, groupsProvider: 'OIDC' }),
+          user({ id: 'u3', userName: 'carol', role: 'Viewer', ldap: true, groupsUpdatedAt: null }),
+          user({ id: 'u4', userName: 'dave', role: 'Viewer' }),
+        ]),
+    })
+
+    renderApp('/settings/users')
+
+    const rows = await screen.findAllByRole('row')
+    expect(within(rows[2]).getByText(`2 groups, as of ${new Date(asOf).toLocaleString()} (OIDC)`)).toBeInTheDocument()
+    expect(within(within(rows[2]).getByRole('list', { name: 'Groups of bob', hidden: true })).getAllByRole('listitem', { hidden: true }).map((li) => li.textContent)).toEqual([
+      'ops',
+      'staff',
+    ])
+    expect(within(rows[3]).getByText('Groups: recorded at their next sign-in')).toBeInTheDocument()
+    expect(within(rows[4]).queryByText(/group/i)).not.toBeInTheDocument()
+  })
+
   it('lists users; your own row has no role, disable or delete controls', async () => {
     stubApi('Admin', {
       'GET /api/users': () =>
