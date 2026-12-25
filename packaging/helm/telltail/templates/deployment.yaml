@@ -1,6 +1,9 @@
 {{- $scaled := include "telltail.scaled" . }}
 {{- $fullname := include "telltail.fullname" . }}
 {{- $secret := include "telltail.secretName" . }}
+{{- /* The ConfigMap of template files: the operator's own, or the one templates.files renders. */}}
+{{- $templates := .Values.templates.configMap }}
+{{- if .Values.templates.files }}{{ $templates = printf "%s-templates" $fullname }}{{ end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -33,6 +36,10 @@ spec:
       annotations:
         # Restart on credential changes (generated passwords never change).
         checksum/secret: {{ list .Values.existingSecret .Values.clickhouse.connectionString .Values.clickhouse.bundled.password .Values.postgres.connectionString .Values.postgres.bundled.password .Values.redis.connectionString .Values.redis.bundled.password | toJson | sha256sum }}
+        {{- with .Values.templates.files }}
+        # Restart on template changes: they are applied as the server starts.
+        checksum/templates: {{ . | toJson | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -243,7 +250,7 @@ spec:
             - name: Ingest__Gelf__MaxBufferedBytes
               value: {{ . | int64 | quote }}
             {{- end }}
-            {{- if .Values.templates.configMap }}
+            {{- if $templates }}
             - name: Templates__Directory
               value: /etc/telltail/templates
             - name: Templates__ApplyOnStartup
@@ -294,7 +301,7 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
-            {{- if .Values.templates.configMap }}
+            {{- if $templates }}
             - name: templates
               mountPath: /etc/telltail/templates
               readOnly: true
@@ -326,7 +333,7 @@ spec:
             secretName: {{ $listener.tlsSecret }}
         {{- end }}
         {{- end }}
-        {{- with .Values.templates.configMap }}
+        {{- with $templates }}
         - name: templates
           configMap:
             name: {{ . }}
