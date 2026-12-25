@@ -28,6 +28,33 @@ public sealed class ReportAccess(RequestAccessScope access, AccessPolicyService 
     public Task<bool> MayChangeDashboardAsync(int dashboardId, CancellationToken cancellationToken) =>
         ReadsNoMoreAsync(r => r.DashboardId == dashboardId, cancellationToken);
 
+    /// <summary>
+    /// Whether the caller may update the report <paramref name="reportId"/> by importing a template (which makes them its
+    /// owner): only one whose owner reads no more than they may, as alert rules they can't see aren't updated.
+    /// </summary>
+    public Task<bool> MayChangeReportAsync(int reportId, CancellationToken cancellationToken) =>
+        ReadsNoMoreAsync(r => r.Id == reportId, cancellationToken);
+
+    /// <summary>
+    /// The ids of the reports the caller may update by importing a template (<see cref="MayChangeReportAsync"/>), as of
+    /// now; null when they may update every one.
+    /// </summary>
+    public async Task<IReadOnlySet<int>?> ChangeableIdsAsync(CancellationToken cancellationToken)
+    {
+        var caller = await access.GetAsync(cancellationToken);
+        if (!caller.IsRestricted)
+        {
+            return null;
+        }
+
+        var reports = await db.Reports.AsNoTracking().Select(r => new { r.Id, r.OwnerId }).ToListAsync(cancellationToken);
+        var scopes = await policies.ScopesForStoredUsersAsync([.. reports.Select(r => r.OwnerId).OfType<string>().Distinct()], includeDisabled: true, cancellationToken);
+        return reports
+            .Where(r => r.OwnerId is null || !scopes.TryGetValue(r.OwnerId, out var owner) || AccessPolicyService.Covers(caller, owner))
+            .Select(r => r.Id)
+            .ToHashSet();
+    }
+
     /// <summary>Whether the caller may change the signal <paramref name="signalId"/>.</summary>
     public Task<bool> MayChangeSignalAsync(int signalId, CancellationToken cancellationToken) =>
         ReadsNoMoreAsync(r => r.Signals.Any(s => s.Id == signalId), cancellationToken);

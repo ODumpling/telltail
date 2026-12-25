@@ -1385,6 +1385,49 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.All(await ChangeAllAsync(), status => Assert.Equal(HttpStatusCode.OK, status));
     }
 
+    // Imported, a report reads as the importer: taking over one that reads more would let them change what it sends.
+    [Fact]
+    public async Task A_restricted_editors_template_import_cant_update_a_report_that_reads_more()
+    {
+        var editor = await RestrictedEditorAsync();
+        var everything = await CreateAsync(QueryReport("", title: "Everything"));
+        static StringContent Template(string title, string timeRange) => new(
+            $$$"""{"kind":"Report","version":1,"spec":{"title":"{{{title}}}","kind":"query","format":"csv","intervalMinutes":60,"timeRange":"{{{timeRange}}}","recipients":"editor@example.com"}}""",
+            Encoding.UTF8,
+            "application/json");
+
+        var refused = await editor.PostAsync("/api/templates/import", Template("everything", "7d"), Ct);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+        var item = (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("items")[0];
+        Assert.Contains("reads what an access policy keeps from you", item.GetProperty("errors").GetProperty("title")[0].GetString(), StringComparison.Ordinal);
+        var kept = await GetAsync(everything.Id);
+        Assert.Equal(TellTailFactory.AdminUserName, kept.OwnerName);
+        Assert.Equal("24h", kept.TimeRange);
+
+        // A title of their own creates theirs, read as them; theirs, they update.
+        Assert.Equal(HttpStatusCode.OK, (await editor.PostAsync("/api/templates/import", Template("Mine", "24h"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await editor.PostAsync("/api/templates/import", Template("Mine", "7d"), Ct)).StatusCode);
+        var mine = Assert.Single((await _admin.GetFromJsonAsync<List<ReportDto>>("/api/reports", Ct))!, r => r.Title == "Mine");
+        Assert.Equal("editor", mine.OwnerName);
+        Assert.Equal("7d", mine.TimeRange);
+
+        // Their export holds only the reports they could import again, so it imports as it is.
+        var exported = await editor.GetStringAsync("/api/templates/export?kinds=reports", Ct);
+        Assert.Contains("\"Mine\"", exported, StringComparison.Ordinal);
+        Assert.DoesNotContain("Everything", exported, StringComparison.Ordinal);
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await editor.PostAsync("/api/templates/import?dryRun=true", new StringContent(exported, Encoding.UTF8, "application/json"), Ct)).StatusCode);
+
+        // Read as someone no policy restricts, the Admin's import may.
+        Assert.Equal(HttpStatusCode.OK, (await _admin.PostAsync("/api/templates/import", Template("Mine", "1h"), Ct)).StatusCode);
+        Assert.Equal(TellTailFactory.AdminUserName, (await GetAsync(mine.Id)).OwnerName);
+
+        // A title a report they can't export shares still makes their export ambiguous: refused, as an import would be.
+        await CreateAsync(QueryReport("", title: "EVERYTHING"));
+        Assert.Equal(HttpStatusCode.Conflict, (await editor.GetAsync("/api/templates/export?kinds=reports", Ct)).StatusCode);
+    }
+
     [Fact]
     public async Task A_computed_field_a_report_uses_cannot_be_deleted()
     {
