@@ -77,21 +77,25 @@ public sealed class StrictTenantUserClickHouseTests(StrictTenantUserClickHouseBa
     public Task Other_users_still_see_a_tenants_queries_running() => TenantQueries.OthersSeeAsync(backend);
 
     [Fact]
-    public async Task Policies_made_while_the_setting_was_on_are_dropped_as_a_tenant_starts()
+    public async Task Grants_and_policies_made_while_the_setting_was_on_go_as_a_tenant_starts()
     {
         using var server = backend.Client("default");
-        var leftover = $"telltail_leftover_{Guid.NewGuid():N}"[..30];
+        // Another tenant's user (named as a database), as the server left it while the setting was on.
+        var leftover = $"telltail_leftover_{Guid.NewGuid():N}"[..26];
         await server.ExecuteNonQueryAsync($"CREATE USER {leftover} IDENTIFIED WITH no_password", null, null, Ct);
         try
         {
             await server.ExecuteNonQueryAsync(
                 $"CREATE ROW POLICY {leftover} ON system.processes AS RESTRICTIVE FOR SELECT USING user = currentUser() TO {leftover}", null, null, Ct);
+            await server.ExecuteNonQueryAsync($"GRANT SELECT(query_id, user, query) ON system.processes TO {leftover}", null, null, Ct);
             // Hidden from the server's user now: even the query that counts them.
             Assert.Equal(0L, await TenantQueries.CountAsync(server, "SELECT count() FROM system.processes"));
 
             backend.NewTenantStore();
 
             Assert.Equal(0L, await TenantQueries.CountAsync(server, $"SELECT count() FROM system.row_policies WHERE short_name = '{leftover}'"));
+            // Without a policy on the table, the grant would show it every query.
+            Assert.Equal(0L, await TenantQueries.CountAsync(server, $"SELECT count() FROM system.grants WHERE user_name = '{leftover}'"));
             Assert.True(await TenantQueries.CountAsync(server, "SELECT count() FROM system.processes") > 0);
         }
         finally

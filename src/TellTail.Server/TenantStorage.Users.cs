@@ -40,7 +40,13 @@ internal sealed partial class TenantStorage
     // How long a probe of the ClickHouse server's users_without_row_policies_can_read_rows is taken as known, in ms.
     private const long RowPolicyProbeLifetime = 5 * 60 * 1000;
 
-    private (bool LeaveOthers, long At)? _rowPoliciesLeaveOthers;
+    // A tenant's user's name: its database's (Tenant.DatabaseName), telltail_<slug>_<8 hex digits>.
+    private const string TenantUserPattern = "^telltail_[a-z0-9_]+_[0-9a-f]{8}$";
+
+    // A reference, read and written whole by tenants starting at once.
+    private RowPolicyProbe? _rowPoliciesLeaveOthers;
+
+    private sealed record RowPolicyProbe(bool LeaveOthers, long At);
 
     /// <summary>The tenant's user on a database server: <paramref name="purpose"/> is the server's kind, so each has its own password.</summary>
     private DatabaseUser UserOf(Tenant tenant, string purpose)
@@ -293,21 +299,30 @@ internal sealed partial class TenantStorage
             }
             else
             {
-                // Policies made while it was on hide everyone's queries now: all tenants' go, not only this one's.
+                // Grants and policies made while it was on: all tenants' users' go, not only this one's, and the grants first, as
+                // without a policy on the table a grant shows every query. Only tenants' users: named as databases, with no
+                // more than the store's own policy.
                 foreach (var name in await ClickHouseNamesAsync(
-                    server, "SELECT short_name FROM system.row_policies WHERE database = 'system' AND table = 'processes' AND startsWith(short_name, 'telltail_')", cancellationToken))
+                    server, $"SELECT DISTINCT user_name FROM system.grants WHERE database = 'system' AND table = 'processes' AND match(user_name, '{TenantUserPattern}')", cancellationToken))
+                {
+                    await server.ExecuteNonQueryAsync($"REVOKE SELECT ON system.processes FROM {QuoteClickHouse(name)}", null, null, cancellationToken);
+                }
+
+                foreach (var name in await ClickHouseNamesAsync(
+                    server,
+                    $"SELECT short_name FROM system.row_policies WHERE database = 'system' AND table = 'processes' AND match(short_name, '{TenantUserPattern}') AND apply_to_list = [short_name]",
+                    cancellationToken))
                 {
                     await server.ExecuteNonQueryAsync($"DROP ROW POLICY IF EXISTS {QuoteClickHouse(name)} ON system.processes", null, null, cancellationToken);
                 }
-
-                await server.ExecuteNonQueryAsync($"REVOKE SELECT ON system.processes FROM {user.Name}", null, null, cancellationToken);
             }
         }
 
         // The server doesn't show the setting: a policy for the tenant's user on a one-row table of the tenant's tells, by whether
         // the server's user still reads the row. A table of its own for each call, as nodes may race; made as the marker table
         // is (an engine the server's user may use, rows on every replica); the WHERE keeps count() from reading part metadata
-        // past the policy. Known for a few minutes: nodes start many tenants at once, and the setting changes only with a restart.
+        // past the policy. Known for a few minutes, as nodes start many tenants at once: a change of the setting (with a
+        // ClickHouse config reload) is seen as tenants start after that.
         async Task<bool> RowPoliciesLeaveOthersAsync()
         {
             if (_rowPoliciesLeaveOthers is { } known && Environment.TickCount64 - known.At < RowPolicyProbeLifetime)
@@ -322,7 +337,7 @@ internal sealed partial class TenantStorage
                 await server.ExecuteNonQueryAsync($"INSERT INTO {probe} VALUES (1)", null, null, cancellationToken);
                 await server.ExecuteNonQueryAsync($"CREATE ROW POLICY {user.Name} ON {probe} AS RESTRICTIVE FOR SELECT USING 1 TO {user.Name}", null, null, cancellationToken);
                 var leaveOthers = await CountAsync(server, $"SELECT count() FROM {probe} WHERE x = 1", new(), cancellationToken) > 0;
-                _rowPoliciesLeaveOthers = (leaveOthers, Environment.TickCount64);
+                _rowPoliciesLeaveOthers = new(leaveOthers, Environment.TickCount64);
                 return leaveOthers;
             }
             finally
