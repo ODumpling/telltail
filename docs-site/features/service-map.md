@@ -1,6 +1,6 @@
 # Service map
 
-**Service map** (in the sidebar, or from the Traces page, for its time range) draws the services that sent [spans](/features/traces) in a time range and the calls between them, from the spans' parent and child links. No setup: it works on the spans you already send, on both storage backends. A user whose [access policies](/operations/access-policies) filter rows sees a map of the spans they may read only, as if the rest weren't stored: a span whose parent they can't read is an entry into its service from no one, and a client span naming a target (see [below](#how-calls-are-found)) whose answering span they can't read is a call to that target, measured by the client span.
+**Service map** (in the sidebar, or from the Traces page, for its time range) draws the services that sent [spans](/features/traces) in a time range and the calls between them, from the spans' parent and child links. No setup: it works on the spans you already send, on both storage backends. A user whose [access policies](/operations/access-policies) filter rows sees a map of the spans they may read only, as if the rest weren't stored: a span whose parent they can't read is an entry into its service from no one, and a client span naming a target (see [below](#how-calls-are-found)) none of whose answering spans they can read is a call to that target, measured by the client span.
 
 ## How calls are found
 
