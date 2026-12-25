@@ -199,9 +199,8 @@ internal static class IngestRateLimits
     /// <summary>Reads <paramref name="inner"/>, taking what it reads from <paramref name="bytes"/>.</summary>
     private sealed class CountingStream(Stream inner, IngestRateLimit bytes) : Stream
     {
+        // For Position only: one reader at a time, as for any request body.
         private long _read;
-
-        public long BytesRead => Interlocked.Read(ref _read);
 
         public override bool CanRead => inner.CanRead;
 
@@ -211,7 +210,7 @@ internal static class IngestRateLimits
 
         public override long Length => throw new NotSupportedException();
 
-        public override long Position { get => BytesRead; set => throw new NotSupportedException(); }
+        public override long Position { get => _read; set => throw new NotSupportedException(); }
 
         public override int Read(byte[] buffer, int offset, int count) => Count(inner.Read(buffer, offset, count));
 
@@ -235,7 +234,7 @@ internal static class IngestRateLimits
 
         private int Count(int read)
         {
-            Interlocked.Add(ref _read, read);
+            _read += read;
             bytes.Debit(read);
             return read;
         }

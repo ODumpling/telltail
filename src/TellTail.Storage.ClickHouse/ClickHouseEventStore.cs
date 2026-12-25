@@ -97,8 +97,14 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     internal IReadOnlyDictionary<string, string> QuerySettings
     {
         get => _querySettings;
-        set => _querySettings = value.ToDictionary(s => s.Key.ToLowerInvariant(), s => s.Value, StringComparer.Ordinal);
+        // A profile first: ClickHouse applies a request's settings in order, and a profile sets everything it names where
+        // it comes, so after them (configuration lists keys sorted) it would undo the operator's explicit ones. Dictionaries
+        // built and only added to keep their order, which every copy of these (OperatorSettings, ReadSettings) is.
+        set => _querySettings = value.OrderBy(s => s.Key.Equals(ProfileSetting, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ToDictionary(s => s.Key.ToLowerInvariant(), s => s.Value, StringComparer.Ordinal);
     }
+
+    private const string ProfileSetting = "profile";
 
     /// <summary>
     /// Runs <c>SELECT 1</c> under <see cref="QuerySettings"/>, so a setting the server doesn't know, or that the user's
@@ -121,7 +127,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             // one of the store's own a constrained user can't change, which only shows now that a read is checked.
             var message = e.Message.Split('\n')[0].Trim();
             var named = _querySettings.Any(s => message.Contains(s.Key, StringComparison.OrdinalIgnoreCase)
-                || (s.Key == "profile" && message.Contains(s.Value, StringComparison.OrdinalIgnoreCase)));
+                || (s.Key == ProfileSetting && message.Contains(s.Value, StringComparison.OrdinalIgnoreCase)));
             var settings = $"{ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.QuerySettings)} ({string.Join(", ", _querySettings.Keys)})";
             throw new InvalidOperationException(
                 named ? $"ClickHouse refused {settings}: {message}" : $"ClickHouse refused a read under {settings} and the store's own settings: {message}", e);

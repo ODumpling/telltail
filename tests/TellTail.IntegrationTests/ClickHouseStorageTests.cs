@@ -496,6 +496,32 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     }
 
     [Fact]
+    public async Task A_profile_in_the_query_settings_doesnt_undo_the_explicit_ones()
+    {
+        var database = "q" + Guid.NewGuid().ToString("N");
+        var profile = "p370_" + Guid.NewGuid().ToString("N")[..8];
+        using (var admin = new ClickHouseClient(fixture.ConnectionString("default")))
+        {
+            await admin.ExecuteNonQueryAsync($"CREATE SETTINGS PROFILE {profile} SETTINGS max_threads = 7, max_execution_time = 99", null, null, Ct);
+        }
+
+        // In configuration's order: the explicit setting sorts before the profile.
+        var options = new ClickHouseOptions { ConnectionString = fixture.ConnectionString(database), QuerySettings = { ["max_threads"] = "2", ["profile"] = profile } };
+        using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
+        var sent = await store.ReadAsync(
+            "SELECT toString(getSetting('max_threads')), toString(getSetting('max_execution_time'))", null,
+            async r =>
+            {
+                Assert.True(await r.ReadAsync(Ct));
+                return (r.GetString(0), r.GetString(1));
+            },
+            Ct);
+
+        Assert.Equal(("2", "99"), sent);
+        Assert.Equal(TimeSpan.FromSeconds(99), store.QueryExecutionTimeLimit);
+    }
+
+    [Fact]
     public void Query_settings_that_cut_results_short_or_are_not_names_are_refused()
     {
         var options = new ClickHouseOptions
