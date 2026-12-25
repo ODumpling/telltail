@@ -28,14 +28,19 @@ public sealed partial class DuckDbEventStore
     /// <summary>
     /// The tables a snapshot of manifest format <paramref name="format"/> holds, each once: the catalogs; the hot tables;
     /// from format 2 on, the rollup tables (<see cref="SnapshotRollupTables"/>, as hot ones: they are in the same database,
-    /// and a server that predates them refuses the format, never the kind).
+    /// and a server that predates them refuses the format, never the kind); from format 4 on, the rollup segments'
+    /// catalog (<c>rollup_segments</c>, whose files are copied as segment files are).
     /// </summary>
     internal static IReadOnlyList<(string Table, SnapshotTableKind Kind)> SnapshotTables(int format) =>
     [
         .. SnapshotCatalogTables.Select(t => (t, SnapshotTableKind.Catalog)),
         .. SnapshotHotTables.Select(t => (t, SnapshotTableKind.Hot)),
         .. (format >= 2 ? SnapshotRollupTables : []).Select(t => (t, SnapshotTableKind.Hot)),
+        .. (format >= 4 ? SnapshotRollupCatalogTables : []).Select(t => (t, SnapshotTableKind.Catalog)),
     ];
+
+    /// <summary>The rollup segments' catalog, in event data snapshots from manifest format 4 on.</summary>
+    internal static IReadOnlyList<string> SnapshotRollupCatalogTables => ["rollup_segments"];
 
     /// <summary>The file in the data folder that holds <see cref="SnapshotStoreId"/>.</summary>
     public const string StoreIdFile = "snapshot-store-id";
@@ -105,6 +110,12 @@ public sealed partial class DuckDbEventStore
             }
         }
 
+        // Rollup segment files: always local, no sidecars.
+        foreach (var segment in await RollupSegmentsAsync(connection, key: null, from: null, to: null, cancellationToken))
+        {
+            files.Add(new StoreSnapshotFile(segment.Path, segment.Bytes, null, null, Sidecar: false));
+        }
+
         await transaction.CommitAsync(cancellationToken);
         return new StoreSnapshot(_reaper.Hold(files.Select(f => f.Path)), tables, files);
     }
@@ -164,8 +175,12 @@ public sealed partial class DuckDbEventStore
         IReadOnlyList<Core.Rollups.RetentionReach> retention, CancellationToken cancellationToken)
     {
         await _sealLock.WaitAsync(cancellationToken);
+        var rollupLocked = false;
         try
         {
+            // The rollup lock too: no rollup seal pass runs on the rows restored until they are all in.
+            await _rollupLock.WaitAsync(cancellationToken);
+            rollupLocked = true;
             await using var connection = await OpenConnectionAsync(cancellationToken);
             await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
             foreach (var (table, path) in tables)
@@ -193,6 +208,14 @@ public sealed partial class DuckDbEventStore
                             throw new SnapshotException(SnapshotError.Damaged, $"The snapshot's catalog names a file its manifest doesn't have ({sidecar}).");
                         }
                     }
+                }
+            }
+
+            foreach (var segment in await RollupSegmentsAsync(connection, key: null, from: null, to: null, cancellationToken))
+            {
+                if (!segment.Path.StartsWith(RollupSegmentsFolder + "/", StringComparison.Ordinal) || !files.Contains(segment.Path))
+                {
+                    throw new SnapshotException(SnapshotError.Damaged, $"The snapshot's catalog names a rollup segment file its manifest doesn't have ({segment.Path}).");
                 }
             }
 
@@ -245,6 +268,10 @@ public sealed partial class DuckDbEventStore
         finally
         {
             _sealLock.Release();
+            if (rollupLocked)
+            {
+                _rollupLock.Release();
+            }
         }
     }
 

@@ -20,7 +20,7 @@ import {
   type RollupInput,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
-import { formatDateTime } from '@/lib/format'
+import { formatBytes, formatCount, formatDateTime } from '@/lib/format'
 import { useMounted } from '@/lib/use-mounted'
 
 /** How often the list is read again while a rollup is still catching up (or failing), to show how far it has got. */
@@ -122,6 +122,7 @@ export function RollupsPage() {
               <TableHead>Query</TableHead>
               <TableHead>Interval</TableHead>
               <TableHead>Kept</TableHead>
+              <TableHead>Size</TableHead>
               <TableHead>Status</TableHead>
               <TableHead>
                 <span className="sr-only">Actions</span>
@@ -140,6 +141,21 @@ export function RollupsPage() {
 }
 
 const kept = (days: number | null) => (days === null ? 'For good' : days === 1 ? '1 day' : `${days} days`)
+
+function Size({ rollup }: { rollup: Rollup }) {
+  if (rollup.rows === null || rollup.bytes === null) return <span className="text-muted-foreground">–</span>
+  return (
+    <span className="text-sm whitespace-normal">
+      {formatBytes(rollup.bytes)}
+      <span className="mt-1 block text-xs text-muted-foreground">{rollup.rows === 1 ? '1 row' : `${formatCount(rollup.rows)} rows`}</span>
+      {rollup.large && (
+        <span role="note" className="mt-1 block max-w-xs text-xs text-amber-700 dark:text-amber-400">
+          Large: fewer group-by keys, a longer interval or a shorter Keep for would make it smaller.
+        </span>
+      )}
+    </span>
+  )
+}
 
 function Status({ rollup }: { rollup: Rollup }) {
   switch (rollup.status) {
@@ -204,6 +220,9 @@ function RollupRow({ rollup, canEdit, editing, onEdit }: { rollup: Rollup; canEd
       </TableCell>
       <TableCell className="align-top font-mono">{rollup.interval}</TableCell>
       <TableCell className="align-top text-muted-foreground">{kept(rollup.retainDays)}</TableCell>
+      <TableCell className="align-top">
+        <Size rollup={rollup} />
+      </TableCell>
       <TableCell className="align-top">
         <Status rollup={rollup} />
       </TableCell>

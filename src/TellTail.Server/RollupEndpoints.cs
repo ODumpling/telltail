@@ -33,13 +33,14 @@ public static class RollupEndpoints
     {
         var all = await rollups.ListAsync(cancellationToken);
         var progress = await store.ListRollupsAsync(cancellationToken);
-        return TypedResults.Ok(all.Select(r => ToDto(r, progress, options.Value, time.GetUtcNow())));
+        var sizes = await store.RollupSizesAsync(cancellationToken);
+        return TypedResults.Ok(all.Select(r => ToDto(r, progress, options.Value, time.GetUtcNow(), sizes)));
     }
 
     private static async Task<IResult> Get(
         int id, RollupService rollups, IRollupStore store, IOptions<RollupOptions> options, TimeProvider time, CancellationToken cancellationToken) =>
         await rollups.GetAsync(id, cancellationToken) is { } rollup
-            ? TypedResults.Ok(ToDto(rollup, await store.ListRollupsAsync(cancellationToken), options.Value, time.GetUtcNow()))
+            ? TypedResults.Ok(ToDto(rollup, await store.ListRollupsAsync(cancellationToken), options.Value, time.GetUtcNow(), await store.RollupSizesAsync(cancellationToken)))
             : TypedResults.NotFound();
 
     private static async Task<IResult> Create(
@@ -81,7 +82,7 @@ public static class RollupEndpoints
         await audit.RecordAsync(AuditActions.RollupUpdate, Target(rollup), Changes(before, rollup), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         catalog.Invalidate();
-        return TypedResults.Ok(ToDto(rollup, await store.ListRollupsAsync(cancellationToken), options.Value, time.GetUtcNow()));
+        return TypedResults.Ok(ToDto(rollup, await store.ListRollupsAsync(cancellationToken), options.Value, time.GetUtcNow(), await store.RollupSizesAsync(cancellationToken)));
     }
 
     private static async Task<IResult> Rebuild(
@@ -179,9 +180,12 @@ public static class RollupEndpoints
         return parts.Count == 0 ? "No change" : string.Join(". ", parts);
     }
 
-    private static RollupDto ToDto(RollupDefinition rollup, IReadOnlyDictionary<Guid, RollupProgress>? progress, RollupOptions options, DateTimeOffset now)
+    private static RollupDto ToDto(
+        RollupDefinition rollup, IReadOnlyDictionary<Guid, RollupProgress>? progress, RollupOptions options, DateTimeOffset now,
+        IReadOnlyDictionary<Guid, RollupSize>? sizes = null)
     {
         var (shape, error) = RollupService.Parse(rollup);
+        var size = sizes?.GetValueOrDefault(rollup.DataKey);
         DateTimeOffset? builtTo = null;
         var status = "pending";
         if (shape is not null && progress is not null && progress.TryGetValue(rollup.DataKey, out var built) && built.Signature == shape.Signature)
@@ -205,7 +209,10 @@ public static class RollupEndpoints
             builtTo,
             error ?? rollup.BuildError,
             rollup.CreatedAt,
-            rollup.UpdatedAt);
+            rollup.UpdatedAt,
+            size?.Rows,
+            size?.Bytes,
+            size?.Large == true);
     }
 
     /// <param name="Interval">The bucket width as a duration (<c>5m</c>, <c>1h</c>).</param>
@@ -215,6 +222,12 @@ public static class RollupEndpoints
     /// again), or <c>error</c> (its query no longer parses: see <c>Error</c>).
     /// </param>
     /// <param name="BuiltTo">Every bucket before this time is built; null until it starts.</param>
+    /// <param name="Rows">The rows it stores (a row per bucket and group); null until it starts.</param>
+    /// <param name="Bytes">About how many bytes its rows take on disk; null until it starts.</param>
+    /// <param name="Large">
+    /// Whether it stores at least <see cref="RollupSize.LargeBytes"/> or <see cref="RollupSize.LargeRows"/> rows: fewer
+    /// group keys, a longer interval or a shorter retention would make it smaller.
+    /// </param>
     public sealed record RollupDto(
         int Id,
         string Name,
@@ -226,5 +239,8 @@ public static class RollupEndpoints
         DateTimeOffset? BuiltTo,
         string? Error,
         DateTimeOffset CreatedAt,
-        DateTimeOffset UpdatedAt);
+        DateTimeOffset UpdatedAt,
+        long? Rows = null,
+        long? Bytes = null,
+        bool Large = false);
 }

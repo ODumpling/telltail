@@ -56,7 +56,7 @@ How features work: the docs site (`docs-site/`: TQL, API, config, operations) an
 - `Core/Events/EventPredicate` (live tail) is the in-memory twin of `SqlTranslator`: change both.
 - New dialect features go in `ISqlDialect` for both `DuckDbDialect` and `ClickHouseDialect`.
 - Put new query tests in `Conformance/StorageConformanceTests` (runs on embedded, all-sealed, ClickHouse, migrated data).
-- Embedded: segment files are written only by `WriteSegmentFileAsync`; rewrites go through `RewriteAsync` (one catalog swap under the seal lock, files reaped later by `SegmentFileReaper`).
+- Embedded: segment files are written only by `WriteSegmentFileAsync` (rollup segment files only by `WriteRollupSegmentFileAsync`, under `_rollupLock`); rewrites go through `RewriteAsync` (one catalog swap under the seal lock, files reaped later by `SegmentFileReaper`).
 - Bloom sidecars: lower-case with DuckDB `lower()`, never .NET (no false negatives).
 - ClickHouse schema: append-only steps in `ClickHouseSchema`.
 - New leader-only jobs: wrap in `ILeaderElection.RunWhileLeaderAsync`.

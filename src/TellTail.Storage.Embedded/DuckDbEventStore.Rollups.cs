@@ -115,18 +115,35 @@ public sealed partial class DuckDbEventStore : IRollupStore
         return await reader.ReadAsync(cancellationToken) && !reader.IsDBNull(0) ? reader.GetFieldValue<DateTimeOffset>(0) : null;
     }
 
-    public async Task StartRollupAsync(
-        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default)
+    public Task StartRollupAsync(
+        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default) =>
+        UnderRollupLockAsync(async () =>
+        {
+            await using var connection = await OpenConnectionAsync(cancellationToken);
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await RollupCommandAsync(connection, "DELETE FROM rollup_rows WHERE key = $key", cancellationToken, ("key", key));
+            await RollupCommandAsync(connection, "DELETE FROM rollup_state WHERE key = $key", cancellationToken, ("key", key));
+            var files = await DropRollupSegmentsAsync(connection, key, before: null, cancellationToken);
+            await RollupCommandAsync(
+                connection,
+                "INSERT INTO rollup_state (key, signature, watermark, floor) VALUES ($key, $signature, $watermark, $floor)",
+                cancellationToken, ("key", key), ("signature", signature), ("watermark", watermark), ("floor", floor));
+            await transaction.CommitAsync(cancellationToken);
+            _reaper.Retire(files);
+        }, cancellationToken);
+
+    // Runs `change` holding the rollup lock (see DuckDbEventStore.RollupSegments.cs).
+    private async Task UnderRollupLockAsync(Func<Task> change, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await RollupCommandAsync(connection, "DELETE FROM rollup_rows WHERE key = $key", cancellationToken, ("key", key));
-        await RollupCommandAsync(connection, "DELETE FROM rollup_state WHERE key = $key", cancellationToken, ("key", key));
-        await RollupCommandAsync(
-            connection,
-            "INSERT INTO rollup_state (key, signature, watermark, floor) VALUES ($key, $signature, $watermark, $floor)",
-            cancellationToken, ("key", key), ("signature", signature), ("watermark", watermark), ("floor", floor));
-        await transaction.CommitAsync(cancellationToken);
+        await _rollupLock.WaitAsync(cancellationToken);
+        try
+        {
+            await change();
+        }
+        finally
+        {
+            _rollupLock.Release();
+        }
     }
 
     /// <inheritdoc />
@@ -140,9 +157,13 @@ public sealed partial class DuckDbEventStore : IRollupStore
     /// range whose archived segments are more than the cache holds reads them a cacheful at a time (each released before
     /// the next is downloaded, each downloaded once), and adds up their partial aggregates once all are read.
     /// </para>
+    /// <para>
+    /// Files of the rollup the range overlaps (its sealed buckets, <see cref="SealRollupsAsync(DateTimeOffset, CancellationToken)"/>)
+    /// are unsealed first in the same transaction: their rows back in the hot table, then replaced there as any others.
+    /// </para>
     /// </remarks>
     public Task WriteRollupAsync(RollupWrite write, CancellationToken cancellationToken = default) =>
-        RetryScanRaceAsync(() => WriteRollupOnceAsync(write, cancellationToken), cancellationToken);
+        UnderRollupLockAsync(() => RetryScanRaceAsync(() => WriteRollupOnceAsync(write, cancellationToken), cancellationToken), cancellationToken);
 
     private async Task WriteRollupOnceAsync(RollupWrite write, CancellationToken cancellationToken)
     {
@@ -169,6 +190,9 @@ public sealed partial class DuckDbEventStore : IRollupStore
             throw new InvalidOperationException(
                 $"Rollup {write.Key} reaches {progress.Watermark:O} (or has another layout): can't write {write.From:O} to {write.To:O} (advance: {write.Advance}).");
         }
+
+        // Sealed buckets of the range back in the hot table, replaced there below with the rest.
+        var unsealed = await UnsealRollupAsync(connection, write.Key, write.From, write.To, progress.Floor, cancellationToken);
 
         List<List<SegmentFile>> parts = archivedBytes > budget ? [.. SegmentBatches(segments, archived, budget)] : [segments];
         var partial = parts.Count > 1;
@@ -243,6 +267,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
         }
 
         await transaction.CommitAsync(cancellationToken);
+        RetireUnsealed(unsealed);
     }
 
     private static Task DeleteRollupRowsAsync(DuckDBConnection connection, RollupWrite write, CancellationToken cancellationToken) =>
@@ -287,25 +312,38 @@ public sealed partial class DuckDbEventStore : IRollupStore
         await transaction.CommitAsync(cancellationToken);
     }
 
-    public async Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default)
-    {
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await RollupCommandAsync(connection, "DELETE FROM rollup_state WHERE key = $key", cancellationToken, ("key", key));
-        await RollupCommandAsync(connection, "DELETE FROM rollup_rows WHERE key = $key", cancellationToken, ("key", key));
-        await transaction.CommitAsync(cancellationToken);
-    }
+    /// <inheritdoc />
+    /// <remarks>Its sealed files too (deleted once no read is still at them).</remarks>
+    public Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default) =>
+        UnderRollupLockAsync(async () =>
+        {
+            await using var connection = await OpenConnectionAsync(cancellationToken);
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await RollupCommandAsync(connection, "DELETE FROM rollup_state WHERE key = $key", cancellationToken, ("key", key));
+            await RollupCommandAsync(connection, "DELETE FROM rollup_rows WHERE key = $key", cancellationToken, ("key", key));
+            var files = await DropRollupSegmentsAsync(connection, key, before: null, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            _reaper.Retire(files);
+        }, cancellationToken);
 
-    public async Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default)
-    {
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await RollupCommandAsync(
-            connection, "UPDATE rollup_state SET floor = greatest(coalesce(floor, $before), $before) WHERE key = $key", cancellationToken,
-            ("key", key), ("before", before));
-        await RollupCommandAsync(connection, "DELETE FROM rollup_rows WHERE key = $key AND bucket < $before", cancellationToken, ("key", key), ("before", before));
-        await transaction.CommitAsync(cancellationToken);
-    }
+    /// <inheritdoc />
+    /// <remarks>
+    /// Sealed files wholly before <paramref name="before"/> go too; one that straddles it stays whole (its rows before the
+    /// floor are never read: reads start at the floor).
+    /// </remarks>
+    public Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default) =>
+        UnderRollupLockAsync(async () =>
+        {
+            await using var connection = await OpenConnectionAsync(cancellationToken);
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await RollupCommandAsync(
+                connection, "UPDATE rollup_state SET floor = greatest(coalesce(floor, $before), $before) WHERE key = $key", cancellationToken,
+                ("key", key), ("before", before));
+            await RollupCommandAsync(connection, "DELETE FROM rollup_rows WHERE key = $key AND bucket < $before", cancellationToken, ("key", key), ("before", before));
+            var files = await DropRollupSegmentsAsync(connection, key, before, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            _reaper.Retire(files);
+        }, cancellationToken);
 
     /// <inheritdoc />
     /// <remarks>
@@ -332,8 +370,10 @@ public sealed partial class DuckDbEventStore : IRollupStore
 
         await using var command = connection.CreateCommand();
 
-        var stored = $"SELECT {shape.StoredColumns("bucket", "texts", "numbers", "vals")} FROM rollup_rows WHERE key = $r_key"
-            + (aggregation.RowsFrom is null ? "" : " AND bucket >= $r_from") + " AND bucket < $r_to";
+        // The hot rows and the sealed files the rows' range overlaps, listed in this snapshot (the lease keeps them).
+        var files = await RollupSegmentsAsync(connection, aggregation.Key, aggregation.RowsFrom, aggregation.RowsTo, cancellationToken);
+        var stored = $"SELECT {shape.StoredColumns("bucket", "texts", "numbers", "vals")} FROM {RollupStoredRows("r_key", [.. files.Select(f => FullPath(f.Path))])} AS r "
+            + "WHERE " + (aggregation.RowsFrom is null ? "" : "bucket >= $r_from AND ") + "bucket < $r_to";
         command.Parameters.Add(new DuckDBParameter("r_key", aggregation.Key));
         if (aggregation.RowsFrom is { } rowsFrom)
         {
@@ -406,11 +446,14 @@ public sealed partial class DuckDbEventStore : IRollupStore
 
     private async Task<IReadOnlyDictionary<Guid, RollupExport>> ListRollupExportsOnceAsync(CancellationToken cancellationToken)
     {
+        // Entered before the catalog is read: the sealed files listed stay while this reads them.
+        using var lease = _reaper.Enter();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var prints = RowPrints(await RollupSegmentsAsync(connection, key: null, from: null, to: null, cancellationToken));
         await using var command = connection.CreateCommand();
         command.CommandText =
-            $"SELECT s.key, s.watermark, s.signature, s.floor, s.restored, r.rows, r.print FROM rollup_state s LEFT JOIN ({RowPrints}) r ON r.key = s.key";
+            $"SELECT s.key, s.watermark, s.signature, s.floor, s.restored, r.rows, r.print FROM rollup_state s LEFT JOIN ({prints}) r ON r.key = s.key";
         var rollups = new Dictionary<Guid, RollupExport>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -432,6 +475,8 @@ public sealed partial class DuckDbEventStore : IRollupStore
 
     private async Task<RollupExport?> ExportRollupOnceAsync(Guid key, string file, CancellationToken cancellationToken)
     {
+        // Entered before the catalog is read: the sealed files listed stay while this reads them.
+        using var lease = _reaper.Enter();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (await RollupStateAsync(connection, key, cancellationToken) is not { } progress)
@@ -439,13 +484,15 @@ public sealed partial class DuckDbEventStore : IRollupStore
             return null;
         }
 
-        // A GUID's text is a safe literal (COPY takes no parameters).
+        // Literals for the key and floor (COPY takes no parameters): a GUID's text and a timestamp's are safe.
+        var files = await RollupSegmentsAsync(connection, key, from: null, to: null, cancellationToken);
         await RollupCommandAsync(
             connection,
-            $"COPY (SELECT bucket, texts, numbers, vals FROM rollup_rows WHERE key = '{key:D}'::UUID) TO {Literal(file)} (FORMAT parquet, COMPRESSION zstd)",
+            $"COPY (SELECT bucket, texts, numbers, vals FROM ({KeyedStoredRows(files, key)}) WHERE {FloorCondition(progress.Floor)}) "
+            + $"TO {Literal(file)} (FORMAT parquet, COMPRESSION zstd)",
             cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT rows, print FROM ({RowPrints}) WHERE key = $key";
+        command.CommandText = $"SELECT rows, print FROM ({RowPrints(files)}) WHERE key = $key";
         command.Parameters.Add(new DuckDBParameter("key", key));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
@@ -453,10 +500,24 @@ public sealed partial class DuckDbEventStore : IRollupStore
             : new RollupExport(progress, 0, "0");
     }
 
-    // Each rollup's rows and their fingerprint: the sum of DuckDB's hash of each row (as this DuckDB version hashes: a
-    // fingerprint another version made may differ for the same rows, which only copies them again).
-    private const string RowPrints =
-        "SELECT key, count(*) AS rows, CAST(sum(hash(bucket, texts, numbers, vals)) AS VARCHAR) AS print FROM rollup_rows GROUP BY key";
+    // Each rollup's rows (hot and in `files`, from its floor) and their fingerprint: the sum of DuckDB's hash of each row
+    // (as this DuckDB version hashes: a fingerprint another version made may differ for the same rows, which only copies
+    // them again). The same rows hot or sealed give the same fingerprint.
+    private string RowPrints(IReadOnlyList<RollupSegment> files) =>
+        "SELECT r.key, count(*) AS rows, CAST(sum(hash(r.bucket, r.texts, r.numbers, r.vals)) AS VARCHAR) AS print "
+        + $"FROM ({KeyedStoredRows(files, key: null)}) r JOIN rollup_state s ON s.key = r.key WHERE s.floor IS NULL OR r.bucket >= s.floor GROUP BY r.key";
+
+    // Every stored row (of `key`, or all) with its key: the hot ones and those in `files`.
+    private string KeyedStoredRows(IReadOnlyList<RollupSegment> files, Guid? key) =>
+        string.Join(
+            " UNION ALL ",
+            [
+                "SELECT key, bucket, texts, numbers, vals FROM rollup_rows" + (key is { } k ? $" WHERE key = {UuidLiteral(k)}" : ""),
+                .. files.GroupBy(f => f.Key).Select(g =>
+                    $"SELECT {UuidLiteral(g.Key)} AS key, bucket, texts, numbers, vals FROM read_parquet([{string.Join(", ", g.Select(f => Literal(FullPath(f.Path))))}])"),
+            ]);
+
+    private static string FloorCondition(DateTimeOffset? floor) => floor is { } f ? $"bucket >= {TimestampLiteral(f)}" : "true";
 
     private static RollupProgress ProgressOf(System.Data.Common.DbDataReader reader, int first) => new(
         reader.GetFieldValue<DateTimeOffset>(first),

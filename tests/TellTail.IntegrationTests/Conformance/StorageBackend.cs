@@ -144,6 +144,12 @@ public abstract class StorageBackend : IAsyncLifetime
     /// </summary>
     public abstract Task CheckpointAsync(TellTailFactory server);
 
+    /// <summary>
+    /// Called after a rollup pass. The embedded backends whose reads come from segments seal every rollup bucket (of any
+    /// age, up to the watermark or past it) into rollup segment files, so rollup reads come from them too.
+    /// </summary>
+    public virtual Task RollupsBuiltAsync(TellTailFactory server) => Task.CompletedTask;
+
     /// <summary>A server on a new, empty store, with optional settings and service overrides.</summary>
     public Dataset New(IReadOnlyDictionary<string, string>? settings = null, Action<IServiceCollection>? services = null)
     {
@@ -243,6 +249,19 @@ public abstract class StorageBackend : IAsyncLifetime
 /// <summary>Embedded DuckDB: every batch but the last sealed into its own Parquet segment, the last one hot.</summary>
 public class EmbeddedBackend : StorageBackend
 {
+    /// <summary>Seals every rollup bucket the store holds into rollup segment files (and merges them).</summary>
+    protected static async Task SealRollupsAsync(TellTailFactory server)
+    {
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var pass = await store.SealRollupsAsync(DateTimeOffset.UtcNow.AddYears(100), RollupSealing.All, TestContext.Current.CancellationToken);
+        Assert.False(pass.More);
+        var files = await store.ListRollupSegmentsAsync(null, TestContext.Current.CancellationToken);
+        foreach (var (key, size) in await store.RollupSizesAsync(TestContext.Current.CancellationToken))
+        {
+            Assert.Equal(size.Rows, files.Where(f => f.Key == key).Sum(f => f.Rows));
+        }
+    }
+
     public override async Task CheckpointAsync(TellTailFactory server)
     {
         var store = server.Services.GetRequiredService<DuckDbEventStore>();
@@ -259,6 +278,8 @@ public class EmbeddedBackend : StorageBackend
 /// <summary>Embedded DuckDB with every batch sealed: reads come from segments only, every one scanned (no bloom sidecars).</summary>
 public sealed class SealedEmbeddedBackend : EmbeddedBackend
 {
+    public override Task RollupsBuiltAsync(TellTailFactory server) => SealRollupsAsync(server);
+
     protected override Task FinishAsync(Dataset dataset) => CheckpointAsync(dataset.Server);
 
     protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services) =>
@@ -444,6 +465,8 @@ public class ClickHouseBackend : StorageBackend
 /// </summary>
 public sealed class ArchivedEmbeddedBackend : EmbeddedBackend
 {
+    public override Task RollupsBuiltAsync(TellTailFactory server) => SealRollupsAsync(server);
+
     protected override async Task FinishAsync(Dataset dataset)
     {
         await CheckpointAsync(dataset.Server);

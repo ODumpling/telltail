@@ -1,0 +1,258 @@
+using System.Text.Json;
+using TellTail.Core.Events;
+using TellTail.Core.Rollups;
+using TellTail.Query;
+using TellTail.Query.Rollups;
+using TellTail.Storage.Embedded;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// The embedded store's rollup segments (#356): old buckets sealed out of the hot database into Parquet files, read back
+/// as they were, unsealed by a write that replaces their range, and deleted with the rollup, its retention or a rebuild;
+/// a seal that never commits leaves the rows hot and its file for the next open to delete.
+/// </summary>
+public sealed class RollupSegmentTests : IDisposable
+{
+    private const string Query = "select count(*), sum(Bytes), min(Bytes), max(Bytes) group by @Service";
+
+    private static readonly RollupShape Shape = RollupShape.Parse(Query, TimeSpan.FromHours(1));
+
+    // Ten days of events ending 10 days ago (every one of them old enough to seal), two services an hour.
+    private static readonly DateTimeOffset Day0 = new(DateTime.UtcNow.Date.AddDays(-20), TimeSpan.Zero);
+
+    private static readonly DateTimeOffset End = Day0.AddDays(10);
+
+    private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-rollup-segments-").FullName;
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public void Dispose() => Directory.Delete(_dataPath, recursive: true);
+
+    [Fact]
+    public async Task Old_days_are_sealed_and_read_back_as_they_were()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var key = await BuildAsync(store);
+        var hot = await FromRollupAsync(store, key, Day0, End);
+        var hotExport = (await store.ListRollupExportsAsync(Ct))[key];
+        var hotSize = (await store.RollupSizesAsync(Ct))[key];
+        Assert.Equal(480L, hotSize.Rows);
+        Assert.Equal(480L * DuckDbEventStore.RollupHotRowBytes, hotSize.Bytes);
+
+        // Too young: nothing (the last 7 days before now are left hot).
+        Assert.Equal(0, (await store.SealRollupsAsync(Day0.AddDays(7), Ct)).Sealed);
+
+        var pass = await store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct);
+        Assert.Equal((10, 480L, false), (pass.Sealed, pass.Rows, pass.More));
+        Assert.True(pass.Merged >= 1, "the days of a month are merged");
+        var files = await store.ListRollupSegmentsAsync(key, Ct);
+        Assert.Equal(480L, files.Sum(f => f.Rows));
+        Assert.Equal(Day0, files[0].From);
+        Assert.Equal(End, files[^1].To);
+        Assert.All(files, f => Assert.True(File.Exists(Path.Combine(_dataPath, f.Path)), f.Path));
+        Assert.All(files, f => Assert.StartsWith($"{DuckDbEventStore.RollupSegmentsFolder}/{key:D}/seg-", f.Path, StringComparison.Ordinal));
+
+        // The same rows, results and fingerprint; the size from the files.
+        Assert.Equal(hot, await FromRollupAsync(store, key, Day0, End));
+        Assert.Equal(await FromEventsAsync(store, Day0.AddHours(30), End.AddHours(-30)), await FromRollupAsync(store, key, Day0.AddHours(30), End.AddHours(-30)));
+        Assert.Equal(hotExport, (await store.ListRollupExportsAsync(Ct))[key]);
+        var size = (await store.RollupSizesAsync(Ct))[key];
+        Assert.Equal((480L, files.Sum(f => f.Bytes)), (size.Rows, size.Bytes));
+
+        // Exported for a migration: the same rows as all-hot.
+        var exported = await store.ExportRollupAsync(key, Path.Combine(_dataPath, "export.parquet"), Ct);
+        Assert.Equal(hotExport, exported);
+    }
+
+    // A write of a range in a sealed day (late events) loads the day's file back into the hot table and replaces the range
+    // there; the day is sealed again only a day later.
+    [Fact]
+    public async Task A_late_write_into_a_sealed_day_unseals_it()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var key = await BuildAsync(store);
+        await store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct);
+        var sealedFiles = await store.ListRollupSegmentsAsync(key, Ct);
+
+        var late = Day0.AddDays(3).AddHours(5);
+        await store.AppendAsync([Event(late.AddMinutes(30), "api", 7), Event(late.AddMinutes(31), "new", 9)], Ct);
+        await store.WriteRollupAsync(new RollupWrite(key, Shape, late, late.AddHours(1), Advance: false), Ct);
+
+        var overlapping = sealedFiles.Where(f => f.From <= late && f.To > late).ToList();
+        Assert.Single(overlapping);
+        Assert.DoesNotContain(await store.ListRollupSegmentsAsync(key, Ct), f => f.Id == overlapping[0].Id);
+        Assert.False(File.Exists(Path.Combine(_dataPath, overlapping[0].Path)));
+        Assert.Equal(await FromEventsAsync(store, Day0, End), await FromRollupAsync(store, key, Day0, End));
+        Assert.Equal(481L, (await store.RollupSizesAsync(Ct))[key].Rows);
+
+        // Unsealed just now: left hot for a day, then sealed again.
+        Assert.Equal(0, (await store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct)).Sealed);
+        var again = await store.SealRollupsAsync(DateTimeOffset.UtcNow.AddDays(2), Ct);
+        Assert.Equal((overlapping[0].To - overlapping[0].From).Days, again.Sealed);
+        Assert.Equal(481L, (await store.ListRollupSegmentsAsync(key, Ct)).Sum(f => f.Rows));
+        Assert.Equal(await FromEventsAsync(store, Day0, End), await FromRollupAsync(store, key, Day0, End));
+    }
+
+    // A seal that fails before it commits deletes its file and leaves the rows hot; one that a crash stops between
+    // publishing the file and committing leaves an uncataloged file, which the next open deletes.
+    [Fact]
+    public async Task A_seal_that_never_commits_leaves_the_rows_hot_and_no_file()
+    {
+        Guid key;
+        IReadOnlyList<object?[]> expected;
+        var stash = Path.Combine(_dataPath, "stash.parquet");
+        string? published = null;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            key = await BuildAsync(store);
+            expected = await FromRollupAsync(store, key, Day0, End);
+
+            store.RollupSealStep = step => Assert.NotEqual("registered", step);
+            await Assert.ThrowsAnyAsync<Exception>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct));
+            Assert.Empty(await store.ListRollupSegmentsAsync(null, Ct));
+            Assert.Empty(Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.RollupSegmentsFolder), "*", SearchOption.AllDirectories));
+            Assert.Equal(expected, await FromRollupAsync(store, key, Day0, End));
+
+            // "Crash" once the file is published: it stays where it was, uncataloged, beside a temp file.
+            store.RollupSealStep = step =>
+            {
+                if (step == "published")
+                {
+                    published = Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.RollupSegmentsFolder), "*.parquet", SearchOption.AllDirectories).Single();
+                    File.Copy(published, stash);
+                    throw new InvalidOperationException("crash");
+                }
+            };
+            await Assert.ThrowsAsync<InvalidOperationException>(() => store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct));
+        }
+
+        File.Move(stash, published!);
+        await File.WriteAllTextAsync(published + ".tmp", "partial", Ct);
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            Assert.False(File.Exists(published));
+            Assert.False(File.Exists(published + ".tmp"));
+            Assert.Equal(expected, await FromRollupAsync(store, key, Day0, End));
+            Assert.Equal(480L, (await store.RollupSizesAsync(Ct))[key].Rows);
+        }
+    }
+
+    // Retention deletes the files wholly before its boundary (one straddling it stays, read from the floor); deleting a
+    // rollup and starting it again (a rebuild) delete its files.
+    [Fact]
+    public async Task Expire_delete_and_start_remove_the_files()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var key = await BuildAsync(store);
+        await store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct);
+        var files = await store.ListRollupSegmentsAsync(key, Ct);
+
+        // Into the first file: it straddles the floor (or it is a day of its own, wholly before it).
+        var floor = Day0.AddHours(12);
+        await store.ExpireRollupAsync(key, floor, Ct);
+        Assert.Equal(files.Where(f => f.To > floor).Select(f => f.Id), (await store.ListRollupSegmentsAsync(key, Ct)).Select(f => f.Id));
+        Assert.Equal(await FromEventsAsync(store, floor, End), await FromRollupAsync(store, key, floor, End));
+
+        // A write into the straddling file loads back only its rows from the floor on.
+        await store.WriteRollupAsync(new RollupWrite(key, Shape, Day0.AddHours(20), Day0.AddHours(21), Advance: false), Ct);
+        Assert.Equal(await FromEventsAsync(store, floor, End), await FromRollupAsync(store, key, floor, End));
+        Assert.Equal(480L - 24, (await store.RollupSizesAsync(Ct))[key].Rows);
+
+        await store.SealRollupsAsync(DateTimeOffset.UtcNow.AddDays(2), Ct);
+        var left = await store.ListRollupSegmentsAsync(key, Ct);
+        Assert.NotEmpty(left);
+        var past = left.Max(f => f.To);
+        await store.ExpireRollupAsync(key, past, Ct);
+        Assert.Empty(await store.ListRollupSegmentsAsync(key, Ct));
+        Assert.All(left, f => Assert.False(File.Exists(Path.Combine(_dataPath, f.Path)), f.Path));
+
+        // Started again (a rebuild), and deleted.
+        foreach (var change in new Func<Guid, Task>[]
+        {
+            k => store.StartRollupAsync(k, Shape.Signature, Day0, cancellationToken: Ct),
+            k => store.DeleteRollupAsync(k, Ct),
+        })
+        {
+            var other = await BuildAsync(store, append: false);
+            await store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct);
+            var sealedFiles = await store.ListRollupSegmentsAsync(other, Ct);
+            Assert.NotEmpty(sealedFiles);
+            await change(other);
+            Assert.Empty(await store.ListRollupSegmentsAsync(other, Ct));
+            Assert.All(sealedFiles, f => Assert.False(File.Exists(Path.Combine(_dataPath, f.Path)), f.Path));
+        }
+    }
+
+    // A read that listed a file keeps it while it runs, though a write unseals it meanwhile.
+    [Fact]
+    public async Task Files_a_read_listed_stay_until_it_ends()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var key = await BuildAsync(store);
+        await store.SealRollupsAsync(DateTimeOffset.UtcNow, Ct);
+        var files = await store.ListRollupSegmentsAsync(key, Ct);
+
+        using (store.EnterReaderForTests())
+        {
+            await store.WriteRollupAsync(new RollupWrite(key, Shape, Day0, End, Advance: false), Ct);
+            Assert.Empty(await store.ListRollupSegmentsAsync(key, Ct));
+            Assert.All(files, f => Assert.True(File.Exists(Path.Combine(_dataPath, f.Path)), f.Path));
+        }
+
+        Assert.All(files, f => Assert.False(File.Exists(Path.Combine(_dataPath, f.Path)), f.Path));
+        Assert.Equal(await FromEventsAsync(store, Day0, End), await FromRollupAsync(store, key, Day0, End));
+    }
+
+    // A rollup built over the ten days (events appended first unless `append` is false), its key.
+    private static async Task<Guid> BuildAsync(DuckDbEventStore store, bool append = true)
+    {
+        if (append)
+        {
+            var events = new List<LogEvent>();
+            for (var hour = Day0; hour < End; hour = hour.AddHours(1))
+            {
+                events.Add(Event(hour.AddMinutes(10), "api", hour.Hour * 10));
+                events.Add(Event(hour.AddMinutes(20), "web", hour.Hour + 1));
+            }
+
+            await store.AppendAsync(events, Ct);
+        }
+
+        var key = Guid.NewGuid();
+        await store.StartRollupAsync(key, Shape.Signature, Day0, cancellationToken: Ct);
+        await store.WriteRollupAsync(new RollupWrite(key, Shape, Day0, End, Advance: true), Ct);
+        return key;
+    }
+
+    private static async Task<IReadOnlyList<object?[]>> FromRollupAsync(DuckDbEventStore store, Guid key, DateTimeOffset from, DateTimeOffset to)
+    {
+        var query = TqlParser.ParseAggregate(Query + " order by @Service");
+        return (await store.AggregateRollupAsync(
+            new RollupAggregation
+            {
+                Key = key,
+                Match = RollupMatcher.Match(query, Shape)!,
+                Events = new EventAggregation { Query = query, From = from, To = to, Limit = 100 },
+                RowsFrom = from,
+                RowsTo = to,
+            },
+            Ct)).Rows;
+    }
+
+    private static async Task<IReadOnlyList<object?[]>> FromEventsAsync(DuckDbEventStore store, DateTimeOffset from, DateTimeOffset to) =>
+        (await store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate(Query + " order by @Service"), From = from, To = to, Limit = 100 }, Ct)).Rows;
+
+    private static LogEvent Event(DateTimeOffset at, string service, int bytes) => new()
+    {
+        Id = Guid.CreateVersion7(at),
+        Timestamp = at,
+        IngestedAt = at,
+        Level = "Information",
+        MessageTemplate = "m",
+        Message = "m",
+        TemplateHash = 1,
+        Service = service,
+        Attributes = new Dictionary<string, JsonElement> { ["Bytes"] = JsonSerializer.SerializeToElement(bytes) },
+    };
+}

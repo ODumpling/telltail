@@ -17,6 +17,9 @@ const requests: Rollup = {
   error: null,
   createdAt: '2026-12-07T00:00:00Z',
   updatedAt: '2026-12-07T00:00:00Z',
+  rows: 1_234_567,
+  bytes: 3_250_000,
+  large: false,
 }
 
 const bytes: Rollup = {
@@ -29,6 +32,9 @@ const bytes: Rollup = {
   retainDays: 400,
   status: 'building',
   builtTo: '2026-06-01T00:00:00Z',
+  rows: 250_000_000,
+  bytes: 2.5 * 1024 ** 3,
+  large: true,
 }
 
 const broken: Rollup = {
@@ -39,6 +45,9 @@ const broken: Rollup = {
   query: 'select count(*) group by $user',
   status: 'error',
   builtTo: null,
+  rows: null,
+  bytes: null,
+  large: false,
   error: 'A rollup can’t group by a computed field.',
 }
 
@@ -82,7 +91,12 @@ describe('Rollups', () => {
     expect(rows[0]).toHaveTextContent('For good')
     expect(rows[0]).toHaveTextContent(`ReadyBuilt to ${new Date(requests.builtTo!).toLocaleString()}`)
     expect(rows[1]).toHaveTextContent('400 days')
+    expect(rows[0]).toHaveTextContent(`3.1 MB${(1_234_567).toLocaleString()} rows`)
+    expect(within(rows[0]).queryByRole('note')).not.toBeInTheDocument()
     expect(rows[1]).toHaveTextContent('Building')
+    expect(rows[1]).toHaveTextContent(`2.5 GB${(250_000_000).toLocaleString()} rows`)
+    expect(within(rows[1]).getByRole('note')).toHaveTextContent('Large: fewer group-by keys, a longer interval or a shorter Keep for would make it smaller.')
+    expect(within(rows[2]).getAllByRole('cell')[4]).toHaveTextContent('–')
     expect(rows[2]).toHaveTextContent('Invalid')
     expect(within(rows[2]).getByRole('alert')).toHaveTextContent('A rollup can’t group by a computed field.')
     expect(screen.queryByRole('button', { name: 'New rollup' })).not.toBeInTheDocument()
