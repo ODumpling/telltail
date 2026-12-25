@@ -11,7 +11,7 @@ const plan: TemplateImportResult = {
   createOnly: false,
   applied: false,
   valid: true,
-  summary: { create: 1, update: 1, unchanged: 1, skip: 0, invalid: 0 },
+  summary: { create: 1, update: 2, unchanged: 1, skip: 0, invalid: 0, delete: 0 },
   items: [
     { kind: 'signal', name: 'Errors', action: 'update', changes: [{ field: 'filter', before: "@Level = 'Error'", after: "@Level = 'Fatal'" }], warnings: [], errors: {} },
     { kind: 'dashboard', name: 'Ops', action: 'unchanged', changes: [], warnings: [], errors: {} },
@@ -21,6 +21,14 @@ const plan: TemplateImportResult = {
       action: 'create',
       changes: [{ field: 'name', before: null, after: 'Pager' }, { field: 'kind', before: null, after: 'pagerduty' }],
       warnings: ['Needs its token (never in templates): enter it under Alerts → Channels; until then it doesn’t deliver.'],
+      errors: {},
+    },
+    {
+      kind: 'rollup',
+      name: 'Levels',
+      action: 'update',
+      changes: [{ field: 'interval', before: '5m', after: '1h' }],
+      warnings: ['Its query or interval changes what its buckets hold: its buckets are built again (until then, queries read the events).'],
       errors: {},
     },
   ],
@@ -84,17 +92,18 @@ describe('Settings > Templates', () => {
     await user.click(screen.getByRole('button', { name: 'Preview changes' }))
 
     const region = await screen.findByRole('region', { name: 'Import plan' })
-    expect(within(region).getByRole('status')).toHaveTextContent('Preview: 1 to create, 1 to update, 1 unchanged. Nothing is saved until you apply.')
+    expect(within(region).getByRole('status')).toHaveTextContent('Preview: 1 to create, 2 to update, 1 unchanged. Nothing is saved until you apply.')
     const rows = within(region).getAllByRole('row')
     expect(rows[1]).toHaveTextContent("UpdateSignalErrorsfilter: @Level = 'Error' → @Level = 'Fatal'")
     expect(rows[2]).toHaveTextContent('UnchangedDashboardOps')
     expect(rows[3]).toHaveTextContent('CreateChannelPagername, kindNeeds its token')
+    expect(rows[4]).toHaveTextContent('UpdateRollupLevelsinterval: 5m → 1hIts query or interval changes what its buckets hold')
     expect(calls.filter((c) => c.method === 'POST')).toEqual([
       { url: '/api/templates/import?dryRun=true', method: 'POST', body: [bundle, { kind: 'Dashboard', version: 1, spec: { title: 'Ops' } }] },
     ])
 
     await user.click(screen.getByRole('button', { name: 'Apply' }))
-    expect(await screen.findByText('Applied: 1 created, 1 updated, 1 unchanged.')).toBeInTheDocument()
+    expect(await screen.findByText('Applied: 1 created, 2 updated, 1 unchanged.')).toBeInTheDocument()
     expect(screen.queryByRole('region', { name: 'Import plan' })).not.toBeInTheDocument()
     expect(screen.getByText(/Channel “Pager”: Needs its token/)).toBeInTheDocument()
     expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual(['/api/templates/import?dryRun=true', '/api/templates/import'])
@@ -141,7 +150,7 @@ describe('Settings > Templates', () => {
   it('downloads the chosen kinds as one bundle', async () => {
     const user = userEvent.setup()
     const calls = stub({
-      'GET /api/templates/export?kinds=signals,alerts': () => new Response('{"kind":"Bundle","version":1}\n', { headers: { 'Content-Type': 'application/json' } }),
+      'GET /api/templates/export?kinds=signals,alerts,rollups': () => new Response('{"kind":"Bundle","version":1}\n', { headers: { 'Content-Type': 'application/json' } }),
     })
 
     renderApp('/settings/templates')
@@ -152,7 +161,7 @@ describe('Settings > Templates', () => {
     await waitFor(() => expect(saved).toHaveLength(1))
     expect(saved[0].name).toMatch(/^telltail-templates-\d{8}T\d{6}Z\.json$/)
     expect(await saved[0].blob.text()).toBe('{"kind":"Bundle","version":1}\n')
-    expect(calls.some((c) => c.url === '/api/templates/export?kinds=signals,alerts')).toBe(true)
+    expect(calls.some((c) => c.url === '/api/templates/export?kinds=signals,alerts,rollups')).toBe(true)
   })
 
   it('is for Editors: Viewers don’t see it', async () => {

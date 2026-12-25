@@ -1,0 +1,16 @@
+{{- if .Values.templates.files }}
+{{- if .Values.templates.configMap }}
+{{- fail "templates.files and templates.configMap are mutually exclusive: inline the template files, or name your own ConfigMap" }}
+{{- end }}
+# templates.files: the template files (Templates:Directory), mounted at /etc/telltail/templates.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "telltail.fullname" . }}-templates
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+data:
+  {{- range $name, $document := .Values.templates.files }}
+  {{ $name }}: {{ if kindIs "string" $document }}{{ $document | quote }}{{ else }}{{ $document | toJson | quote }}{{ end }}
+  {{- end }}
+{{- end }}
