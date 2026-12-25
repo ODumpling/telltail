@@ -175,6 +175,7 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         await File.WriteAllTextAsync(leftover, "{}", Ct);
         var (there, said) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
         Assert.True(there == 0 && said.Contains("There already: acme.", StringComparison.Ordinal), said);
+        Assert.Contains("What its move left (its state file) is deleted now.", said, StringComparison.Ordinal);
         Assert.False(File.Exists(leftover));
 
         await using var server = TellTailFactory.WithDataPath(_data, after);

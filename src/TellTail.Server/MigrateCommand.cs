@@ -175,7 +175,7 @@ public static class MigrateCommand
             if (failed.Count + unfinished.Count + left.Count > 0)
             {
                 await error.WriteLineAsync(
-                    "Solve the problems above, then run this again: what was cut off goes on, and of what is there already only what a move left is deleted.");
+                    "Solve the problems above, then run this again: what was cut off goes on, and of what is there already only what a move left is finished. An enabled tenant's database users are made by the server as it starts it, not by running this again.");
             }
 
             return failed.Count + unfinished.Count + left.Count > 0 ? 1 : 0;
