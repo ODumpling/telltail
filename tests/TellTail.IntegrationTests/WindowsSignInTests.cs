@@ -302,9 +302,12 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         var server = Server(("AutoProvision", "true"));
         var admin = server.CreateAuthenticatedClient();
 
-        await SignInAsync(server, new FakeWindowsAccount(@"CORP\jill", $"{Domain}-1111", [EditorsGroup, $"{Domain}-513"]));
+        await SignInAsync(server, new FakeWindowsAccount(
+            @"CORP\jill", $"{Domain}-1111", [EditorsGroup, "S-1-5-64-10", "S-1-18-1", "S-1-5-2", "S-1-16-8192", $"{Domain}-513", "S-1-5-11"]));
         var jill = (await Users(admin)).Single(u => u.UserName == "jill");
-        Assert.Equal([EditorsGroup, $"{Domain}-513"], jill.Groups);
+
+        // Not those that say how they logged on (NTLM, asserted identity, network, integrity): who they are only.
+        Assert.Equal([EditorsGroup, $"{Domain}-513", "S-1-5-11"], jill.Groups);
         Assert.Equal("Windows", jill.GroupsProvider);
 
         _directory.Add("alice", "unused", groups: [DirectoryAdmins], dn: AliceDn);

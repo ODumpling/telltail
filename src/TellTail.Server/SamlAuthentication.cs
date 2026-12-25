@@ -202,8 +202,7 @@ public static class SamlAuthentication
         SamlServiceProvider saml,
         SamlReplayGuard replays,
         IAuditLog audit,
-        MetadataDbContext db,
-        IOptions<SamlOptions> options,
+        TimeProvider time,
         ILogger<SamlServiceProvider> logger,
         CancellationToken cancellationToken)
     {
@@ -228,66 +227,16 @@ public static class SamlAuthentication
             return await RefuseAsync(audit, null, validation.Refusal ?? "invalid response", cancellationToken);
         }
 
-        if (!await replays.TryUseAsync("assertion", identity.Issuer, assertionId, validation.ExpiresAt, cancellationToken))
+        // The groups stay with the assertion's record until the browser comes back for /complete: its URL can't carry many.
+        var recordedUntil = new[] { validation.ExpiresAt, time.GetUtcNow() + SamlServiceProvider.TicketLifetime }.Max();
+        if (!await replays.TryUseAsync("assertion", identity.Issuer, assertionId, recordedUntil, cancellationToken, identity.Groups))
         {
             logger.LogWarning("SAML response refused: assertion {AssertionId} was used before (replayed)", assertionId);
             return await RefuseAsync(audit, identity, "the assertion was used before (replayed)", cancellationToken);
         }
 
-        if (TicketGroupsLength(identity.Groups) > MaxTicketGroupsLength)
-        {
-            // Those the role mapping or a policy lists are always carried, the rest as far as they fit.
-            var policyGroups = await db.AccessPolicies.AsNoTracking().Select(p => p.Groups).ToListAsync(cancellationToken);
-            var kept = TicketGroups(identity.Groups, [.. options.Value.Roles.Values.SelectMany(v => v), .. policyGroups.SelectMany(g => g)]);
-            logger.LogWarning(
-                "SAML sign-in of {NameId}: {RoleAttribute} has {Count} values, more than the sign-in carries ({Max} characters); kept {Kept}, those the role mapping or an access policy lists first",
-                identity.NameId,
-                options.Value.RoleAttribute,
-                identity.Groups.Length,
-                MaxTicketGroupsLength,
-                kept.Length);
-            identity = identity with { Groups = kept };
-        }
-
-        return new SeeOther($"{CompletePath}?ticket={Uri.EscapeDataString(saml.ProtectTicket(identity))}");
-    }
-
-    /// <summary>
-    /// Most characters the groups take (as JSON) in the ticket the assertion consumer hands to <see cref="CompletePath"/>
-    /// in its URL, which a server or proxy may cap at 8 KB with the rest of the request line.
-    /// </summary>
-    internal const int MaxTicketGroupsLength = 3072;
-
-    private static int TicketGroupsLength(IEnumerable<string> groups) => groups.Sum(g => JsonEncodedText.Encode(g).EncodedUtf8Bytes.Length + 3);
-
-    /// <summary>
-    /// The groups the ticket carries: all those <paramref name="listed"/> names (the role mapping's values and the groups
-    /// policies list), so a policy never stops applying for want of room, then the others as far as they fit in
-    /// <see cref="MaxTicketGroupsLength"/>, each kept in the order sent.
-    /// </summary>
-    internal static string[] TicketGroups(IReadOnlyList<string> groups, IReadOnlyCollection<string> listed)
-    {
-        var kept = new HashSet<string>(StringComparer.Ordinal);
-        var length = 0;
-        foreach (var group in groups.Where(g => new PolicyGroups.Stored([g]).NamesAny(listed)))
-        {
-            if (kept.Add(group))
-            {
-                length += TicketGroupsLength([group]);
-            }
-        }
-
-        foreach (var group in groups)
-        {
-            var size = TicketGroupsLength([group]);
-            if (!kept.Contains(group) && length + size <= MaxTicketGroupsLength)
-            {
-                kept.Add(group);
-                length += size;
-            }
-        }
-
-        return [.. groups.Where(kept.Contains)];
+        var ticketed = identity with { Groups = [], AssertionId = assertionId };
+        return new SeeOther($"{CompletePath}?ticket={Uri.EscapeDataString(saml.ProtectTicket(ticketed))}");
     }
 
     /// <summary>Signs in the identity of a validated response, when this browser started the sign-in it answers.</summary>
@@ -322,6 +271,17 @@ public static class SamlAuthentication
         if (!await replays.TryUseAsync("request", identity.Issuer, identity.RequestId, time.GetUtcNow() + SamlServiceProvider.StateLifetime, cancellationToken))
         {
             return await RefuseAsync(audit, identity, "the sign-in request was used before", cancellationToken);
+        }
+
+        if (identity.AssertionId is { } assertionId)
+        {
+            if (await replays.GroupsAsync(identity.Issuer, assertionId, cancellationToken) is not { } groups)
+            {
+                logger.LogWarning("SAML sign-in refused for {NameId}: the groups of assertion {AssertionId} are no longer recorded", identity.NameId, assertionId);
+                return await RefuseAsync(audit, identity, "the sign-in took too long (its groups are no longer recorded)", cancellationToken);
+            }
+
+            identity = identity with { Groups = [.. groups] };
         }
 
         var signedIn = await signIn.SignInAsync(identity, cancellationToken);
@@ -538,7 +498,7 @@ public static class SamlAuthentication
             {
                 logger.LogWarning(
                     "SAML sign-in of {UserName}: the identity provider left {Attribute} out of the assertion (too many groups) and points elsewhere for them;"
-                    + " the user's groups stay as recorded before. Have it send only the groups TellTail needs",
+                    + " the user's groups stay as recorded before (none yet: while an access policy lists groups, they read nothing). Have it send only the groups TellTail needs",
                     user.UserName,
                     Options.RoleAttribute);
             }

@@ -37,8 +37,11 @@ public sealed partial class AccessControlTests
     [InlineData("s-1-5-21-1-2-3-1107", "S-1-5-21-1-2-3-1107", true)]
     [InlineData("S-1-5-21-1-2-3-1107", "S-1-5-21-1-2-3-11070", false)]
     [InlineData(" contractors ", "contractors", false)]
-    public void A_listed_group_names_a_stored_one_by_value_dn_group_name_or_sid(string listed, string stored, bool matches) =>
+    public void A_listed_group_names_a_stored_one_by_value_dn_group_name_or_sid(string listed, string stored, bool matches)
+    {
         Assert.Equal(matches, PolicyGroups.Matches(listed, stored));
+        Assert.Equal(matches, new PolicyGroups.Listed([listed, "unrelated", "CN=Other,DC=corp", "S-1-5-21-9-9-9-1"]).Names(stored));
+    }
 
     [Fact]
     public async Task Policy_groups_are_validated_and_their_changes_audited()

@@ -498,6 +498,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         var usedSaml = modelBuilder.Entity<UsedSamlMessage>();
         usedSaml.Property(m => m.Id).HasMaxLength(UsedSamlMessage.IdLength);
         usedSaml.HasIndex(m => m.ExpiresAt);
+        usedSaml.Property(m => m.Groups).HasConversion((ValueConverter)StringListConverter, StringListComparer);
 
         var audit = modelBuilder.Entity<AuditEntry>();
         audit.Property(e => e.ActorType).HasConversion<string>().HasMaxLength(16);

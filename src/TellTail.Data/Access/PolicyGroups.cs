@@ -84,6 +84,63 @@ public static partial class PolicyGroups
         public bool NamesAny(IEnumerable<string> listed) => !IsEmpty && listed.Any(Names);
     }
 
+    /// <summary>
+    /// Groups policies or a role mapping list, indexed to tell which of many stored groups they name (<see cref="Matches"/>)
+    /// without parsing each listed DN again for every stored group.
+    /// </summary>
+    public sealed class Listed
+    {
+        private readonly HashSet<string> _values;
+        private readonly HashSet<string> _sids = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _dns = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _names = new(StringComparer.OrdinalIgnoreCase);
+
+        public Listed(IEnumerable<string> listed)
+        {
+            ArgumentNullException.ThrowIfNull(listed);
+            _values = new HashSet<string>(listed, StringComparer.Ordinal);
+            foreach (var group in _values)
+            {
+                var trimmed = group.Trim();
+                if (trimmed.Length == 0)
+                {
+                    continue;
+                }
+
+                if (IsSid(trimmed))
+                {
+                    _sids.Add(trimmed);
+                }
+                else if (DistinguishedNames.IsDn(trimmed))
+                {
+                    _dns.Add(DistinguishedNames.NormalizeDn(trimmed));
+                }
+                else
+                {
+                    _names.Add(trimmed);
+                }
+            }
+        }
+
+        /// <summary>Whether one of the listed groups names the stored group <paramref name="stored"/>.</summary>
+        public bool Names(string stored)
+        {
+            if (_values.Contains(stored))
+            {
+                return true;
+            }
+
+            if (IsSid(stored))
+            {
+                return _sids.Contains(stored.Trim());
+            }
+
+            return DistinguishedNames.IsDn(stored)
+                && (_dns.Contains(DistinguishedNames.NormalizeDn(stored))
+                    || (_names.Count > 0 && DistinguishedNames.FirstRdnValue(stored) is { } name && _names.Contains(name)));
+        }
+    }
+
     /// <summary>Whether <paramref name="value"/> is a SID (<c>S-1-5-21-…</c>).</summary>
     public static bool IsSid(string value) => SidPattern().IsMatch(value.Trim());
 
@@ -171,7 +228,8 @@ public static partial class PolicyGroups
             return distinct;
         }
 
-        var named = distinct.Where(g => new Stored([g]).NamesAny(listed)).ToHashSet(StringComparer.Ordinal);
+        var index = new Listed(listed);
+        var named = distinct.Where(index.Names).ToHashSet(StringComparer.Ordinal);
         var kept = distinct.Where(named.Contains).Concat(distinct.Where(g => !named.Contains(g))).Take(TellTailUser.MaxGroups).ToHashSet(StringComparer.Ordinal);
         dropped += distinct.Count - kept.Count;
 

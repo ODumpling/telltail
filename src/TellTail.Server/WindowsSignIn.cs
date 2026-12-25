@@ -143,6 +143,23 @@ internal enum WindowsGroupKind
 /// </summary>
 internal sealed partial record WindowsGroups(IReadOnlyCollection<string> Sids, IReadOnlyDictionary<string, string> NameSids, IReadOnlyList<string> Dns)
 {
+    /// <summary>
+    /// Whether <paramref name="sid"/> is one a token holds for how this logon happened rather than for who the user is:
+    /// the authentication package (<c>S-1-5-64-*</c>: NTLM, SChannel, Digest), asserted identity (<c>S-1-18-*</c>), the
+    /// logon session (<c>S-1-5-5-*</c>), the integrity level (<c>S-1-16-*</c>), or the logon type (<c>S-1-5-2</c> network,
+    /// <c>-3</c> batch, <c>-4</c> interactive, <c>-6</c> service, <c>-14</c> remote interactive). Not recorded as the
+    /// user's groups (#363): they would change between a Kerberos and an NTLM sign-in.
+    /// </summary>
+    public static bool DescribesTheLogon(string sid)
+    {
+        var value = sid.Trim().ToUpperInvariant();
+        return value.StartsWith("S-1-5-64-", StringComparison.Ordinal)
+            || value.StartsWith("S-1-18-", StringComparison.Ordinal)
+            || value.StartsWith("S-1-5-5-", StringComparison.Ordinal)
+            || value.StartsWith("S-1-16-", StringComparison.Ordinal)
+            || value is "S-1-5-2" or "S-1-5-3" or "S-1-5-4" or "S-1-5-6" or "S-1-5-14";
+    }
+
     public static WindowsGroupKind KindOf(string configured)
     {
         var value = configured.Trim();
@@ -515,7 +532,8 @@ internal sealed class WindowsSignIn(
             }
         }
 
-        // Token SIDs, and with LdapGroups the directory's group DNs; a DOMAIN\Group the role mapping names counts as its SID.
+        // Token SIDs (but those of how they logged on), and with LdapGroups the directory's group DNs; a DOMAIN\Group the
+        // role mapping names counts as its SID.
         await ExternalSignIn.ApplyGroupsAsync(
             db,
             audit,
@@ -524,7 +542,7 @@ internal sealed class WindowsSignIn(
             Mapping,
             "Windows",
             user,
-            groups!.Sids.Concat(groups.Dns),
+            groups!.Sids.Where(sid => !WindowsGroups.DescribesTheLogon(sid)).Concat(groups.Dns),
             Options.Roles.Values.SelectMany(v => v).Concat(groups.NameSids.Values),
             cancellationToken);
 

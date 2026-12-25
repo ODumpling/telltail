@@ -172,11 +172,10 @@ public sealed class SamlTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task Groups_beyond_what_the_sign_in_url_carries_are_left_out_keeping_those_mapped_or_listed_first()
+    public async Task Hundreds_of_groups_are_all_recorded_though_the_sign_in_url_carries_none_of_them()
     {
         var server = Server(("AutoProvision", "true"), ("RoleAttribute", "role"), ("Roles:Editor:0", "editors"));
         var admin = server.CreateAuthenticatedClient();
-        (await admin.PostAsJsonAsync("/api/access-policies", new { name = "Contractors", groups = new[] { "contractors" } }, Ct)).EnsureSuccessStatusCode();
         var many = Enumerable.Range(0, 300).Select(i => $"{i:D3}-{new string('g', 40)}").ToList();
 
         var (browser, _) = await SignInAsync(
@@ -184,20 +183,7 @@ public sealed class SamlTests : IAsyncDisposable
 
         Assert.Equal("Editor", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
         var groups = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "m").Groups;
-        Assert.Equal(["contractors", "editors"], groups.TakeLast(2));
-        Assert.InRange(groups.Count, 3, many.Count - 1);
-        Assert.Equal(many[..(groups.Count - 2)], groups.Take(groups.Count - 2));
-    }
-
-    [Fact]
-    public void The_sign_in_url_carries_every_listed_group_even_beyond_its_budget()
-    {
-        var listed = Enumerable.Range(0, 100).Select(i => $"listed-{i:D3}-{new string('l', 40)}").ToList();
-        var others = Enumerable.Range(0, 10).Select(i => $"other-{i}").ToList();
-
-        var kept = SamlAuthentication.TicketGroups([.. others, .. listed], listed);
-
-        Assert.Equal(listed, kept);
+        Assert.Equal([.. many, "contractors", "editors"], groups);
     }
 
     [Fact]

@@ -314,8 +314,12 @@ internal sealed class SamlIdentityProvider(
 /// The identity provider left the groups out for being too many (Microsoft Entra ID's <c>groups.link</c> attribute instead):
 /// the user's groups as recorded before stay.
 /// </param>
+/// <param name="AssertionId">
+/// In the ticket to <c>/complete</c>, the assertion whose recorded groups (<see cref="SamlReplayGuard.GroupsAsync"/>) stand
+/// in for <see cref="Groups"/>, which the ticket leaves empty: its URL can't carry many.
+/// </param>
 internal sealed record SamlIdentity(
-    string RequestId, string Issuer, string NameId, string? NameIdFormat, string? UserName, string? Email, string[] Groups, bool GroupsOmitted = false);
+    string RequestId, string Issuer, string NameId, string? NameIdFormat, string? UserName, string? Email, string[] Groups, bool GroupsOmitted = false, string? AssertionId = null);
 
 /// <summary>A validated assertion (<see cref="Identity"/>), or why the response was refused.</summary>
 internal sealed record SamlValidation(SamlIdentity? Identity, string? AssertionId, DateTimeOffset ExpiresAt, string? Refusal);
@@ -809,10 +813,14 @@ internal sealed class SamlServiceProvider(
 /// </summary>
 internal sealed class SamlReplayGuard(MetadataDbContext db, TimeProvider time, ILogger<SamlReplayGuard> logger)
 {
-    /// <summary>Records <paramref name="id"/> of <paramref name="kind"/> from <paramref name="issuer"/>; false when it was used already (or couldn't be recorded).</summary>
-    public async Task<bool> TryUseAsync(string kind, string issuer, string id, DateTimeOffset expiresAt, CancellationToken cancellationToken)
+    /// <summary>
+    /// Records <paramref name="id"/> of <paramref name="kind"/> from <paramref name="issuer"/>, with an assertion's
+    /// <paramref name="groups"/> for <see cref="GroupsAsync"/>; false when it was used already (or couldn't be recorded).
+    /// </summary>
+    public async Task<bool> TryUseAsync(
+        string kind, string issuer, string id, DateTimeOffset expiresAt, CancellationToken cancellationToken, IReadOnlyList<string>? groups = null)
     {
-        var key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{kind}\n{issuer}\n{id}")));
+        var key = Key(kind, issuer, id);
         var now = time.GetUtcNow();
         await db.UsedSamlMessages.Where(m => m.ExpiresAt < now).ExecuteDeleteAsync(cancellationToken);
         if (await db.UsedSamlMessages.AnyAsync(m => m.Id == key, cancellationToken))
@@ -820,7 +828,7 @@ internal sealed class SamlReplayGuard(MetadataDbContext db, TimeProvider time, I
             return false;
         }
 
-        db.UsedSamlMessages.Add(new UsedSamlMessage { Id = key, ExpiresAt = expiresAt.ToUniversalTime() });
+        db.UsedSamlMessages.Add(new UsedSamlMessage { Id = key, ExpiresAt = expiresAt.ToUniversalTime(), Groups = groups is null ? null : [.. groups] });
         try
         {
             await db.SaveChangesAsync(cancellationToken);
@@ -834,4 +842,18 @@ internal sealed class SamlReplayGuard(MetadataDbContext db, TimeProvider time, I
             return false;
         }
     }
+
+    /// <summary>The groups <see cref="TryUseAsync"/> recorded with assertion <paramref name="id"/>, or null when there are none (any more).</summary>
+    public async Task<List<string>?> GroupsAsync(string issuer, string id, CancellationToken cancellationToken)
+    {
+        var key = Key("assertion", issuer, id);
+        var now = time.GetUtcNow();
+        return await db.UsedSamlMessages.AsNoTracking()
+            .Where(m => m.Id == key && m.ExpiresAt >= now)
+            .Select(m => m.Groups)
+            .FirstOrDefaultAsync(cancellationToken);
+    }
+
+    private static string Key(string kind, string issuer, string id) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{kind}\n{issuer}\n{id}")));
 }

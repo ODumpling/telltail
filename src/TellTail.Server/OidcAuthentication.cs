@@ -264,7 +264,7 @@ public static class OidcAuthentication
             {
                 logger.LogWarning(
                     "OIDC sign-in of {UserName}: the identity provider left the {Claim} claim out of the token (too many groups) and points elsewhere for them;"
-                    + " the user's groups stay as recorded before. Have it send only the groups TellTail needs",
+                    + " the user's groups stay as recorded before (none yet: while an access policy lists groups, they read nothing). Have it send only the groups TellTail needs",
                     user.UserName,
                     Options.RoleClaim);
             }
