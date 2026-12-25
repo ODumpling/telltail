@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using DuckDB.NET.Data;
 using TellTail.Core.Rollups;
+using TellTail.Query.Rollups;
 
 namespace TellTail.Storage.Embedded;
 
@@ -161,13 +162,25 @@ public sealed partial class DuckDbEventStore
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var to = day.AddDays(1);
         var range = $"key = {UuidLiteral(key)} AND bucket >= {TimestampLiteral(day)} AND bucket < {TimestampLiteral(to)}";
+        RollupFileLayout layout;
         await using (var count = connection.CreateCommand())
         {
-            count.CommandText = $"SELECT count(*) FROM rollup_rows WHERE {range}";
-            if (Convert.ToInt64(await count.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) == 0)
+            // The lists' lengths: the shape's, the same in every row of a key (a file's columns hold them flat).
+            count.CommandText = "SELECT count(*), min(len(texts)), max(len(texts)), min(len(numbers)), max(len(numbers)), min(len(vals)), max(len(vals)) "
+                + $"FROM rollup_rows WHERE {range}";
+            await using var reader = await count.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            if (reader.GetInt64(0) == 0)
             {
                 return 0;
             }
+
+            if (reader.GetInt64(1) != reader.GetInt64(2) || reader.GetInt64(3) != reader.GetInt64(4) || reader.GetInt64(5) != reader.GetInt64(6))
+            {
+                throw new InvalidDataException($"Rollup {key}'s rows of {day:yyyy-MM-dd} differ in their lists' lengths.");
+            }
+
+            layout = new RollupFileLayout((int)reader.GetInt64(1), (int)reader.GetInt64(3), (int)reader.GetInt64(5));
         }
 
         var sealedAt = DateTimeOffset.UtcNow;
@@ -176,7 +189,7 @@ public sealed partial class DuckDbEventStore
         var commitStarted = false;
         try
         {
-            written = await WriteRollupSegmentFileAsync(connection, key, id, $"SELECT bucket, texts, numbers, vals FROM rollup_rows WHERE {range}", cancellationToken);
+            written = await WriteRollupSegmentFileAsync(connection, key, id, $"SELECT {layout.FromLists} FROM rollup_rows WHERE {range}", cancellationToken);
             await ExecuteAsync(connection, $"DELETE FROM rollup_rows WHERE {range}", cancellationToken);
             await RegisterRollupSegmentAsync(connection, id, key, written, day, to, sealedAt, cancellationToken);
             RollupSealStep?.Invoke("registered");
@@ -286,7 +299,7 @@ public sealed partial class DuckDbEventStore
         try
         {
             written = await WriteRollupSegmentFileAsync(
-                connection, key, id, $"SELECT bucket, texts, numbers, vals FROM read_parquet([{string.Join(", ", run.Select(f => Literal(FullPath(f.Path))))}])",
+                connection, key, id, $"SELECT * FROM read_parquet([{string.Join(", ", run.Select(f => Literal(FullPath(f.Path))))}])",
                 cancellationToken);
             if (written.Rows != run.Sum(f => f.Rows))
             {
@@ -316,10 +329,10 @@ public sealed partial class DuckDbEventStore
     }
 
     /// <summary>
-    /// Writes a rollup segment file: <paramref name="rows"/> (columns <c>bucket</c>, <c>texts</c>, <c>numbers</c>,
-    /// <c>vals</c>), sorted, zstd Parquet, to a temp file that is flushed to disk and then given its final name
-    /// (<c>segments/rollups/&lt;key&gt;/seg-&lt;id&gt;.parquet</c>). The only writer of rollup segment files; uncataloged
-    /// until the caller registers it, so a crash leaves it for the next open to delete.
+    /// Writes a rollup segment file: <paramref name="rows"/> (columns <c>bucket</c>, then the lists' items flat:
+    /// <see cref="RollupFileLayout"/>), sorted, zstd Parquet, to a temp file that is flushed to disk and then given its
+    /// final name (<c>segments/rollups/&lt;key&gt;/seg-&lt;id&gt;.parquet</c>). The only writer of rollup segment files;
+    /// uncataloged until the caller registers it, so a crash leaves it for the next open to delete.
     /// </summary>
     private async Task<RollupSegmentFile> WriteRollupSegmentFileAsync(
         DuckDBConnection connection, Guid key, Guid id, string rows, CancellationToken cancellationToken)
@@ -333,7 +346,7 @@ public sealed partial class DuckDbEventStore
             long count;
             await using (var copy = connection.CreateCommand())
             {
-                copy.CommandText = $"COPY ({rows} ORDER BY bucket, texts, numbers) TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd)";
+                copy.CommandText = $"COPY ({rows} ORDER BY ALL) TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd)";
                 await copy.ExecuteNonQueryAsync(cancellationToken);
             }
 
@@ -430,9 +443,10 @@ public sealed partial class DuckDbEventStore
             return files;
         }
 
+        var layout = await RollupFileLayoutAsync(connection, files[0], cancellationToken);
         await RollupCommandAsync(
             connection,
-            $"INSERT INTO rollup_rows (key, bucket, texts, numbers, vals) SELECT $key, bucket, texts, numbers, vals "
+            $"INSERT INTO rollup_rows (key, bucket, texts, numbers, vals) SELECT $key, {layout.Lists} "
             + $"FROM read_parquet([{string.Join(", ", files.Select(f => Literal(FullPath(f.Path))))}])"
             + (floor is null ? "" : " WHERE bucket >= $floor"),
             cancellationToken, floor is { } fl ? [("key", key), ("floor", fl)] : [("key", key)]);
@@ -493,13 +507,25 @@ public sealed partial class DuckDbEventStore
     }
 
     /// <summary>
-    /// The rows of rollup <paramref name="key"/> stored in the hot table and in <paramref name="files"/> (full paths), as
-    /// one relation of <c>bucket</c>, <c>texts</c>, <c>numbers</c>, <c>vals</c> (hot rows filtered by <c>$<paramref name="keyParameter"/></c>).
+    /// The rows of a rollup of <paramref name="shape"/> stored in the hot table (those of key
+    /// <c>$<paramref name="keyParameter"/></c>) and in <paramref name="files"/> (full paths) that meet
+    /// <paramref name="condition"/> (on <c>bucket</c>), as one query of the shape's columns (<see cref="RollupShape.Columns"/>).
+    /// The files' columns are read as they are: a list read from Parquet costs several times the same values in columns.
     /// </summary>
-    private static string RollupStoredRows(string keyParameter, IReadOnlyList<string> files) =>
-        $"(SELECT bucket, texts, numbers, vals FROM rollup_rows WHERE key = ${keyParameter}"
-        + (files.Count == 0 ? "" : $" UNION ALL SELECT bucket, texts, numbers, vals FROM read_parquet([{string.Join(", ", files.Select(Literal))}])")
-        + ")";
+    private static string RollupStoredRows(RollupShape shape, string keyParameter, IReadOnlyList<string> files, string condition) =>
+        $"SELECT {shape.StoredColumns("bucket", "texts", "numbers", "vals")} FROM rollup_rows WHERE key = ${keyParameter} AND {condition}"
+        + (files.Count == 0 ? "" : $" UNION ALL SELECT {string.Join(", ", shape.Columns)} FROM read_parquet([{string.Join(", ", files.Select(Literal))}]) WHERE {condition}");
+
+    // The layout of a rollup's files, from one of them (each of a key's has its shape's).
+    private async Task<RollupFileLayout> RollupFileLayoutAsync(DuckDBConnection connection, RollupSegment file, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT count(*) FILTER (WHERE regexp_full_match(name, 't[0-9]+')), count(*) FILTER (WHERE regexp_full_match(name, 'n[0-9]+')), "
+            + $"count(*) FILTER (WHERE regexp_full_match(name, 'v[0-9]+')) FROM parquet_schema({Literal(FullPath(file.Path))})";
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return new RollupFileLayout((int)reader.GetInt64(0), (int)reader.GetInt64(1), (int)reader.GetInt64(2));
+    }
 
     /// <inheritdoc />
     /// <remarks>
@@ -599,3 +625,27 @@ internal sealed record RollupSealing(TimeSpan Age, TimeSpan? Reseal, bool ToWate
 
 /// <summary>What a rollup seal pass did: days sealed, merged files written, rows sealed; whether more is waiting (<paramref name="More"/>).</summary>
 public sealed record RollupSealResult(int Sealed, int Merged, long Rows, bool More);
+
+/// <summary>
+/// A rollup segment file's columns: <c>bucket</c>, then the rows' lists flat, the shape's own columns
+/// (<see cref="TellTail.Query.Rollups.RollupShape.Columns"/>): <paramref name="Texts"/> text keys <c>t0</c>..,
+/// <paramref name="Numbers"/> number keys <c>n0</c>.. and <paramref name="States"/> states <c>v0</c>...
+/// </summary>
+internal sealed record RollupFileLayout(int Texts, int Numbers, int States)
+{
+    /// <summary>A hot row's columns as a file's: <c>bucket, texts[1] AS t0, ...</c>.</summary>
+    public string FromLists => string.Join(
+        ", ",
+        [
+            "bucket",
+            .. Enumerable.Range(0, Texts).Select(i => string.Create(CultureInfo.InvariantCulture, $"texts[{i + 1}] AS t{i}")),
+            .. Enumerable.Range(0, Numbers).Select(i => string.Create(CultureInfo.InvariantCulture, $"numbers[{i + 1}] AS n{i}")),
+            .. Enumerable.Range(0, States).Select(i => string.Create(CultureInfo.InvariantCulture, $"vals[{i + 1}] AS v{i}")),
+        ]);
+
+    /// <summary>A file's columns as a hot row's: <c>bucket, [t0, ...]::VARCHAR[] AS texts, ...</c>.</summary>
+    public string Lists => $"bucket, {List("t", Texts)}::VARCHAR[] AS texts, {List("n", Numbers)}::DOUBLE[] AS numbers, {List("v", States)}::DOUBLE[] AS vals";
+
+    private static string List(string prefix, int count) =>
+        "[" + string.Join(", ", Enumerable.Range(0, count).Select(i => prefix + i.ToString(CultureInfo.InvariantCulture))) + "]";
+}

@@ -372,8 +372,8 @@ public sealed partial class DuckDbEventStore : IRollupStore
 
         // The hot rows and the sealed files the rows' range overlaps, listed in this snapshot (the lease keeps them).
         var files = await RollupSegmentsAsync(connection, aggregation.Key, aggregation.RowsFrom, aggregation.RowsTo, cancellationToken);
-        var stored = $"SELECT {shape.StoredColumns("bucket", "texts", "numbers", "vals")} FROM {RollupStoredRows("r_key", [.. files.Select(f => FullPath(f.Path))])} AS r "
-            + "WHERE " + (aggregation.RowsFrom is null ? "" : "bucket >= $r_from AND ") + "bucket < $r_to";
+        var stored = RollupStoredRows(
+            shape, "r_key", [.. files.Select(f => FullPath(f.Path))], (aggregation.RowsFrom is null ? "" : "bucket >= $r_from AND ") + "bucket < $r_to");
         command.Parameters.Add(new DuckDBParameter("r_key", aggregation.Key));
         if (aggregation.RowsFrom is { } rowsFrom)
         {
@@ -450,7 +450,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
         using var lease = _reaper.Enter();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var prints = RowPrints(await RollupSegmentsAsync(connection, key: null, from: null, to: null, cancellationToken));
+        var prints = await RowPrintsAsync(connection, await RollupSegmentsAsync(connection, key: null, from: null, to: null, cancellationToken), cancellationToken);
         await using var command = connection.CreateCommand();
         command.CommandText =
             $"SELECT s.key, s.watermark, s.signature, s.floor, s.restored, r.rows, r.print FROM rollup_state s LEFT JOIN ({prints}) r ON r.key = s.key";
@@ -488,11 +488,11 @@ public sealed partial class DuckDbEventStore : IRollupStore
         var files = await RollupSegmentsAsync(connection, key, from: null, to: null, cancellationToken);
         await RollupCommandAsync(
             connection,
-            $"COPY (SELECT bucket, texts, numbers, vals FROM ({KeyedStoredRows(files, key)}) WHERE {FloorCondition(progress.Floor)}) "
+            $"COPY (SELECT bucket, texts, numbers, vals FROM ({await KeyedStoredRowsAsync(connection, files, key, cancellationToken)}) WHERE {FloorCondition(progress.Floor)}) "
             + $"TO {Literal(file)} (FORMAT parquet, COMPRESSION zstd)",
             cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT rows, print FROM ({RowPrints(files)}) WHERE key = $key";
+        command.CommandText = $"SELECT rows, print FROM ({await RowPrintsAsync(connection, files, cancellationToken)}) WHERE key = $key";
         command.Parameters.Add(new DuckDBParameter("key", key));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
@@ -503,19 +503,23 @@ public sealed partial class DuckDbEventStore : IRollupStore
     // Each rollup's rows (hot and in `files`, from its floor) and their fingerprint: the sum of DuckDB's hash of each row
     // (as this DuckDB version hashes: a fingerprint another version made may differ for the same rows, which only copies
     // them again). The same rows hot or sealed give the same fingerprint.
-    private string RowPrints(IReadOnlyList<RollupSegment> files) =>
+    private async Task<string> RowPrintsAsync(DuckDBConnection connection, IReadOnlyList<RollupSegment> files, CancellationToken cancellationToken) =>
         "SELECT r.key, count(*) AS rows, CAST(sum(hash(r.bucket, r.texts, r.numbers, r.vals)) AS VARCHAR) AS print "
-        + $"FROM ({KeyedStoredRows(files, key: null)}) r JOIN rollup_state s ON s.key = r.key WHERE s.floor IS NULL OR r.bucket >= s.floor GROUP BY r.key";
+        + $"FROM ({await KeyedStoredRowsAsync(connection, files, key: null, cancellationToken)}) r JOIN rollup_state s ON s.key = r.key "
+        + "WHERE s.floor IS NULL OR r.bucket >= s.floor GROUP BY r.key";
 
-    // Every stored row (of `key`, or all) with its key: the hot ones and those in `files`.
-    private string KeyedStoredRows(IReadOnlyList<RollupSegment> files, Guid? key) =>
-        string.Join(
-            " UNION ALL ",
-            [
-                "SELECT key, bucket, texts, numbers, vals FROM rollup_rows" + (key is { } k ? $" WHERE key = {UuidLiteral(k)}" : ""),
-                .. files.GroupBy(f => f.Key).Select(g =>
-                    $"SELECT {UuidLiteral(g.Key)} AS key, bucket, texts, numbers, vals FROM read_parquet([{string.Join(", ", g.Select(f => Literal(FullPath(f.Path))))}])"),
-            ]);
+    // Every stored row (of `key`, or all) with its key, its items as lists: the hot ones and those in `files`.
+    private async Task<string> KeyedStoredRowsAsync(DuckDBConnection connection, IReadOnlyList<RollupSegment> files, Guid? key, CancellationToken cancellationToken)
+    {
+        var parts = new List<string> { "SELECT key, bucket, texts, numbers, vals FROM rollup_rows" + (key is { } k ? $" WHERE key = {UuidLiteral(k)}" : "") };
+        foreach (var group in files.GroupBy(f => f.Key))
+        {
+            var layout = await RollupFileLayoutAsync(connection, group.First(), cancellationToken);
+            parts.Add($"SELECT {UuidLiteral(group.Key)} AS key, {layout.Lists} FROM read_parquet([{string.Join(", ", group.Select(f => Literal(FullPath(f.Path))))}])");
+        }
+
+        return string.Join(" UNION ALL ", parts);
+    }
 
     private static string FloorCondition(DateTimeOffset? floor) => floor is { } f ? $"bucket >= {TimestampLiteral(f)}" : "true";
 
