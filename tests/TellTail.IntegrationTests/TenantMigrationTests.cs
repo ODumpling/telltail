@@ -227,12 +227,18 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         Assert.Contains("once it is enabled, or run the same command again", output, StringComparison.Ordinal);
         after["Tenants:DatabaseUsers:Secret"] = "the tenants' database users' secret, for the moves' tests";
 
-        // Only to its own database, as a start does.
+        // Only to its own database, as a start does; with its state file not deletable either (a folder in its place), both are
+        // left, and the audit log still finds the users among them.
         using (var server = new ClickHouse.Driver.ClickHouseClient(new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(after["Storage:ClickHouse:ConnectionString"]) { Database = "default" }.ConnectionString))
         {
             await server.ExecuteNonQueryAsync($"RENAME TABLE {tenant.DatabaseName}.{TenantStorage.OwnerTable} TO {tenant.DatabaseName}.away", cancellationToken: Ct);
+            var stuck = EventMigrationState.PathIn(storage.AsServer(tenant).DataPath);
+            Directory.CreateDirectory(stuck);
             (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");
             Assert.True(exitCode == 1 && output.Contains("isn't there, or isn't marked as its own", StringComparison.Ordinal), output);
+            Assert.Contains("couldn't be deleted", output, StringComparison.Ordinal);
+            Assert.Contains("And its database users couldn't be made", output, StringComparison.Ordinal);
+            Directory.Delete(stuck);
             await server.ExecuteNonQueryAsync($"RENAME TABLE {tenant.DatabaseName}.away TO {tenant.DatabaseName}.{TenantStorage.OwnerTable}", cancellationToken: Ct);
         }
 
@@ -244,7 +250,7 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         Assert.Equal("events → ClickHouse: there already; its databases handed to its users", details[0].Details);
         Assert.Contains("isn't there, or isn't marked as its own", details[1].Details, StringComparison.Ordinal);
         Assert.Contains("Secret must be set", details[2].Details, StringComparison.Ordinal);
-        Assert.All(details.Skip(1).Take(2), d => Assert.StartsWith("events → ClickHouse: there already; left to do: its database users couldn't be made", d.Details, StringComparison.Ordinal));
+        Assert.All(details.Skip(1).Take(2), d => Assert.Contains("; left to do: ", d.Details, StringComparison.Ordinal));
 
         // Once: a later run, which checks them again, finds nothing left to record.
         (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--all-tenants");

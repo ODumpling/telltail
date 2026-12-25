@@ -245,7 +245,7 @@ public static class MigrateCommand
                 try
                 {
                     usersLeft = (await registry.LastAuditAsync(TenantAuditActions.TenantMigrate, tenant, CancellationToken.None))?.Details is { } last
-                        && last.Contains($"left to do: {UsersNotMade}", StringComparison.Ordinal);
+                        && last.Contains("; left to do: ", StringComparison.Ordinal) && last.Contains(UsersNotMade, StringComparison.Ordinal);
                 }
                 catch (Exception e)
                 {
