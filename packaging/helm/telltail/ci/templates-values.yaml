@@ -1,0 +1,17 @@
+# Template files inline (templates.files): a signal and a rollup the startup apply manages.
+templates:
+  files:
+    rollups.json: |
+      {
+        "kind": "Bundle",
+        "version": 1,
+        "rollups": [
+          { "name": "Requests by level", "query": "select count(*) group by @Level", "interval": "5m", "retainDays": 400 }
+        ]
+      }
+    errors.json:
+      kind: Signal
+      version: 1
+      spec:
+        title: Errors
+        filter: "@Level = 'Error'"

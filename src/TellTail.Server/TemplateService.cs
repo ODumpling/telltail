@@ -14,6 +14,7 @@ using TellTail.Data.Audit;
 using TellTail.Data.Computed;
 using TellTail.Data.Dashboards;
 using TellTail.Data.Reports;
+using TellTail.Data.Rollups;
 using TellTail.Data.Signals;
 using TellTail.Data.Users;
 
@@ -28,14 +29,20 @@ public enum TemplateKinds
     Dashboards = 2,
     Channels = 4,
     Alerts = 8,
-    Reports = 16,
-    All = Signals | Dashboards | Channels | Alerts | Reports,
+    Rollups = 16,
+    Reports = 32,
+    All = Signals | Dashboards | Channels | Alerts | Rollups | Reports,
 }
 
 /// <param name="DryRun">Work out and check every change, then roll it all back.</param>
 /// <param name="CreateOnly">Only create what is missing: objects that exist (by name) are skipped, never updated.</param>
 /// <param name="Actor">Who the audit entries name; null: the request's user.</param>
 /// <param name="Source">Where the templates came from, for the audit entry (<c>API</c>, a directory).</param>
+/// <param name="Manage">
+/// A startup apply of the template directory (ignored with <paramref name="CreateOnly"/>): the rollups it declares are
+/// marked as managed by it (<see cref="RollupDefinition.ManagedBy"/>), and the managed rollups it no longer declares are
+/// deleted, the one change an import makes beyond what it holds.
+/// </param>
 /// <param name="Alerts">
 /// The importer's view of alert rules when an access policy may restrict them (#181): the rules they create or update
 /// run as them, and one they can't see is never updated; nor is a signal, channel or dashboard they may not change
@@ -57,6 +64,7 @@ public sealed record TemplateImportOptions(
     AuditActor? Actor = null,
     string Source = "API",
     AlertAccess? Alerts = null,
+    bool Manage = false,
     ReportOwner? Owner = null,
     bool OwnersFromTemplate = false);
 
@@ -66,11 +74,12 @@ public sealed record TemplateChange(string Field, string? Before, string? After)
 /// <summary>
 /// What an import does (or would do) with one object of the template.
 /// </summary>
-/// <param name="Kind"><c>signal</c>, <c>dashboard</c>, <c>channel</c>, <c>alert</c> or <c>report</c>.</param>
+/// <param name="Kind"><c>signal</c>, <c>dashboard</c>, <c>channel</c>, <c>alert</c>, <c>rollup</c> or <c>report</c>.</param>
 /// <param name="Name">Its title (name for channels), as in the template.</param>
 /// <param name="Action">
-/// <c>create</c>, <c>update</c>, <c>unchanged</c> or <c>skip</c> (exists, and the import only creates); with errors, what
-/// it would have been.
+/// <c>create</c>, <c>update</c>, <c>unchanged</c>, <c>skip</c> (exists, and the import only creates) or <c>delete</c> (a
+/// managed rollup the startup template directory no longer declares: <see cref="TemplateImportOptions.Manage"/>); with
+/// errors, what it would have been.
 /// </param>
 /// <param name="Changes">The fields a create sets or an update changes (secrets never appear).</param>
 /// <param name="Warnings">Things to do after the import, such as a channel that needs a secret entered.</param>
@@ -84,7 +93,8 @@ public sealed record TemplateItem(
     IReadOnlyDictionary<string, string[]> Errors);
 
 /// <param name="Invalid">Objects with errors (counted in their action too).</param>
-public sealed record TemplateSummary(int Create, int Update, int Unchanged, int Skip, int Invalid);
+/// <param name="Delete">Managed rollups a startup apply deletes (<see cref="TemplateImportOptions.Manage"/>).</param>
+public sealed record TemplateSummary(int Create, int Update, int Unchanged, int Skip, int Invalid, int Delete = 0);
 
 /// <summary>
 /// The outcome of an import, or the plan of a dry run. <c>Applied</c>: the changes were saved (all of them, in one
@@ -93,7 +103,7 @@ public sealed record TemplateSummary(int Create, int Update, int Unchanged, int 
 public sealed record TemplateImportResult(bool DryRun, bool CreateOnly, bool Applied, bool Valid, TemplateSummary Summary, IReadOnlyList<TemplateItem> Items);
 
 /// <summary>
-/// Exports signals, dashboards, notification channels, alert rules and scheduled reports as templates
+/// Exports signals, dashboards, notification channels, alert rules, rollups and scheduled reports as templates
 /// (<see cref="TemplateBundle"/>), and
 /// imports them: each object is matched by name (ignoring case) and created, updated or left unchanged, in one transaction
 /// (all or nothing), with references between them resolved by name. Every change goes through the object's own service,
@@ -108,6 +118,8 @@ public sealed partial class TemplateService(
     NotificationChannelService channelService,
     AlertRuleService ruleService,
     ReportService reportService,
+    RollupService rollupService,
+    RollupCatalog rollupCatalog,
     IAuditLog audit,
     TemplateGate gate,
     ILookupNormalizer normalizer,
@@ -120,6 +132,8 @@ public sealed partial class TemplateService(
     private readonly NotificationChannelService _channels = channelService;
     private readonly AlertRuleService _rules = ruleService;
     private readonly ReportService _reports = reportService;
+    private readonly RollupService _rollups = rollupService;
+    private readonly RollupCatalog _rollupCatalog = rollupCatalog;
     private readonly IAuditLog _audit = audit;
     private readonly TemplateGate _gate = gate;
     private readonly ILookupNormalizer _normalizer = normalizer;
@@ -137,6 +151,7 @@ public sealed partial class TemplateService(
     /// (<see cref="ReportRunner"/>) until an Editor saves it.
     /// </summary>
     public const string NeedsOwner = "Needs an owner: it doesn't run until an Editor saves it.";
+    public const string RollupItem = "rollup";
 
     /// <summary>Longest value shown in a change.</summary>
     public const int MaxChangeValueLength = 300;
@@ -161,6 +176,8 @@ public sealed partial class TemplateService(
         }
 
         var reports = kinds.HasFlag(TemplateKinds.Reports) ? await _reports.ListAsync(cancellationToken) : null;
+        var rollups = kinds.HasFlag(TemplateKinds.Rollups) ? await _db.Rollups.AsNoTracking().ToListAsync(cancellationToken) : null;
+
         var plugins = channels is null ? null : await PluginNamesAsync(cancellationToken);
 
         // Among all reports (every Editor sees their titles): one the exporter leaves out still makes the name ambiguous.
@@ -170,6 +187,7 @@ public sealed partial class TemplateService(
         Duplicates(ChannelItem, channels?.Select(c => c.Name));
         Duplicates(AlertItem, rules?.Select(r => r.Title));
         Duplicates(ReportItem, reports?.Select(r => r.Title));
+        Duplicates(RollupItem, rollups?.Select(r => r.Name));
         if (duplicates.Count > 0)
         {
             return (null, duplicates);
@@ -186,6 +204,7 @@ public sealed partial class TemplateService(
             dashboards?.Select(ToTemplate).ToList(),
             channels?.Select(c => ToTemplate(c, plugins!)).ToList(),
             rules?.Select(ToTemplate).ToList(),
+            rollups?.Select(ToTemplate).ToList(),
             reports?.Select(ToTemplate).ToList()), []);
 
         void Duplicates(string kind, IEnumerable<string>? names)
@@ -199,8 +218,9 @@ public sealed partial class TemplateService(
 
     /// <summary>
     /// Creates or updates every object of <paramref name="bundle"/> (signals, then channels, dashboards, alert rules and
-    /// reports, so references resolve to objects created in the same import), in one transaction: saved only if every object is
-    /// valid (and not a dry run), else rolled back. Audited per object and once for the import.
+    /// rollups and reports, so references resolve to objects created in the same import), in one transaction: saved only
+    /// if every object is valid (and not a dry run), else rolled back. Audited per object and once for the import. A
+    /// startup apply (<see cref="TemplateImportOptions.Manage"/>) also deletes the managed rollups it no longer declares.
     /// </summary>
     public async Task<TemplateImportResult> ImportAsync(
         TemplateBundle bundle, TemplateImportOptions options, CancellationToken cancellationToken = default)
@@ -222,8 +242,9 @@ public sealed partial class TemplateService(
             items.Count(i => i.Action == "update"),
             items.Count(i => i.Action == "unchanged"),
             items.Count(i => i.Action == "skip"),
-            items.Count(i => i.Errors.Count > 0));
-        if (applied && (options.Actor is null || summary.Create + summary.Update > 0))
+            items.Count(i => i.Errors.Count > 0),
+            items.Count(i => i.Action == "delete"));
+        if (applied && (options.Actor is null || summary.Create + summary.Update + summary.Delete > 0))
         {
             // An import by hand is always recorded; a startup apply only when it changed something.
             await _audit.RecordAsync(
@@ -233,6 +254,11 @@ public sealed partial class TemplateService(
                 actor: options.Actor,
                 cancellationToken: cancellationToken);
             await held.Transaction.CommitAsync(cancellationToken);
+            if (items.Any(i => i.Kind == RollupItem && i.Action is "create" or "update" or "delete"))
+            {
+                // Queries on this node read the rollups as they are now (other nodes within the catalog's max age).
+                _rollupCatalog.Invalidate();
+            }
         }
         else
         {
@@ -243,11 +269,12 @@ public sealed partial class TemplateService(
         return new TemplateImportResult(options.DryRun, options.CreateOnly, applied, valid, summary, items);
     }
 
-    /// <summary><c>Created 1, updated 2, unchanged 3, skipped 0</c> (and the invalid ones, if any).</summary>
+    /// <summary><c>Created 1, updated 2, unchanged 3, skipped 0</c> (and the deleted and invalid ones, if any).</summary>
     public static string Describe(TemplateSummary summary) =>
         string.Create(
             CultureInfo.InvariantCulture,
             $"Created {summary.Create}, updated {summary.Update}, unchanged {summary.Unchanged}, skipped {summary.Skip}")
+        + (summary.Delete > 0 ? string.Create(CultureInfo.InvariantCulture, $", deleted {summary.Delete}") : "")
         + (summary.Invalid > 0 ? string.Create(CultureInfo.InvariantCulture, $"; {summary.Invalid} invalid") : "");
 
     private async Task<Dictionary<int, string>> PluginNamesAsync(CancellationToken cancellationToken) =>
@@ -422,6 +449,21 @@ public sealed partial class TemplateService(
             ? new AnomalyTemplate(rule.AnomalySensitivity, AlertCondition.Name(rule.AnomalyDirection), AlertDuration.Format(rule.AnomalyMinHistory), rule.AnomalyMinDeviation)
             : null);
 
+    public static RollupTemplate ToTemplate(RollupDefinition rollup) =>
+        new(rollup.Name, rollup.Query, AlertDuration.Format(rollup.Interval), rollup.RetainDays, rollup.Description);
+
+    /// <summary>
+    /// A rollup as an import compares it: its template, and <c>Managed</c> (true, or null: not) so that a startup apply
+    /// that marks one as managed is an update.
+    /// </summary>
+    private sealed record RollupState(string Name, string Query, string Interval, int? RetainDays, string? Description, bool? Managed);
+
+    private static RollupState State(RollupDefinition rollup)
+    {
+        var template = ToTemplate(rollup);
+        return new(template.Name, template.Query, template.Interval, template.RetainDays, template.Description, rollup.ManagedBy is null ? null : true);
+    }
+
     /// <summary>
     /// The report with its dashboard, signals and channels by name (loaded with it), what is empty left out, and
     /// <c>enabled</c> only when it is off. Never its run state.
@@ -535,6 +577,7 @@ public sealed partial class TemplateService(
             var dashboards = bundle.Dashboards ?? [];
             var alerts = bundle.Alerts ?? [];
             var reports = bundle.Reports ?? [];
+            var rollups = bundle.Rollups ?? [];
 
             // Names are matched trimmed (as the services save them), against the server's objects and those this import
             // created so far (added to the lists as they are created).
@@ -590,6 +633,20 @@ public sealed partial class TemplateService(
                 await ImportRuleAsync(template, existingRules, signalNames, channelNames, error, cancellationToken);
             }
 
+            // The managed rollups no longer declared go first, so ones declared in their place fit within the most there are.
+            if (Manages)
+            {
+                await DeleteUndeclaredRollupsAsync(rollups, cancellationToken);
+            }
+
+            var existingRollups = await _db.Rollups.AsNoTracking().ToListAsync(cancellationToken);
+            var rollupDuplicates = Duplicated(rollups.Select(r => r.Name));
+            foreach (var template in rollups)
+            {
+                var error = rollupDuplicates.Contains(template.Name.Trim()) ? "Another rollup in the template has this name." : null;
+                await ImportRollupAsync(template, existingRollups, error, cancellationToken);
+            }
+
             if (reports.Count == 0)
             {
                 return;
@@ -604,6 +661,97 @@ public sealed partial class TemplateService(
                 var error = reportDuplicates.Contains(template.Title.Trim()) ? "Another report in the template has this title." : null;
                 await ImportReportAsync(template, existingReports, dashboardNames, signalNames, channelNames, error, cancellationToken);
             }
+        }
+
+        /// <summary>
+        /// A startup apply of the template directory that may change what exists (<see cref="TemplateImportOptions.Manage"/>
+        /// without <see cref="TemplateImportOptions.CreateOnly"/>): it marks the rollups it declares as managed by it, and
+        /// deletes the managed ones it no longer declares.
+        /// </summary>
+        private bool Manages => options.Manage && !options.CreateOnly;
+
+        /// <summary>
+        /// Deletes the rollups marked as managed by the template directory that it no longer declares (by name, as
+        /// rollups are matched), audited as the import's actor. Their buckets are deleted by the leader's next pass.
+        /// </summary>
+        private async Task DeleteUndeclaredRollupsAsync(IReadOnlyList<RollupTemplate> declared, CancellationToken cancellationToken)
+        {
+            var names = declared.Select(r => r.Name.Trim()).ToHashSet(TemplateDocuments.NameComparer);
+            var managed = await _db.Rollups.AsNoTracking()
+                .Where(r => r.ManagedBy == RollupDefinition.ManagedByTemplates)
+                .OrderBy(r => r.Id)
+                .ToListAsync(cancellationToken);
+            foreach (var rollup in managed.Where(r => !names.Contains(r.Name.Trim())))
+            {
+                var deleted = (await service._rollups.DeleteAsync(rollup.Id, cancellationToken)).Rollup;
+                _db.ChangeTracker.Clear();
+                if (deleted is null)
+                {
+                    // Deleted meanwhile.
+                    continue;
+                }
+
+                if (!options.DryRun)
+                {
+                    await service._audit.RecordAsync(
+                        AuditActions.RollupDelete,
+                        new AuditTarget(AuditTargets.Rollup, deleted.Id.ToString(CultureInfo.InvariantCulture), deleted.Name),
+                        "No longer declared by the template directory",
+                        actor: options.Actor,
+                        cancellationToken: cancellationToken);
+                }
+
+                Items.Add(new TemplateItem(RollupItem, deleted.Name, "delete", [], [], new Dictionary<string, string[]>()));
+            }
+        }
+
+        private async Task<bool> ImportRollupAsync(RollupTemplate template, List<RollupDefinition> existing, string? error, CancellationToken cancellationToken)
+        {
+            var (match, ambiguous) = Match(existing, r => r.Name, template.Name, "rollups");
+            if ((error ?? ambiguous) is { } problem)
+            {
+                return Fail(RollupItem, template.Name, match, "name", problem);
+            }
+
+            var input = new RollupInput(template.Name, template.Query, template.Interval, template.RetainDays, template.Description);
+            var managedBy = Manages ? RollupDefinition.ManagedByTemplates : null;
+            return await ApplyAsync<RollupState>(
+                RollupItem,
+                template.Name,
+                match,
+                AuditTargets.Rollup,
+                match is null ? AuditActions.RollupCreate : AuditActions.RollupUpdate,
+                async () =>
+                {
+                    var change = match is null
+                        ? await service._rollups.CreateAsync(input, managedBy, cancellationToken)
+                        : await service._rollups.UpdateAsync(match.Id, input, managedBy, cancellationToken);
+                    var errors = change.Errors
+                        ?? (change.Conflict is { } conflict
+                            ? new() { ["name"] = [conflict] }
+                            : change.Rollup is null ? new Dictionary<string, string[]> { ["name"] = ["It was deleted meanwhile; import again."] } : null);
+                    if (change.Rollup is not { } saved)
+                    {
+                        return new Applied<RollupState>(null, null, null, null, errors);
+                    }
+
+                    if (match is null)
+                    {
+                        existing.Add(saved);
+                    }
+
+                    // A new data key: what its buckets hold changed (its query or interval), so they are built again.
+                    var rebuilt = change.Before is { } before && before.DataKey != saved.DataKey;
+                    return new Applied<RollupState>(
+                        change.Before is null ? null : State(change.Before),
+                        State(saved),
+                        saved.Id,
+                        saved.Name,
+                        errors,
+                        rebuilt ? ["Its query or interval changes what its buckets hold: its buckets are built again (until then, queries read the events)."] : null,
+                        rebuilt ? "Buckets built again" : null);
+                },
+                cancellationToken);
         }
 
         /// <summary>The names (trimmed) that several objects of the template share.</summary>

@@ -1701,6 +1701,10 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<TimeSpan>("Interval")
                         .HasColumnType("interval");
 
+                    b.Property<string>("ManagedBy")
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(100)

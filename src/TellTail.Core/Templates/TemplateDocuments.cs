@@ -9,10 +9,11 @@ namespace TellTail.Core.Templates;
 
 /// <summary>
 /// Reads and writes template documents. A bundle: <c>{"kind": "Bundle", "version": 1, "signals": [...], "dashboards": [...],
-/// "channels": [...], "alerts": [...], "reports": [...]}</c>. One object: <c>{"kind": "Signal", "version": 1, "spec": {...}}</c>
-/// (kinds <c>Signal</c>, <c>Dashboard</c>, <c>Channel</c>, <c>AlertRule</c>, <c>Report</c>). Either may carry a <c>$schema</c>, which is
-/// ignored. Reading is strict, as the published schema: unknown properties, wrong types and missing required properties
-/// are errors. Writing is stable: fixed property order, objects sorted by name, <c>\n</c> line ends, nulls left out.
+/// "channels": [...], "alerts": [...], "rollups": [...], "reports": [...]}</c>. One object: <c>{"kind": "Signal", "version": 1,
+/// "spec": {...}}</c> (kinds <c>Signal</c>, <c>Dashboard</c>, <c>Channel</c>, <c>AlertRule</c>, <c>Rollup</c>, <c>Report</c>).
+/// Either may carry a <c>$schema</c>, which is ignored. Reading is strict, as the published schema: unknown properties,
+/// wrong types and missing required properties are errors. Writing is stable: fixed property order, objects sorted by
+/// name, <c>\n</c> line ends, nulls left out.
 /// </summary>
 public static class TemplateDocuments
 {
@@ -27,9 +28,10 @@ public static class TemplateDocuments
     public const string DashboardsFolder = "dashboards";
     public const string ChannelsFolder = "channels";
     public const string AlertsFolder = "alerts";
+    public const string RollupsFolder = "rollups";
     public const string ReportsFolder = "reports";
 
-    public static IReadOnlyList<string> Folders { get; } = [SignalsFolder, DashboardsFolder, ChannelsFolder, AlertsFolder, ReportsFolder];
+    public static IReadOnlyList<string> Folders { get; } = [SignalsFolder, DashboardsFolder, ChannelsFolder, AlertsFolder, RollupsFolder, ReportsFolder];
 
     /// <summary>Names compare ignoring case (ordinal), as objects are matched.</summary>
     public static readonly StringComparer NameComparer = StringComparer.OrdinalIgnoreCase;
@@ -148,6 +150,7 @@ public static class TemplateDocuments
             [.. list.SelectMany(p => p.Dashboards ?? [])],
             [.. list.SelectMany(p => p.Channels ?? [])],
             [.. list.SelectMany(p => p.Alerts ?? [])],
+            [.. list.SelectMany(p => p.Rollups ?? [])],
             [.. list.SelectMany(p => p.Reports ?? [])]);
     }
 
@@ -166,7 +169,7 @@ public static class TemplateDocuments
 
     /// <summary>
     /// The directory layout: one document per object, <c>signals/</c>, <c>dashboards/</c>, <c>channels/</c>,
-    /// <c>alerts/</c> and <c>reports/</c>, each file named after its object (lower case, <c>-</c> for anything but
+    /// <c>alerts/</c>, <c>rollups/</c> and <c>reports/</c>, each file named after its object (lower case, <c>-</c> for anything but
     /// letters and digits; a number added where two names would share a file).
     /// </summary>
     public static IReadOnlyList<(string Path, string Json)> ToFiles(TemplateBundle bundle)
@@ -177,6 +180,7 @@ public static class TemplateDocuments
         Add(DashboardsFolder, TemplateFormat.Dashboard, sorted.Dashboards, d => d.Title);
         Add(ChannelsFolder, TemplateFormat.Channel, sorted.Channels, c => c.Name);
         Add(AlertsFolder, TemplateFormat.AlertRule, sorted.Alerts, a => a.Title);
+        Add(RollupsFolder, TemplateFormat.Rollup, sorted.Rollups, r => r.Name);
         Add(ReportsFolder, TemplateFormat.Report, sorted.Reports, r => r.Title);
         return files;
 
@@ -238,6 +242,7 @@ public static class TemplateDocuments
         bundle.Alerts is null ? null : [.. bundle.Alerts
             .Select(a => a with { Signals = SortNames(a.Signals), Channels = SortNames(a.Channels) })
             .OrderBy(a => a.Title, NameComparer).ThenBy(a => a.Title, StringComparer.Ordinal)],
+        bundle.Rollups is null ? null : [.. bundle.Rollups.OrderBy(r => r.Name, NameComparer).ThenBy(r => r.Name, StringComparer.Ordinal)],
         bundle.Reports is null ? null : [.. bundle.Reports
             .Select(r => r with { Signals = SortNames(r.Signals), Channels = SortNames(r.Channels), Variables = SortVariables(r.Variables) })
             .OrderBy(r => r.Title, NameComparer).ThenBy(r => r.Title, StringComparer.Ordinal)]);
@@ -276,7 +281,7 @@ public static class TemplateDocuments
         var kind = document["kind"] is JsonValue k && k.TryGetValue<string>(out var text) ? text : null;
         if (kind is null)
         {
-            errors.Add(new TemplateError(source, "$.kind", "Say what the document holds: \"kind\" is Bundle, Signal, Dashboard, Channel, AlertRule or Report."));
+            errors.Add(new TemplateError(source, "$.kind", "Say what the document holds: \"kind\" is Bundle, Signal, Dashboard, Channel, AlertRule, Rollup or Report."));
             return null;
         }
 
@@ -305,8 +310,9 @@ public static class TemplateDocuments
                 TemplateFormat.Dashboard => new TemplateBundle(Dashboards: [Spec<DashboardTemplate>(body)]),
                 TemplateFormat.Channel => new TemplateBundle(Channels: [Spec<ChannelTemplate>(body)]),
                 TemplateFormat.AlertRule => new TemplateBundle(Alerts: [Spec<AlertRuleTemplate>(body)]),
+                TemplateFormat.Rollup => new TemplateBundle(Rollups: [Spec<RollupTemplate>(body)]),
                 TemplateFormat.Report => new TemplateBundle(Reports: [Spec<ReportTemplate>(body)]),
-                _ => throw new TemplateFormatException("$.kind", $"Unknown kind \"{kind}\": use Bundle, Signal, Dashboard, Channel, AlertRule or Report."),
+                _ => throw new TemplateFormatException("$.kind", $"Unknown kind \"{kind}\": use Bundle, Signal, Dashboard, Channel, AlertRule, Rollup or Report."),
             };
         }
         catch (TemplateFormatException ex)
@@ -327,6 +333,7 @@ public static class TemplateDocuments
         foreach (var (name, list) in new (string, System.Collections.IEnumerable?)[]
         {
             ("signals", bundle.Signals), ("dashboards", bundle.Dashboards), ("channels", bundle.Channels), ("alerts", bundle.Alerts),
+            ("rollups", bundle.Rollups),
             ("reports", bundle.Reports),
         })
         {
@@ -392,6 +399,7 @@ public static class TemplateDocuments
         ($"{typeof(ThresholdTemplate).FullName}", "threshold"),
         ($"{typeof(ChannelTemplate).FullName}", "channel"),
         ($"{typeof(AlertRuleTemplate).FullName}", "alert rule"),
+        ($"{typeof(RollupTemplate).FullName}", "rollup"),
         ($"{typeof(ReportTemplate).FullName}", "report"),
         ($"{typeof(TemplateBundle).FullName}", "bundle"),
         (nameof(SignalTemplate), "signal"),
@@ -401,6 +409,7 @@ public static class TemplateDocuments
         (nameof(ThresholdTemplate), "threshold"),
         (nameof(ChannelTemplate), "channel"),
         (nameof(AlertRuleTemplate), "alert rule"),
+        (nameof(RollupTemplate), "rollup"),
         (nameof(ReportTemplate), "report"),
         (nameof(TemplateBundle), "bundle"),
     ];

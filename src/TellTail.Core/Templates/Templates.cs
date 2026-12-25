@@ -3,9 +3,9 @@ using System.Text.Json.Serialization;
 namespace TellTail.Core.Templates;
 
 /// <summary>
-/// Config as code: signals, dashboards, notification channels, alert rules and scheduled reports as portable, secret-free
-/// JSON templates. Objects are matched by name (title; name for channels, ignoring case) and refer to each other by name,
-/// never by id.
+/// Config as code: signals, dashboards, notification channels, alert rules, rollups and scheduled reports as portable,
+/// secret-free JSON templates. Objects are matched by name (title; name for channels, ignoring case) and refer to each
+/// other by name, never by id.
 /// A document is a bundle (<see cref="TemplateBundle"/>) or one object (<see cref="TemplateDocuments"/>); both start with
 /// <c>kind</c> and <c>version</c>. The published JSON schema (docs site, <c>schemas/templates-v1.json</c>) describes the
 /// same shapes; property order here is the order files are written in.
@@ -20,6 +20,7 @@ public static class TemplateFormat
     public const string Dashboard = "Dashboard";
     public const string Channel = "Channel";
     public const string AlertRule = "AlertRule";
+    public const string Rollup = "Rollup";
     public const string Report = "Report";
 
     /// <summary>Settings of a channel that are secrets: never exported, kept on update (<see cref="ChannelTemplate.Secrets"/>).</summary>
@@ -34,12 +35,15 @@ public sealed record TemplateBundle(
     IReadOnlyList<DashboardTemplate>? Dashboards = null,
     IReadOnlyList<ChannelTemplate>? Channels = null,
     IReadOnlyList<AlertRuleTemplate>? Alerts = null,
+    IReadOnlyList<RollupTemplate>? Rollups = null,
     IReadOnlyList<ReportTemplate>? Reports = null)
 {
-    public static TemplateBundle Empty { get; } = new([], [], [], [], []);
+    public static TemplateBundle Empty { get; } = new([], [], [], [], [], []);
 
     [JsonIgnore]
-    public int Count => (Signals?.Count ?? 0) + (Dashboards?.Count ?? 0) + (Channels?.Count ?? 0) + (Alerts?.Count ?? 0) + (Reports?.Count ?? 0);
+    public int Count =>
+        (Signals?.Count ?? 0) + (Dashboards?.Count ?? 0) + (Channels?.Count ?? 0) + (Alerts?.Count ?? 0) + (Rollups?.Count ?? 0)
+        + (Reports?.Count ?? 0);
 }
 
 /// <summary>A signal: a named, shared TQL filter.</summary>
@@ -155,6 +159,16 @@ public sealed record AlertRuleTemplate(
 /// <param name="Direction"><c>both</c>, <c>above</c> or <c>below</c>.</param>
 /// <param name="MinHistory">History needed before it fires (<c>7d</c>).</param>
 public sealed record AnomalyTemplate(double Sensitivity, string Direction, string MinHistory, double MinDeviation = 0);
+
+/// <summary>
+/// A rollup: a <c>select</c> query's aggregates kept per bucket of <see cref="Interval"/>. The rollups a template
+/// directory applied at startup declares are managed by it (unless the apply only creates): it deletes those it no
+/// longer declares.
+/// </summary>
+/// <param name="Query">The <c>select</c> query (TQL) whose aggregates are kept, without <c>time()</c>.</param>
+/// <param name="Interval">The bucket width: a whole number of minutes, hours or a day, from <c>1m</c> to <c>1d</c>.</param>
+/// <param name="RetainDays">Days of buckets kept (1 to 3650); null: for good.</param>
+public sealed record RollupTemplate(string Name, string Query, string Interval, int? RetainDays = null, string? Description = null);
 
 /// <summary>
 /// A scheduled report; its dashboard, signals and email channels by title and name. Run state (the last slot, the latest

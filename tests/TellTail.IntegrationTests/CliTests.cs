@@ -459,6 +459,31 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
     }
 
     [Fact]
+    public async Task Templates_export_rollups_to_their_own_folder_and_import_them_back()
+    {
+        var token = await AccessTokenAsync();
+        (await _admin.PostAsJsonAsync("/api/rollups", new { name = "Levels", query = "select count(*) group by @Level", interval = "5m", retainDays = 30 }, Ct)).EnsureSuccessStatusCode();
+        var dir = Path.Combine(_folder, "rollup-templates");
+
+        var export = await RunAsync(["templates", "export", "--dir", dir, "--kind", "rollups", "--token", token]);
+        Assert.Equal(0, export.Code);
+        var file = Path.Combine(dir, "rollups", "levels.json");
+        var text = await File.ReadAllTextAsync(file, Ct);
+        Assert.Contains("\"kind\": \"Rollup\"", text, StringComparison.Ordinal);
+        Assert.Contains("\"retainDays\": 30", text, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Combine(dir, "signals")));
+
+        await File.WriteAllTextAsync(file, text.Replace("\"5m\"", "\"1h\"", StringComparison.Ordinal), Ct);
+        var plan = await RunAsync(["templates", "import", dir, "--dry-run", "--token", token]);
+        Assert.Equal(0, plan.Code);
+        Assert.Matches(@"update\s+rollup\s+Levels\s+interval", plan.Out);
+        Assert.Contains("buckets are built again", plan.Out, StringComparison.Ordinal);
+
+        var list = await RunAsync(["rollups", "list", "--token", token]);
+        Assert.Contains("MANAGED", list.Out, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Api_keys_are_created_from_options_listed_and_revoked()
     {
         var token = await AccessTokenAsync();

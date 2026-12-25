@@ -13,7 +13,7 @@ telltail tail "Service = 'api'"
 telltail query "select count(*) group by @Level" --range 1d
 some-app 2>&1 | telltail ingest --api-key "$TELLTAIL_API_KEY"
 telltail signals list
-telltail templates export --dir templates            # signals, dashboards, channels, alerts and reports as files, for git
+telltail templates export --dir templates            # signals, dashboards, channels, alerts, rollups and reports as files, for git
 ```
 
 Credentials come from `--token` / `TELLTAIL_TOKEN` or a profile saved by `telltail login`; the server from `--server` /

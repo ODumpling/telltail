@@ -2,13 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "templates-v1.json",
   "title": "TellTail templates, version 1",
-  "description": "Signals, dashboards, notification channels, alert rules and scheduled reports as portable, secret-free templates. A document is a bundle, or one object in a single-object document. Objects are matched by name (title; name for channels), ignoring case, and refer to each other by name.",
+  "description": "Signals, dashboards, notification channels, alert rules, rollups and scheduled reports as portable, secret-free templates. A document is a bundle, or one object in a single-object document. Objects are matched by name (title; name for channels), ignoring case, and refer to each other by name.",
   "oneOf": [
     { "$ref": "#/$defs/bundleDocument" },
     { "$ref": "#/$defs/signalDocument" },
     { "$ref": "#/$defs/dashboardDocument" },
     { "$ref": "#/$defs/channelDocument" },
     { "$ref": "#/$defs/alertRuleDocument" },
+    { "$ref": "#/$defs/rollupDocument" },
     { "$ref": "#/$defs/reportDocument" }
   ],
   "$defs": {
@@ -29,6 +30,7 @@
         "dashboards": { "type": "array", "items": { "$ref": "#/$defs/dashboard" } },
         "channels": { "type": "array", "items": { "$ref": "#/$defs/channel" } },
         "alerts": { "type": "array", "items": { "$ref": "#/$defs/alertRule" } },
+        "rollups": { "type": "array", "items": { "$ref": "#/$defs/rollup" } },
         "reports": { "type": "array", "items": { "$ref": "#/$defs/report" } }
       }
     },
@@ -74,6 +76,17 @@
         "kind": { "const": "AlertRule" },
         "version": { "$ref": "#/$defs/version" },
         "spec": { "$ref": "#/$defs/alertRule" }
+      }
+    },
+    "rollupDocument": {
+      "type": "object",
+      "required": ["kind", "version", "spec"],
+      "additionalProperties": false,
+      "properties": {
+        "$schema": { "$ref": "#/$defs/schema" },
+        "kind": { "const": "Rollup" },
+        "version": { "$ref": "#/$defs/version" },
+        "spec": { "$ref": "#/$defs/rollup" }
       }
     },
     "reportDocument": {
@@ -229,6 +242,19 @@
           ],
           "description": "An anomaly condition instead of the threshold (operator and threshold are then unused); the window must be 1m to 1h."
         }
+      }
+    },
+    "rollup": {
+      "type": "object",
+      "description": "A select query's counts, sums, minimums and maximums kept per bucket, which long-range queries read. Applied at startup (not create-only), the template directory manages the rollups it declares: it deletes those it no longer declares.",
+      "required": ["name", "query", "interval"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "query": { "type": "string", "minLength": 1, "description": "A select query (TQL) whose aggregates are kept, without time()." },
+        "interval": { "$ref": "#/$defs/duration", "description": "The bucket width: a whole number of minutes, hours or a day, from 1m to 1d." },
+        "retainDays": { "type": ["integer", "null"], "minimum": 1, "maximum": 3650, "description": "Days of buckets kept; none: for good." },
+        "description": { "type": ["string", "null"], "maxLength": 500 }
       }
     },
     "report": {

@@ -11,6 +11,7 @@ using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
 using TellTail.Data.Dashboards;
+using TellTail.Data.Rollups;
 using TellTail.Data.Users;
 using TellTail.Server;
 
@@ -941,11 +942,12 @@ public sealed partial class TemplateTests : IAsyncDisposable
             [new DashboardTemplate("Ops board", "1h", null, null, [new PanelTemplate("Count", "select count(*)", "value", 3, 1)])],
             [new ChannelTemplate("Ops: hook", "webhook", "http://example.test/hook")],
             [new AlertRuleTemplate("Spike", "count", ">", 1.5, "5m", "1m", "0s", Signals: ["errors?", "Errors"])],
+            [new RollupTemplate("Levels by hour", "select count(*) group by @Level", "1h", 30)],
             [new ReportTemplate("Weekly: errors", "query", Signals: ["errors?", "Errors"], Format: "csv", IntervalMinutes: 60, TimeRange: "7d", Owner: "alice")]);
 
         var files = TemplateDocuments.ToFiles(bundle);
         Assert.Equal(
-            ["signals/errors.json", "signals/errors-2.json", "dashboards/ops-board.json", "channels/ops-hook.json", "alerts/spike.json", "reports/weekly-errors.json"],
+            ["signals/errors.json", "signals/errors-2.json", "dashboards/ops-board.json", "channels/ops-hook.json", "alerts/spike.json", "rollups/levels-by-hour.json", "reports/weekly-errors.json"],
             files.Select(f => f.Path));
         Assert.StartsWith("{\n  \"kind\": \"Signal\",\n  \"version\": 1,\n  \"spec\": {\n    \"title\": \"Errors\",", files[0].Json, StringComparison.Ordinal);
         Assert.Contains("\"filter\": \"@Level = 'Error'\"", files[0].Json, StringComparison.Ordinal);
@@ -974,6 +976,138 @@ public sealed partial class TemplateTests : IAsyncDisposable
         File.WriteAllText(Path.Combine(folder, "signals", "broken.json"), """{"kind":"Signal","version":1,"spec":{"title":"X"}}""");
         Assert.Null(TemplateDocuments.ReadDirectory(folder, errors));
         Assert.Equal("signals/broken.json", Assert.Single(errors).Source);
+    }
+
+    [Fact]
+    public async Task Rollups_import_by_name_keeping_their_buckets_unless_what_they_hold_changes()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        (await client.PostAsJsonAsync("/api/rollups", new { name = "Levels", query = "select count(*) group by @Level", interval = "5m" }, Ct)).EnsureSuccessStatusCode();
+        var key = await DataKeyAsync(server, "Levels");
+
+        var export = JsonNode.Parse(await client.GetStringAsync("/api/templates/export?kinds=rollups", Ct))!;
+        Assert.Equal("""[{"name":"Levels","query":"select count(*) group by @Level","interval":"5m"}]""", export["rollups"]!.ToJsonString());
+        Assert.Null(export["signals"]);
+
+        // A new description and retention keep the buckets; the name matches ignoring case.
+        var kept = await ImportAsync(
+            client, """{"kind":"Rollup","version":1,"spec":{"name":"levels","query":"select count(*) group by @Level","interval":"5m","retainDays":30,"description":"By level"}}""");
+        var item = Item(kept, "rollup", "levels");
+        Assert.Equal("update", item.Action);
+        Assert.Equal(["description", "name", "retainDays"], item.Changes.Select(c => c.Field).Order());
+        Assert.Empty(item.Warnings);
+        Assert.Equal(key, await DataKeyAsync(server, "levels"));
+        Assert.Equal(1, await CountAuditAsync(server, AuditActions.RollupUpdate));
+
+        // Another interval holds something else: built again, and the plan says so.
+        var plan = await ImportAsync(
+            client, """{"kind":"Rollup","version":1,"spec":{"name":"levels","query":"select count(*) group by @Level","interval":"1h","retainDays":30,"description":"By level"}}""", "?dryRun=true");
+        Assert.Contains("built again", Assert.Single(Item(plan, "rollup", "levels").Warnings), StringComparison.Ordinal);
+        Assert.Equal(key, await DataKeyAsync(server, "levels"));
+
+        // Queries on this node read the rollup as the import left it at once, not the definitions cached before it.
+        var catalog = server.Services.GetRequiredService<RollupCatalog>();
+        Assert.Equal(key, Assert.Single(await catalog.DefinitionsAsync(Ct)).Definition.DataKey);
+        var rebuilt = await ImportAsync(
+            client, """{"kind":"Rollup","version":1,"spec":{"name":"levels","query":"select count(*) group by @Level","interval":"60m","retainDays":30,"description":"By level"}}""");
+        Assert.Equal([new TemplateChange("interval", "5m", "1h")], Item(rebuilt, "rollup", "levels").Changes);
+        Assert.NotEqual(key, await DataKeyAsync(server, "levels"));
+        Assert.Equal(await DataKeyAsync(server, "levels"), Assert.Single(await catalog.DefinitionsAsync(Ct)).Definition.DataKey);
+
+        // The interval spelled another way is the same: unchanged. An import through the API never marks one as managed.
+        var again = await ImportAsync(
+            client, """{"kind":"Bundle","version":1,"rollups":[{"name":"levels","query":"select count(*) group by @Level","interval":"60m","retainDays":30,"description":"By level"}]}""");
+        Assert.Equal(1, again.Summary.Unchanged);
+        Assert.False(Assert.Single((await client.GetFromJsonAsync<List<RollupEndpoints.RollupDto>>("/api/rollups", Ct))!).Managed);
+
+        // Errors by field: an invalid query, and past the most there are (all or nothing).
+        var invalid = await ImportAsync(
+            client, """{"kind":"Rollup","version":1,"spec":{"name":"P95","query":"select percentile(Elapsed, 95)","interval":"5m"}}""", HttpStatusCode.UnprocessableEntity);
+        Assert.True(Item(invalid, "rollup", "P95").Errors.ContainsKey("query"));
+        var many = string.Join(',', Enumerable.Range(0, RollupDefinition.MaxCount).Select(i => $$"""{"name":"R{{i}}","query":"select count(*)","interval":"5m"}"""));
+        var tooMany = await ImportAsync(client, $$"""{"kind":"Bundle","version":1,"rollups":[{{many}}]}""", HttpStatusCode.UnprocessableEntity);
+        Assert.Equal(RollupDefinition.MaxCount - 1, tooMany.Summary.Create - tooMany.Summary.Invalid);
+        Assert.Contains("already", Item(tooMany, "rollup", $"R{RollupDefinition.MaxCount - 1}").Errors["name"][0], StringComparison.Ordinal);
+        Assert.Single((await client.GetFromJsonAsync<List<RollupEndpoints.RollupDto>>("/api/rollups", Ct))!);
+    }
+
+    [Fact]
+    public async Task Startup_manages_the_rollups_it_declares_and_deletes_the_ones_it_no_longer_declares()
+    {
+        var data = Folder();
+        var folder = Folder();
+        var settings = new Dictionary<string, string> { ["Templates:Directory"] = folder, ["Templates:ApplyOnStartup"] = "true" };
+
+        // A rollup made in the UI before the directory declared it.
+        var server = Start();
+        var client = server.CreateAuthenticatedClient();
+        (await client.PostAsJsonAsync("/api/rollups", new { name = "Levels", query = "select count(*) group by @Level", interval = "5m" }, Ct)).EnsureSuccessStatusCode();
+        var key = await DataKeyAsync(server, "Levels");
+
+        Directory.CreateDirectory(Path.Combine(folder, "rollups"));
+        await File.WriteAllTextAsync(Path.Combine(folder, "rollups", "levels.json"), Rollup("Levels", "5m"), Ct);
+        await File.WriteAllTextAsync(Path.Combine(folder, "rollups", "errors.json"), Rollup("Errors", "1h", "where @Level = 'Error'"), Ct);
+        server = await RestartAsync();
+        client = server.CreateAuthenticatedClient();
+        var rollups = await RollupsAsync();
+        Assert.Equal([("Errors", true), ("Levels", true)], rollups.Select(r => (r.Name, r.Managed)));
+        Assert.Equal(key, await DataKeyAsync(server, "Levels"));
+        Assert.Equal(1, await CountAuditAsync(server, AuditActions.RollupCreate, AuditActorType.System));
+        Assert.Equal(1, await CountAuditAsync(server, AuditActions.RollupUpdate, AuditActorType.System));
+
+        // Edits through the API work, a rollup made there isn't managed, and the next start sets the managed ones back.
+        var levels = rollups.Single(r => r.Name == "Levels");
+        (await client.PutAsJsonAsync($"/api/rollups/{levels.Id}", new { name = "Levels", query = levels.Query, interval = "1h" }, Ct)).EnsureSuccessStatusCode();
+        Assert.True((await RollupsAsync()).Single(r => r.Name == "Levels").Managed);
+        (await client.PostAsJsonAsync("/api/rollups", new { name = "Mine", query = "select count(*)", interval = "5m" }, Ct)).EnsureSuccessStatusCode();
+
+        // Errors no longer declared: deleted, as the system.
+        File.Delete(Path.Combine(folder, "rollups", "errors.json"));
+        server = await RestartAsync();
+        client = server.CreateAuthenticatedClient();
+        Assert.Equal([("Levels", true, "5m"), ("Mine", false, "5m")], (await RollupsAsync()).Select(r => (r.Name, r.Managed, r.Interval)));
+        Assert.Equal(1, await CountAuditAsync(server, AuditActions.RollupDelete, AuditActorType.System));
+
+        // Nothing is deleted when the directory holds no templates at all, when the apply only creates, or when it's invalid.
+        File.Delete(Path.Combine(folder, "rollups", "levels.json"));
+        server = await RestartAsync();
+        Assert.Equal(["Levels", "Mine"], (await RollupsAsync(server)).Select(r => r.Name));
+
+        await File.WriteAllTextAsync(Path.Combine(folder, "signal.json"), """{"kind":"Signal","version":1,"spec":{"title":"Errors","filter":"@Level = 'Error'"}}""", Ct);
+        server = await RestartAsync(new Dictionary<string, string>(settings) { ["Templates:CreateOnly"] = "true" });
+        Assert.Equal(["Levels", "Mine"], (await RollupsAsync(server)).Select(r => r.Name));
+
+        await File.WriteAllTextAsync(Path.Combine(folder, "bad.json"), """{"kind":"Signal","version":1,"spec":{"title":"Bad","filter":"@Level ="}}""", Ct);
+        server = await RestartAsync();
+        Assert.Equal(["Levels", "Mine"], (await RollupsAsync(server)).Select(r => r.Name));
+
+        // Fixed: Levels is no longer declared.
+        File.Delete(Path.Combine(folder, "bad.json"));
+        server = await RestartAsync();
+        Assert.Equal(["Mine"], (await RollupsAsync(server)).Select(r => r.Name));
+        Assert.Equal(2, await CountAuditAsync(server, AuditActions.RollupDelete, AuditActorType.System));
+
+        TellTailFactory Start(IReadOnlyDictionary<string, string>? with = null)
+        {
+            var started = TellTailFactory.WithDataPath(data, with);
+            _servers.Add(started);
+            return started;
+        }
+
+        async Task<TellTailFactory> RestartAsync(IReadOnlyDictionary<string, string>? with = null)
+        {
+            await server.DisposeAsync();
+            _servers.Remove(server);
+            SqliteConnection.ClearAllPools();
+            return Start(with ?? settings);
+        }
+
+        async Task<List<RollupEndpoints.RollupDto>> RollupsAsync(TellTailFactory? on = null) =>
+            (await (on?.CreateAuthenticatedClient() ?? client).GetFromJsonAsync<List<RollupEndpoints.RollupDto>>("/api/rollups", Ct))!;
+
+        static string Rollup(string name, string interval, string filter = "") =>
+            $$$"""{"kind":"Rollup","version":1,"spec":{"name":"{{{name}}}","query":"select count(*) {{{filter}}} group by @Level","interval":"{{{interval}}}"}}""";
     }
 
     /// <summary>The published schema describes the template types: the same properties, the same required ones.</summary>
@@ -1027,7 +1161,7 @@ public sealed partial class TemplateTests : IAsyncDisposable
         {
             ("signal", typeof(SignalTemplate)), ("dashboard", typeof(DashboardTemplate)), ("variable", typeof(VariableTemplate)), ("panel", typeof(PanelTemplate)),
             ("panelOptions", typeof(PanelOptionsTemplate)), ("threshold", typeof(ThresholdTemplate)),
-            ("channel", typeof(ChannelTemplate)), ("alertRule", typeof(AlertRuleTemplate)),
+            ("channel", typeof(ChannelTemplate)), ("alertRule", typeof(AlertRuleTemplate)), ("rollup", typeof(RollupTemplate)),
         })
         {
             var parameters = type.GetConstructors().Single().GetParameters();
@@ -1165,6 +1299,13 @@ public sealed partial class TemplateTests : IAsyncDisposable
         var folder = Directory.CreateTempSubdirectory("telltail-templates-").FullName;
         _folders.Add(folder);
         return folder;
+    }
+
+    private static async Task<Guid> DataKeyAsync(TellTailFactory server, string name)
+    {
+        await using var scope = server.Services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Rollups.AsNoTracking()
+            .Where(r => r.NormalizedName == RollupDefinition.Normalize(name)).Select(r => r.DataKey).SingleAsync(Ct);
     }
 
     private static async Task<int> CountAuditAsync(TellTailFactory server, string? action = null, AuditActorType? actor = null)
