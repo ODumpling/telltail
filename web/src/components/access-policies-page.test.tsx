@@ -48,7 +48,7 @@ function stubApi(routes: Record<string, Handler>, auth: () => Response = signedI
   return fetchMock
 }
 
-// What the server refuses a caller whose policies filter rows: what a row filter can't narrow, and metrics.
+// What the server refuses a caller whose policies filter rows on an attribute: what such a row filter can't narrow, and metrics.
 const rowFiltered: NamedRead[] = ['profiles', 'httpChecks', 'storage', 'metrics']
 
 /**
@@ -206,6 +206,18 @@ describe('Access policies for a restricted user', () => {
     expect(nav).toHaveTextContent('Traces')
     expect(nav).toHaveTextContent('Services')
     expect(nav).toHaveTextContent('Service map')
+  })
+
+  it('keep profiles for a row filter only on where data was sent from, and explain them refused otherwise', async () => {
+    stubApi({}, restricted(true, ['httpChecks', 'storage', 'metrics']))
+    const { unmount } = renderApp('/events')
+    const nav = await screen.findByRole('navigation', { name: 'Main' })
+    await waitFor(() => expect(nav).toHaveTextContent('Profiles'))
+    unmount()
+
+    stubApi({}, restricted(true))
+    renderApp('/profiles')
+    expect(await screen.findByRole('alert')).toHaveTextContent('An access policy filters on more than where data was sent from')
   })
 
   it('keep unfiltered pages for a policy that only hides attributes, but not metrics', async () => {

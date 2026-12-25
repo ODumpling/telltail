@@ -25,8 +25,9 @@ public sealed record AccessRule(int Id, string Name, string? Filter, IReadOnlyLi
 /// </summary>
 /// <remarks>
 /// Reads go through the scoped read services (<see cref="ScopedEventQuery"/> and its siblings), which apply the scope
-/// whoever calls them. Data that a row filter can't narrow (storage totals, metrics, profiles) is
-/// refused to a caller with one (<see cref="Demand"/>): an <see cref="AccessDeniedException"/>.
+/// whoever calls them. Data that a row filter can't narrow (storage totals, metrics; profiles unless the filter reads only
+/// where they were sent from: <see cref="ResourceFilter"/>) is refused to a caller with one (<see cref="Demand"/>): an
+/// <see cref="AccessDeniedException"/>.
 /// A policy that no longer parses refuses everything (<see cref="Problem"/>) rather than being skipped.
 /// </remarks>
 public sealed class AccessScope
@@ -110,6 +111,15 @@ public sealed class AccessScope
 
     /// <summary>Whether the scope narrows rows (a policy has a filter), not only hides attributes.</summary>
     public bool FiltersRows => EventFilter is not null || Problem is not null;
+
+    /// <summary>
+    /// The row filter, when it reads only where something was sent from: <c>@Service</c>, <c>@Environment</c>,
+    /// <c>@Resource.&lt;key&gt;</c> and <c>@Timestamp</c>, which profile samples have as events do (so profiles can be read
+    /// through it); null when a filter reads anything else, or there is none.
+    /// </summary>
+    public Predicate? ResourceFilter => EventFilter is { } filter && filter.Properties().All(r => r.Property
+        is ResourceProperty
+        or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment or BuiltIn.Timestamp }) ? filter : null;
 
     /// <summary>Top-level attribute keys never returned (ordinal: attribute names are case-sensitive).</summary>
     public IReadOnlySet<string> HiddenAttributes { get; }
@@ -339,7 +349,8 @@ public sealed class AccessScope
     /// <summary>
     /// Refuses (<see cref="AccessDeniedException"/>) what the scope can't be applied to: anything when a policy is
     /// broken (<see cref="Problem"/>); <see cref="AccessNeed.Unfiltered"/> data when rows are filtered;
-    /// <see cref="AccessNeed.Unrestricted"/> data when any policy applies.
+    /// <see cref="AccessNeed.Resources"/> data when rows are filtered other than by where they were sent from
+    /// (<see cref="ResourceFilter"/> is null); <see cref="AccessNeed.Unrestricted"/> data when any policy applies.
     /// </summary>
     public void Demand(AccessNeed need) => Demand(need, []);
 
@@ -364,6 +375,7 @@ public sealed class AccessScope
         ArgumentNullException.ThrowIfNull(sources);
         return Problem is null
             && !(need == AccessNeed.Unfiltered && FiltersRows)
+            && !(need == AccessNeed.Resources && FiltersRows && ResourceFilter is null)
             && !(need == AccessNeed.Unrestricted && IsRestricted)
             && !(HiddenAttributes.Count > 0 && sources.Any(HiddenAttributes.Contains));
     }
@@ -485,7 +497,13 @@ public enum AccessNeed
     /// </summary>
     Scoped,
 
-    /// <summary>Data a row filter can't narrow (totals, profiles): refused when the scope filters rows.</summary>
+    /// <summary>
+    /// Data a row filter narrows only by where it was sent from (profiles): refused when the scope filters rows on anything
+    /// else (<see cref="AccessScope.ResourceFilter"/> is null).
+    /// </summary>
+    Resources,
+
+    /// <summary>Data a row filter can't narrow (storage totals, HTTP checks): refused when the scope filters rows.</summary>
     Unfiltered,
 
     /// <summary>Data neither a row filter nor hidden attributes can be applied to (metrics): refused when any policy applies.</summary>

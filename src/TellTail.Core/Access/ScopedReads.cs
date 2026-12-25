@@ -189,25 +189,46 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
     }
 }
 
-/// <summary>Profiles through a caller's <see cref="AccessScope"/>: refused to a scope that filters rows (samples carry no attributes to hide).</summary>
+/// <summary>
+/// Profiles through a caller's <see cref="AccessScope"/>: narrowed by its row filter when that reads only where samples were
+/// sent from (<see cref="AccessScope.ResourceFilter"/>: service, environment, resource attributes, time), refused when it
+/// reads anything else (samples have no attributes or messages to filter on). Samples carry no attributes to hide.
+/// </summary>
 public sealed class ScopedProfileQuery(IProfileQuery inner, IAccessScopeSource source) : IProfileQuery
 {
     public async Task<IReadOnlyList<ProfileTypeInfo>> ListProfileTypesAsync(ProfileTypeQuery query, CancellationToken cancellationToken = default)
     {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered);
-        return await inner.ListProfileTypesAsync(query, cancellationToken);
+        ArgumentNullException.ThrowIfNull(query);
+        var scope = await ScopeAsync(query.Scope, cancellationToken);
+        return await inner.ListProfileTypesAsync(query with { Scope = scope }, cancellationToken);
     }
 
     public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default)
     {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered);
-        return await inner.ReadStacksAsync(filter, maxStacks, maxSize, cancellationToken);
+        ArgumentNullException.ThrowIfNull(filter);
+        var scope = await ScopeAsync(filter.Scope, cancellationToken);
+        return await inner.ReadStacksAsync(filter with { Scope = scope }, maxStacks, maxSize, cancellationToken);
     }
 
     public async Task<IReadOnlyList<ProfilePoint>> ReadSeriesAsync(ProfileFilter filter, TimeSpan step, CancellationToken cancellationToken = default)
     {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered);
-        return await inner.ReadSeriesAsync(filter, step, cancellationToken);
+        ArgumentNullException.ThrowIfNull(filter);
+        var scope = await ScopeAsync(filter.Scope, cancellationToken);
+        return await inner.ReadSeriesAsync(filter with { Scope = scope }, step, cancellationToken);
+    }
+
+    // The read's scope narrowed to the caller's: refused when their row filter reads more than where samples were sent from.
+    private async Task<Predicate?> ScopeAsync(Predicate? scope, CancellationToken cancellationToken)
+    {
+        var caller = await source.GetAsync(cancellationToken);
+        if (!caller.IsRestricted)
+        {
+            return scope;
+        }
+
+        caller.Demand(AccessNeed.Resources);
+        caller.CheckReads(scope);
+        return caller.ResourceFilter is { } filter ? scope is null ? filter : new AndPredicate(filter, scope, scope.Span) : scope;
     }
 }
 

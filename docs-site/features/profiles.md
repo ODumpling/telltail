@@ -170,7 +170,7 @@ The query of earlier versions held a row per stack in memory whatever the limit.
 
 The total, the stack count and the largest stacks come from one read of the samples, so they always agree, even with samples arriving as it runs. The largest stacks' frames are read after it: where the server takes one snapshot of the table for the whole query (`enable_shared_storage_snapshot_in_query`), that read sees the same samples. A server that rejects the setting gets the query again without it; there, a sample arriving between the two reads can leave one of the largest stacks without its frames, shown as part of the root and the graph marked as truncated, until the next refresh.
 
-The service, type and range are kept in the page's URL, so a link opens the same view. Anyone who can sign in can see profiles; a [read API key](/ingest/#api-keys) can call the profile API.
+The service, type and range are kept in the page's URL, so a link opens the same view. Anyone who can sign in can see profiles; a [read API key](/ingest/#api-keys) can call the profile API. A user or key whose [access policies](/operations/access-policies) filter rows sees only the profiles their filter allows when it reads only `@Service`, `@Environment`, `@Resource.<key>` and `@Timestamp`; a filter on anything else keeps profiles from them.
 
 ## From a trace
 

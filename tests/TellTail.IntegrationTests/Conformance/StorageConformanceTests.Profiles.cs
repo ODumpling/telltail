@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Profiles;
 using TellTail.Core.Storage;
@@ -480,6 +482,41 @@ public abstract partial class StorageConformanceTests<TBackend>
                 }
             }
         }
+    }
+
+    [Fact]
+    public async Task Scoped_profiles_read_only_what_a_policy_on_where_they_were_sent_from_allows()
+    {
+        var data = await ProfilesAsync();
+        var store = data.Server.Services.GetRequiredService<StoreReads>().Profiles;
+        IProfileQuery Scoped(string filter, params string[] hidden) =>
+            new ScopedProfileQuery(store, new FixedAccessScope(AccessScope.Of([new AccessRule(1, "Scope", filter, hidden)])));
+        var types = new ProfileTypeQuery { From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
+        var cpu = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
+        static IEnumerable<string> Types(IReadOnlyList<ProfileTypeInfo> found) => found.Select(t => $"{t.Service} {t.Type} {t.Profiles} {t.Total}");
+        static IEnumerable<string> Stacks(ProfileStacks stacks) => stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}").Prepend($"total {stacks.Total}");
+
+        // By service: billing's profile alone, in the types, the flame graph and the series.
+        var billing = Scoped("@Service = 'billing'");
+        Assert.Equal(["billing cpu 1 50"], Types(await billing.ListProfileTypesAsync(types, Ct)));
+        Assert.Equal(["total 50", "main;charge 50"], Stacks(await billing.ReadStacksAsync(cpu, 100, FlameGraph.MaxStackSize, Ct)));
+        Assert.Equal([(Pr0.AddMinutes(1), 50L)], (await billing.ReadSeriesAsync(cpu with { From = Pr0, To = Pr0.AddMinutes(3) }, TimeSpan.FromMinutes(1), Ct)).Select(p => (p.Time, p.Value)));
+
+        // By resource attribute, environment and time: checkout's profiles from 12:01 on (c, e and the wall profile f).
+        var later = Scoped("@Resource.service.name = 'checkout' and @Environment = 'prod' and @Timestamp >= '2026-12-03T12:01:00Z'");
+        Assert.Equal(["checkout cpu 2 27", "checkout wall 1 99"], Types(await later.ListProfileTypesAsync(types, Ct)));
+        Assert.Equal(27, (await later.ReadStacksAsync(cpu, 100, FlameGraph.MaxStackSize, Ct)).Total);
+        Assert.Equal([(Pr0.AddMinutes(1), 27L)], (await later.ReadSeriesAsync(cpu with { From = Pr0, To = Pr0.AddMinutes(3) }, TimeSpan.FromMinutes(1), Ct)).Select(p => (p.Time, p.Value)));
+
+        // Nothing allowed: nothing. Hidden attributes alone take nothing from profiles.
+        Assert.Empty(await Scoped("@Service = 'nobody'").ListProfileTypesAsync(types, Ct));
+        Assert.Equal(4, (await Scoped("", "Email").ListProfileTypesAsync(types, Ct)).Count);
+
+        // A filter on anything samples don't have (an attribute) can't be applied to them: refused.
+        var tenant = Scoped("Tenant = 'a' and @Service = 'billing'");
+        await Assert.ThrowsAsync<AccessDeniedException>(() => tenant.ListProfileTypesAsync(types, Ct));
+        await Assert.ThrowsAsync<AccessDeniedException>(() => tenant.ReadStacksAsync(cpu, 100, FlameGraph.MaxStackSize, Ct));
+        await Assert.ThrowsAsync<AccessDeniedException>(() => tenant.ReadSeriesAsync(cpu, TimeSpan.FromMinutes(1), Ct));
     }
 
     private static string Q(DateTimeOffset time) => Uri.EscapeDataString(time.ToString("O", CultureInfo.InvariantCulture));

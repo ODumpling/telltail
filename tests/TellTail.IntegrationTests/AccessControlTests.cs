@@ -430,7 +430,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         var policies = new (string Filter, string Hidden, bool Broken)[]
         {
             ("Tenant = 'a'", "Email", false), ("", "`peer.service`", false), ("", "`exception.type`", false), ("", "CheckName", false),
-            ("", "Email", false), ("Tenant = 'a'", "Email", true),
+            ("", "Email", false), ("@Service = 'web'", "Email", false), ("Tenant = 'a'", "Email", true),
         };
         for (var i = 0; i < policies.Length; i++)
         {
@@ -1207,6 +1207,45 @@ public sealed partial class AccessControlTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Profiles_are_narrowed_by_a_policy_on_where_they_were_sent_from()
+    {
+        var at = DateTimeOffset.Parse("2026-12-03T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        ProfileSample Sample(string service, string environment, long value) => new()
+        {
+            Timestamp = at,
+            EndTime = at.AddSeconds(10),
+            Service = service,
+            Environment = environment,
+            Type = "cpu",
+            Unit = "nanoseconds",
+            Stack = ["main", service],
+            Value = value,
+            Labels = new Dictionary<string, string>(),
+            Resource = new Dictionary<string, string> { ["service.name"] = service, ["cloud.region"] = service == "web" ? "eu" : "us" },
+            ProfileId = $"{service}-{environment}",
+            IngestedAt = at,
+        };
+        await _server.Services.GetRequiredService<IProfileStore>().AppendAsync([Sample("web", "prod", 10), Sample("web", "dev", 20), Sample("api", "prod", 40)], Ct);
+        var vic = await CreateUserAsync("vic", Role.Viewer);
+        var policy = await PolicyAsync(new { name = "EU web", filter = "@Resource.cloud.region = 'eu' and @Environment = 'prod'", roles = Array.Empty<string>(), userIds = new[] { vic } });
+        var (client, access) = await SignInWithAnswerAsync("vic");
+        Assert.DoesNotContain("profiles", access.GetProperty("refused").EnumerateArray().Select(r => r.GetString()));
+
+        var types = await client.GetFromJsonAsync<JsonElement>($"/api/profiles/types?{Range}", Ct);
+        Assert.Equal(["web 10"], types.GetProperty("types").EnumerateArray().Select(t => $"{t.GetProperty("service").GetString()} {t.GetProperty("total").GetInt64()}"));
+        Assert.Equal(10, (await client.GetFromJsonAsync<JsonElement>($"/api/profiles/flamegraph?type=cpu:nanoseconds&{Range}", Ct)).GetProperty("total").GetInt64());
+        Assert.Equal(70, (await _admin.GetFromJsonAsync<JsonElement>($"/api/profiles/flamegraph?type=cpu:nanoseconds&{Range}", Ct)).GetProperty("total").GetInt64());
+        var series = await client.GetFromJsonAsync<JsonElement>($"/api/profiles/series?type=cpu:nanoseconds&{Range}", Ct);
+        Assert.Equal(10, series.GetProperty("points").EnumerateArray().Sum(p => p.GetProperty("value").GetInt64()));
+
+        // A filter that reads an attribute too can't be applied to samples: refused, and said so at sign-in.
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "EU web", filter = "@Service = 'web' and Tenant = 'a'", roles = Array.Empty<string>(), userIds = new[] { vic }, version = 1 }, Ct)).EnsureSuccessStatusCode();
+        var (refused, refusedAccess) = await SignInWithAnswerAsync("vic");
+        Assert.Contains("profiles", refusedAccess.GetProperty("refused").EnumerateArray().Select(r => r.GetString()));
+        Assert.Equal(HttpStatusCode.Forbidden, (await refused.GetAsync($"/api/profiles/types?{Range}", Ct)).StatusCode);
+    }
+
+    [Fact]
     public async Task Templates_profiles_anomaly_charts_and_pins_go_through_the_callers_policies()
     {
         await SeedAsync();
@@ -1229,7 +1268,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.BadRequest, preview.StatusCode);
         Assert.Contains("hidden from you by an access policy", await preview.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
 
-        // Profiles, of every kind of read, are refused to a caller whose rows are filtered.
+        // Profiles, of every kind of read, are refused to a caller whose rows are filtered on an attribute (samples have none).
         foreach (var path in new[] { "/api/profiles/types", $"/api/profiles/flamegraph?type=cpu&{Range}", $"/api/profiles/series?type=cpu&{Range}" })
         {
             Assert.Equal(HttpStatusCode.Forbidden, (await ed.GetAsync(path, Ct)).StatusCode);
