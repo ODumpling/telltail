@@ -25,7 +25,7 @@ public sealed record AccessRule(int Id, string Name, string? Filter, IReadOnlyLi
 /// </summary>
 /// <remarks>
 /// Reads go through the scoped read services (<see cref="ScopedEventQuery"/> and its siblings), which apply the scope
-/// whoever calls them. Data that a row filter can't narrow (storage totals, metrics, profiles, error groups) is
+/// whoever calls them. Data that a row filter can't narrow (storage totals, metrics, profiles) is
 /// refused to a caller with one (<see cref="Demand"/>): an <see cref="AccessDeniedException"/>.
 /// A policy that no longer parses refuses everything (<see cref="Problem"/>) rather than being skipped.
 /// </remarks>
@@ -480,12 +480,12 @@ public sealed class AccessScope
 public enum AccessNeed
 {
     /// <summary>
-    /// Reads the scope narrows itself (events, spans, the service map): refused only when a policy is broken, or hides an
-    /// attribute the read is made from (its sources).
+    /// Reads the scope narrows itself (events, spans, the service map, error groups): refused only when a policy is
+    /// broken, or hides an attribute the read is made from (its sources).
     /// </summary>
     Scoped,
 
-    /// <summary>Data a row filter can't narrow (totals, error groups, profiles): refused when the scope filters rows.</summary>
+    /// <summary>Data a row filter can't narrow (totals, profiles): refused when the scope filters rows.</summary>
     Unfiltered,
 
     /// <summary>Data neither a row filter nor hidden attributes can be applied to (metrics): refused when any policy applies.</summary>

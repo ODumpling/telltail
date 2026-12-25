@@ -371,7 +371,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.True(access.GetProperty("filtersRows").GetBoolean());
         Assert.Equal(["@Resource.host.name", "Email", "Tenant"], access.GetProperty("hidden").EnumerateArray().Select(p => p.GetString()));
         Assert.Equal(
-            ["errors", "profiles", "httpChecks", "storage", "metrics"],
+            ["profiles", "httpChecks", "storage", "metrics"],
             access.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
 
         // An Admin listed by user, or by a role they get later, reads everything.
@@ -393,7 +393,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
 
         foreach (var path in new[]
         {
-            "/api/errors", "/api/profiles/types", "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x",
+            "/api/profiles/types", "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x",
             "/api/http-checks", "/api/http-checks/1",
         })
         {
@@ -402,7 +402,8 @@ public sealed partial class AccessControlTests : IAsyncDisposable
             Assert.Equal(AccessControl.DeniedCode, (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("code").GetString());
         }
 
-        Assert.Equal(HttpStatusCode.OK, (await _admin.GetAsync("/api/errors", Ct)).StatusCode);
+        // Error groups it narrows.
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/errors", Ct)).StatusCode);
     }
 
     /// <summary>
@@ -785,6 +786,114 @@ public sealed partial class AccessControlTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Error_groups_count_and_name_only_what_a_policy_allows()
+    {
+        // One group thrown for tenant b first (its stored title names a customer), then twice for tenant a; another only for b.
+        const string Frames =
+            """
+
+               at Orders.OrderService.PlaceAsync() in /src/Orders/OrderService.cs:line 40
+               at Orders.Program.Main(String[] args) in /src/Orders/Program.cs:line 12
+            """;
+        var now = DateTimeOffset.UtcNow;
+        object Failure(string tenant, string exception, int minutesAgo) =>
+            new Dictionary<string, object> { ["message"] = "Placing failed", ["level"] = "Error", ["exception"] = exception, ["timestamp"] = now.AddMinutes(-minutesAgo), ["service"] = "orders", ["Tenant"] = tenant };
+        var tracker = _server.Services.GetRequiredService<ErrorGroupTracker>();
+        async Task IngestAsync(params object[] events)
+        {
+            var observed = tracker.Observed;
+            (await _admin.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+            await tracker.WhenObservedAsync(observed + events.Length, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        }
+
+        // Tenant b's first, on its own: the group's row is made from it.
+        await IngestAsync(Failure("b", "System.InvalidOperationException: Order for acme-secret has no lines" + Frames, 50));
+        await IngestAsync(
+            Failure("a", "System.InvalidOperationException: Order 7 has no lines" + Frames, 30),
+            Failure("b", "System.TimeoutException: Vault acme-vault timed out", 20),
+            Failure("a", "System.InvalidOperationException: Order 8 has no lines" + Frames, 10));
+        await PolicyAsync(TenantA(roles: [Role.Viewer, Role.Editor]));
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        static async Task<ErrorEndpoints.ErrorGroupPage> ListAsync(HttpClient client, string query = "") =>
+            (await client.GetFromJsonAsync<ErrorEndpoints.ErrorGroupPage>("/api/errors?status=all" + query, Ct))!;
+
+        var all = await ListAsync(_admin);
+        Assert.Equal(2, all.Total);
+        var placing = all.Groups.Single(g => g.Type == "System.InvalidOperationException");
+        var timeout = all.Groups.Single(g => g.Type == "System.TimeoutException");
+        Assert.Equal(("System.InvalidOperationException: Order for acme-secret has no lines", 3L), (placing.Title, placing.Count));
+
+        // Tenant a's: counted from its occurrences, named and first seen by them.
+        var mine = Assert.Single((await ListAsync(viewer)).Groups);
+        Assert.Equal(placing.Fingerprint, mine.Fingerprint);
+        Assert.Equal(("System.InvalidOperationException: Order <n> has no lines", 2L, 2L), (mine.Title, mine.Count, mine.Trend.Sum()));
+        Assert.Equal(now.AddMinutes(-30), mine.FirstSeen, TimeSpan.FromMilliseconds(1));
+        Assert.Equal(["orders"], mine.Services);
+
+        // The stored title is no probe: a search matches what the caller is shown, and the fingerprint.
+        Assert.Equal(2, (await ListAsync(_admin, "&q=acme")).Total);
+        Assert.Equal(0, (await ListAsync(viewer, "&q=acme")).Total);
+        Assert.Equal(0, (await ListAsync(viewer, "&q=vault")).Total);
+        Assert.Equal(1, (await ListAsync(viewer, "&q=has%20no%20lines")).Total);
+        Assert.Equal(1, (await ListAsync(viewer, "&q=" + placing.Fingerprint)).Total);
+
+        // A group without an occurrence the caller may read isn't there for them, to read or to change.
+        Assert.Equal(HttpStatusCode.OK, (await _admin.GetAsync($"/api/errors/{timeout.Fingerprint}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/errors/{timeout.Fingerprint}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.PutAsJsonAsync($"/api/errors/{timeout.Fingerprint}/status", new { status = "resolved" }, Ct)).StatusCode);
+        var detail = await viewer.GetFromJsonAsync<JsonElement>($"/api/errors/{placing.Fingerprint}", Ct);
+        Assert.Equal("System.InvalidOperationException: Order <n> has no lines", detail.GetProperty("group").GetProperty("title").GetString());
+        Assert.Equal(2, detail.GetProperty("group").GetProperty("count").GetInt64());
+        Assert.Contains("Order 8", detail.GetProperty("sampleEvent").GetProperty("exception").GetString(), StringComparison.Ordinal);
+
+        // Its status is everyone's: one Editor resolves it for all.
+        Assert.Equal((1, 0), ((await ListAsync(viewer)).Counts["unresolved"], (await ListAsync(viewer)).Counts["resolved"]));
+        (await editor.PutAsJsonAsync($"/api/errors/{placing.Fingerprint}/status", new { status = "resolved" }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal("resolved", (await ListAsync(_admin)).Groups.Single(g => g.Fingerprint == placing.Fingerprint).Status);
+        Assert.Equal("resolved", Assert.Single((await ListAsync(viewer)).Groups).Status);
+        Assert.Equal((0, 1), ((await ListAsync(viewer)).Counts["unresolved"], (await ListAsync(viewer)).Counts["resolved"]));
+        Assert.Equal(mine.FirstSeen, Assert.Single((await ListAsync(viewer, "&sort=firstSeen")).Groups).FirstSeen);
+        Assert.Equal("System.InvalidOperationException: Order for acme-secret has no lines", (await ListAsync(_admin)).Groups.Single(g => g.Fingerprint == placing.Fingerprint).Title);
+    }
+
+    [Fact]
+    public async Task An_editor_whose_policies_filter_rows_changes_a_groups_status_only_by_an_occurrence_within_the_query_range()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRange"] = "1.00:00:00" });
+        var admin = server.CreateAuthenticatedClient();
+        var tracker = server.Services.GetRequiredService<ErrorGroupTracker>();
+        var observed = tracker.Observed;
+        object Failure(string tenant, string exception, TimeSpan ago) => new Dictionary<string, object>
+        {
+            ["message"] = "Failed",
+            ["level"] = "Error",
+            ["exception"] = exception,
+            ["timestamp"] = DateTimeOffset.UtcNow - ago,
+            ["Tenant"] = tenant,
+        };
+        (await admin.PostAsJsonAsync(
+            "/api/ingest/json",
+            new[] { Failure("a", "System.TimeoutException: Old", TimeSpan.FromDays(3)), Failure("a", "System.ArgumentException: New", TimeSpan.FromHours(1)) },
+            Ct)).EnsureSuccessStatusCode();
+        await tracker.WhenObservedAsync(observed + 2, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        (await admin.PostAsJsonAsync("/api/access-policies", TenantA(roles: [Role.Editor]), Ct)).EnsureSuccessStatusCode();
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var fingerprints = new Dictionary<string, string>();
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            foreach (var group in await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().ErrorGroups.ToListAsync(Ct))
+            {
+                fingerprints[group.Type!] = group.Fingerprint;
+            }
+        }
+
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.PutAsJsonAsync($"/api/errors/{fingerprints["System.TimeoutException"]}/status", new { status = "resolved" }, Ct)).StatusCode);
+        (await editor.PutAsJsonAsync($"/api/errors/{fingerprints["System.ArgumentException"]}/status", new { status = "resolved" }, Ct)).EnsureSuccessStatusCode();
+        (await admin.PutAsJsonAsync($"/api/errors/{fingerprints["System.TimeoutException"]}/status", new { status = "resolved" }, Ct)).EnsureSuccessStatusCode();
+    }
+
+    [Fact]
     public async Task Built_in_properties_and_resource_attributes_copied_to_them_cant_be_hidden()
     {
         // Said as such, not as an error about a value for one.
@@ -1082,9 +1191,9 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         var (ed, edAccess) = await SignInWithAnswerAsync("ed");
         Assert.Equal(["Tenant A"], edAccess.GetProperty("policies").EnumerateArray().Select(p => p.GetString()));
         Assert.True(edAccess.GetProperty("filtersRows").GetBoolean());
-        // What a row filter can't narrow, and metrics; not service performance or the service map, which it narrows.
+        // What a row filter can't narrow, and metrics; not error groups, service performance or the service map, which it narrows.
         Assert.Equal(
-            ["errors", "profiles", "httpChecks", "storage", "metrics"],
+            ["profiles", "httpChecks", "storage", "metrics"],
             edAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
 
         // A policy that only hides an attribute the service map is made from: the map is refused (and metrics, as to anyone
@@ -1232,8 +1341,9 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         // The read services, and what reads around a scope (allowed only where named).
         Type[] scopedReads = [typeof(IEventQuery), typeof(ITraceQuery), typeof(IMetricQuery), typeof(IProfileQuery), typeof(IServicePerformanceQuery), typeof(IErrorGroupQuery)];
         Type[] unscopedReads = [typeof(StoreReads), typeof(DuckDbEventStore), typeof(TellTail.Storage.ClickHouse.ClickHouseEventStore), typeof(IEventStore)];
-        // Pinning copies the whole event once the scoped read found it; storage totals are refused to a caller whose rows are filtered.
-        string[] readsAroundScope = ["PinEvent", "GetStorage"];
+        // Pinning copies the whole event once the scoped read found it; storage totals are refused to a caller whose rows are
+        // filtered; an error group's status is set (its row made from every occurrence) once a scoped read found one.
+        string[] readsAroundScope = ["PinEvent", "GetStorage", "SetErrorGroupStatus"];
         // These take the rollup store (the event store, which is one) for how far each rollup is built: no events, nor counts of them.
         string[] readsProgress = ["ListRollups", "GetRollup", "CreateRollup", "UpdateRollup", "RebuildRollup", "DeleteRollup"];
         var misdeclared = endpoints

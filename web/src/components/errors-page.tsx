@@ -89,7 +89,7 @@ export function ErrorsPage() {
             </Button>
           ))}
         </nav>
-        <Filters key={`${q}\0${service}`} q={q} service={service} onApply={(next) => update(next)} />
+        <Filters key={`${q}\0${service}`} q={q} service={service} filtersRows={auth?.user?.access?.filtersRows === true} onApply={(next) => update(next)} />
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
         {isPending ? (
@@ -188,7 +188,18 @@ function GroupRow({ group, canEdit, range, open }: { group: ErrorGroup; canEdit:
   )
 }
 
-function Filters({ q, service, onApply }: { q: string; service: string; onApply: (next: { q?: string; service?: string }) => void }) {
+function Filters({
+  q,
+  service,
+  filtersRows,
+  onApply,
+}: {
+  q: string
+  service: string
+  /** A row filter: the server searches only the title (named from an occurrence the user may read) and the fingerprint. */
+  filtersRows: boolean
+  onApply: (next: { q?: string; service?: string }) => void
+}) {
   const [text, setText] = useState(q)
   const [svc, setSvc] = useState(service)
   const submit = (e: FormEvent) => {
@@ -197,7 +208,7 @@ function Filters({ q, service, onApply }: { q: string; service: string; onApply:
   }
   return (
     <form role="search" className="flex items-center gap-2" onSubmit={submit}>
-      <Input aria-label="Search errors" placeholder="Search title, type or frame" className="h-8 w-64" value={text} onChange={(e) => setText(e.target.value)} />
+      <Input aria-label="Search errors" placeholder={filtersRows ? 'Search title' : 'Search title, type or frame'} className="h-8 w-64" value={text} onChange={(e) => setText(e.target.value)} />
       <Input aria-label="Service" placeholder="Service" className="h-8 w-40" value={svc} onChange={(e) => setSvc(e.target.value)} />
       <Button type="submit" variant="outline" size="sm">
         <Search aria-hidden />

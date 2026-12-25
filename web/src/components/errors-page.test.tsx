@@ -202,6 +202,29 @@ describe('Error group page', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('No error group aaaaaaaaaaaaaaaa')
   })
+
+  it('tells a user whose policies filter rows what they can search, and that they have no occurrence of a group in the range', async () => {
+    const fetchMock = stubApi()
+    const inner = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input) === '/api/auth/state'
+        ? Response.json({
+            enabled: true,
+            setupRequired: false,
+            user: { userName: 'vic', role: 'Viewer', access: { policies: ['Tenant A'], filtersRows: true, hidden: [], refused: [], problem: null } },
+          })
+        : inner(input, init),
+    )
+
+    const { unmount } = renderApp('/errors')
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Search errors' })).toHaveAttribute('placeholder', 'Search title'))
+    unmount()
+
+    renderApp('/errors/aaaaaaaaaaaaaaaa')
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'No occurrence of error group aaaaaaaaaaaaaaaa that you can read in this range (Last 24 hours). Try a wider one.',
+    )
+  })
 })
 
 describe('errors search', () => {

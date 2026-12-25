@@ -248,28 +248,41 @@ public sealed class ScopedServicePerformanceQuery(IServicePerformanceQuery inner
 }
 
 /// <summary>
-/// Error groups through a caller's <see cref="AccessScope"/>: refused to a scope that filters rows (their counts and
-/// services span every event and span) or hides an attribute they are made from (<see cref="AccessScope.ErrorGroupSources"/>: their
-/// titles, types and culprits show them).
+/// Error groups through a caller's <see cref="AccessScope"/>: counted from the events and spans the scope allows (its
+/// filters ANDed onto each half of the occurrences); refused when it hides an attribute they are made from
+/// (<see cref="AccessScope.ErrorGroupSources"/>: their titles, types and culprits show them). What is stored of a group
+/// (its title, type and culprit, from whichever occurrence came first) isn't the caller's to see when the scope filters
+/// rows: the endpoints show those from a sample the caller may read.
 /// </summary>
 public sealed class ScopedErrorGroupQuery(IErrorGroupQuery inner, IAccessScopeSource source) : IErrorGroupQuery
 {
-    /// <summary>Refuses error groups to <paramref name="scope"/> when it filters rows or hides an attribute they are made from.</summary>
-    public static void Demand(AccessScope scope)
-    {
-        ArgumentNullException.ThrowIfNull(scope);
-        scope.Demand(AccessNeed.Unfiltered, AccessScope.ErrorGroupSources);
-    }
-
     public async Task<ErrorGroupList> ListErrorGroupsAsync(ErrorGroupSearch search, CancellationToken cancellationToken = default)
     {
-        Demand(await source.GetAsync(cancellationToken));
+        ArgumentNullException.ThrowIfNull(search);
+        var scope = await source.GetAsync(cancellationToken);
+        if (scope.IsRestricted)
+        {
+            scope.Demand(AccessNeed.Scoped, AccessScope.ErrorGroupSources);
+            scope.CheckReads(search.EventScope);
+            scope.CheckReads(search.SpanScope);
+            search = search with { EventScope = scope.RestrictEvents(search.EventScope), SpanScope = scope.RestrictSpans(search.SpanScope) };
+        }
+
         return await inner.ListErrorGroupsAsync(search, cancellationToken);
     }
 
     public async Task<IReadOnlyList<ErrorGroupBucket>> ErrorGroupTrendAsync(ErrorGroupTrendQuery query, CancellationToken cancellationToken = default)
     {
-        Demand(await source.GetAsync(cancellationToken));
+        ArgumentNullException.ThrowIfNull(query);
+        var scope = await source.GetAsync(cancellationToken);
+        if (scope.IsRestricted)
+        {
+            scope.Demand(AccessNeed.Scoped, AccessScope.ErrorGroupSources);
+            scope.CheckReads(query.EventScope);
+            scope.CheckReads(query.SpanScope);
+            query = query with { EventScope = scope.RestrictEvents(query.EventScope), SpanScope = scope.RestrictSpans(query.SpanScope) };
+        }
+
         return await inner.ErrorGroupTrendAsync(query, cancellationToken);
     }
 }

@@ -49,7 +49,7 @@ function stubApi(routes: Record<string, Handler>, auth: () => Response = signedI
 }
 
 // What the server refuses a caller whose policies filter rows: what a row filter can't narrow, and metrics.
-const rowFiltered: NamedRead[] = ['errors', 'profiles', 'httpChecks', 'storage', 'metrics']
+const rowFiltered: NamedRead[] = ['profiles', 'httpChecks', 'storage', 'metrics']
 
 /**
  * A Viewer whose access policies filter rows (or only hide attributes), and the reads the server says they refuse: by
@@ -200,8 +200,9 @@ describe('Access policies for a restricted user', () => {
 
     const nav = await screen.findByRole('navigation', { name: 'Main' })
     await waitFor(() => expect(nav).toHaveTextContent('Events'))
-    for (const label of ['Errors', 'Metrics', 'Profiles', 'Checks']) expect(nav).not.toHaveTextContent(label)
-    // Service performance and the service map count only the spans the policies allow.
+    for (const label of ['Metrics', 'Profiles', 'Checks']) expect(nav).not.toHaveTextContent(label)
+    // Error groups, service performance and the service map count only what the policies allow.
+    expect(nav).toHaveTextContent('Errors')
     expect(nav).toHaveTextContent('Traces')
     expect(nav).toHaveTextContent('Services')
     expect(nav).toHaveTextContent('Service map')
@@ -258,10 +259,10 @@ describe('Access policies for a restricted user', () => {
       unmount()
       return links.filter((link) => /^(Open its error group|View profile) |^Service map .*range/.test(link)).length
     }
-    // Each page, and a user it refuses the linked page to: the service map narrows by a row filter, and is refused only
-    // when a policy hides an attribute it is made from.
+    // Each page, and a user it refuses the linked page to: error groups and the service map narrow by a row filter, and
+    // are refused only when a policy hides an attribute they are made from.
     const pages: [string, () => Promise<HTMLElement>, () => Response][] = [
-      [`/events?event=${id}`, () => screen.findByText('System.Exception: boom'), restricted(true)],
+      [`/events?event=${id}`, () => screen.findByText('System.Exception: boom'), restricted(false, ['errors', 'metrics'])],
       [`/traces/${traceId}`, () => screen.findByRole('complementary', { name: 'Span details' }), restricted(true)],
       ['/traces?range=1h', () => screen.findByRole('heading', { name: 'Traces' }), restricted(false, ['serviceMap', 'metrics'])],
     ]
@@ -270,8 +271,9 @@ describe('Access policies for a restricted user', () => {
       expect({ path, links: await opened(path, ready, signedIn) }).toEqual({ path, links: 1 })
       expect({ path, links: await opened(path, ready, refused) }).toEqual({ path, links: 0 })
     }
-    const [path, ready] = pages[2]
-    expect({ path, links: await opened(path, ready, restricted(true)) }).toEqual({ path, links: 1 })
+    for (const [path, ready] of [pages[0], pages[2]]) {
+      expect({ path, links: await opened(path, ready, restricted(true)) }).toEqual({ path, links: 1 })
+    }
   })
 
   it('explain a page opened directly', async () => {

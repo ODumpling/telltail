@@ -261,7 +261,7 @@ Shared workspaces are seen by everyone and managed by Editors; personal ones onl
 
 ## Error groups
 
-See [Error groups](/features/error-groups). Times are ISO 8601; with neither `from` nor `to` the range is the last 24 hours (`to` alone: the 24 hours before it).
+See [Error groups](/features/error-groups). Times are ISO 8601; with neither `from` nor `to` the range is the last 24 hours (`to` alone: the 24 hours before it). A caller whose [access policy](/operations/access-policies) filters rows reads groups through it: counts, trends and titles from the occurrences they may read, `q` on that title and the fingerprint, `404` for a group without such an occurrence in the range (a status change: within `Query:MaxRange`).
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |

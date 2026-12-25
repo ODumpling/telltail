@@ -2,6 +2,8 @@ using System.Globalization;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using TellTail.Core.Errors;
+using TellTail.Query;
+using TellTail.Query.Sql;
 
 namespace TellTail.Storage.ClickHouse;
 
@@ -11,7 +13,7 @@ public sealed partial class ClickHouseEventStore : IErrorGroupQuery
     public async Task<ErrorGroupList> ListErrorGroupsAsync(ErrorGroupSearch search, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
-        var occurrences = Occurrences(parameters, search.From, search.To, search.Service, search.Environment, search.Fingerprints);
+        var occurrences = Occurrences(parameters, search.From, search.To, search.Service, search.Environment, search.Fingerprints, search.EventScope, search.SpanScope);
         parameters.AddParameter("limit", search.Limit + 1);
         // The sample trace is the trace and span of one row: concatenated, so ties on time can't mix two rows.
         var sql =
@@ -62,7 +64,7 @@ public sealed partial class ClickHouseEventStore : IErrorGroupQuery
         }
 
         var parameters = new ClickHouseParameterCollection();
-        var occurrences = Occurrences(parameters, query.From, query.To, query.Service, query.Environment, query.Fingerprints);
+        var occurrences = Occurrences(parameters, query.From, query.To, query.Service, query.Environment, query.Fingerprints, query.EventScope, query.SpanScope);
         parameters.AddParameter("from_us", (Microseconds(query.From).Ticks - DateTime.UnixEpoch.Ticks) / 10);
         parameters.AddParameter("bucket_us", Math.Max(1, query.Bucket.Ticks / 10));
         var sql =
@@ -105,7 +107,7 @@ public sealed partial class ClickHouseEventStore : IErrorGroupQuery
     /// </summary>
     private static string Occurrences(
         ClickHouseParameterCollection parameters, DateTimeOffset from, DateTimeOffset to, string? service, string? environment,
-        IReadOnlyList<string>? fingerprints)
+        IReadOnlyList<string>? fingerprints, Predicate? eventScope, Predicate? spanScope)
     {
         var conditions = new List<string> { "error_group IS NOT NULL" };
         if (service is not null)
@@ -134,8 +136,21 @@ public sealed partial class ClickHouseEventStore : IErrorGroupQuery
         var where = string.Join(" AND ", conditions);
         // The same bounds (parameters) for both tables' time columns.
         var range = TimeConditions(from, to, parameters, "at");
-        var events = string.Join(" AND ", range.Select(c => "timestamp" + c[2..]).Append(where));
-        var spans = string.Join(" AND ", range.Select(c => "start" + c[2..]).Append(where));
+        // A caller's scope, on each half (the aliases below are the columns they name, or names no column has).
+        IEnumerable<string> Scope(Predicate? scope, string prefix, TqlTarget target)
+        {
+            if (scope is null)
+            {
+                return [];
+            }
+
+            var translated = SqlTranslator.Translate(scope, ClickHouseDialect.Instance, prefix, target);
+            AddParameters(parameters, translated.Parameters);
+            return [$"({translated.Sql})"];
+        }
+
+        var events = string.Join(" AND ", range.Select(c => "timestamp" + c[2..]).Append(where).Concat(Scope(eventScope, "escope", TqlTarget.Events)));
+        var spans = string.Join(" AND ", range.Select(c => "start" + c[2..]).Append(where).Concat(Scope(spanScope, "sscope", TqlTarget.Spans)));
         return
             $"""
             (
