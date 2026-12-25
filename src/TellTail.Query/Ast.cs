@@ -602,6 +602,15 @@ public enum TqlFunction
     /// <c>42</c>, <c>-0.5</c> or <c>1e3</c>, the whole text); null for other text, or a number past a double's range.
     /// </summary>
     ToNumber,
+
+    /// <summary>
+    /// <c>to_text(value)</c>: the value as text, written the same on every store and in live tail (see <see cref="TqlText"/>):
+    /// text as it is, <c>true</c> or <c>false</c>, a JSON integer of the 64-bit range by its digits, any other number by its
+    /// double (a whole one as an integer, else to at most 6 decimals, never with an exponent); null for a missing value,
+    /// null, an object, an array, or a number that isn't finite or is a whole one past the 64-bit range. Its argument is an
+    /// attribute, a number, text or a piped query's stats column (never a literal, a time or a condition).
+    /// </summary>
+    ToText,
 }
 
 public static class TqlFunctionExtensions
@@ -619,6 +628,7 @@ public static class TqlFunctionExtensions
         TqlFunction.TypeOf => "typeof",
         TqlFunction.Extract => "extract",
         TqlFunction.ToNumber => "to_number",
+        TqlFunction.ToText => "to_text",
         _ => throw new ArgumentOutOfRangeException(nameof(function), function, null),
     };
 
@@ -632,7 +642,8 @@ public static class TqlFunctionExtensions
     /// <summary>The type of value the function gives.</summary>
     public static ValueTypes Result(this TqlFunction function) => function switch
     {
-        TqlFunction.Lower or TqlFunction.Upper or TqlFunction.Substring or TqlFunction.TypeOf or TqlFunction.Extract => ValueTypes.String,
+        TqlFunction.Lower or TqlFunction.Upper or TqlFunction.Substring or TqlFunction.TypeOf or TqlFunction.Extract or TqlFunction.ToText
+            => ValueTypes.String,
         _ => ValueTypes.Number,
     };
 

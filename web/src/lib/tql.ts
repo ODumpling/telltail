@@ -167,6 +167,7 @@ const valueFunctions: readonly (readonly [name: string, args: string])[] = [
   ['index_of', '(text, search)'],
   ['extract', "(text, 'regex')"],
   ['to_number', '(text)'],
+  ['to_text', '(value)'],
   ['hour_of_day', '(@Timestamp)'],
   ['day_of_week', '(@Timestamp)'],
   ['typeof', '(attribute)'],
@@ -174,8 +175,8 @@ const valueFunctions: readonly (readonly [name: string, args: string])[] = [
 ]
 /** The functions in valueFunctions that are conditions, not values. */
 const conditionFunctions = new Set(['starts_with', 'ends_with'])
-/** The functions whose arguments are text (or, for typeof, an attribute): never @Timestamp or @Id. */
-const textFunctions = new Set(['starts_with', 'ends_with', 'lower', 'upper', 'length', 'substring', 'index_of', 'extract', 'to_number', 'typeof'])
+/** The functions whose arguments are text (or, for typeof and to_text, an attribute): never @Timestamp or @Id. */
+const textFunctions = new Set(['starts_with', 'ends_with', 'lower', 'upper', 'length', 'substring', 'index_of', 'extract', 'to_number', 'to_text', 'typeof'])
 const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'first', 'last', 'time', ...valueFunctions.map(([name]) => name)])
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'variable' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
@@ -226,7 +227,7 @@ export const pipeStages: readonly (readonly [name: string, args: string])[] = [
   ['where', '<condition>'],
   ['eval', '<name> = <value>, ...'],
   ['parse', "<text> '<regex>' as <name>, ..."],
-  ['lookup', '<table> on <column> = <value>'],
+  ['lookup', '<table> on <column> = <value> [ci]'],
   ['stats', '<aggregate> [as <name>], ... [by <key>, ...]'],
   ['sort', '<value> [asc|desc], ...'],
   ['limit', '<n>'],
@@ -237,7 +238,7 @@ const stageNames = new Set(pipeStages.map(([name]) => name))
 /** The contextual words of each stage, keywords after an operand (`stats count(*) as n by x`). */
 const stageWords: Record<string, readonly string[]> = {
   parse: ['as'],
-  lookup: ['on'],
+  lookup: ['on', 'ci'],
   stats: ['as', 'by'],
   sort: ['asc', 'desc'],
   fields: ['as'],
@@ -789,9 +790,12 @@ function stageSlot(stage: string, tokens: Token[], text: string): 'none' | 'aggr
     case 'fields':
       if (part.tokens.length === 0) return 'key'
       return afterValue ? ['as'] : undefined
-    default:
-      // lookup's value
-      return afterValue ? [] : undefined
+    default: {
+      // lookup's value, then ci once: after a value, not as the value (a field called ci) nor an if's keyword.
+      const before = part.tokens.length - 2
+      const ci = /^ci$/i.test(prev?.text ?? '') && before > 3 && isOperand(part.tokens[before].type) && !keywords.has(before)
+      return afterValue ? (ci ? [] : ['ci']) : undefined
+    }
   }
 }
 
