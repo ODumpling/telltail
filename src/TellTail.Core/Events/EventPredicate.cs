@@ -483,6 +483,8 @@ public sealed partial class EventPredicate
                     return e => text(e) is { } t ? Substring(t, start, length) : null;
                 }
 
+            case FunctionCall { Function: TqlFunction.ToText } f:
+                return ToText(f.Arguments[0]);
             case FunctionCall { Function: TqlFunction.TypeOf, Arguments: [Property property] }:
                 {
                     var json = Json(Resolve(property));
@@ -502,6 +504,51 @@ public sealed partial class EventPredicate
                 return _ => null;
         }
     }
+
+    /// <summary>
+    /// <c>to_text</c> of the operand (see <see cref="TqlFunction.ToText"/>), as <c>SqlTranslator</c> writes it: an attribute's
+    /// JSON value by its type (a JSON integer of the 64-bit range by its exact digits), an if by its branches', anything
+    /// else as text, a number or a boolean, whichever it holds.
+    /// </summary>
+    private Func<Scope, string?> ToText(Operand operand)
+    {
+        var value = operand;
+        while (value is ComputedProperty c)
+        {
+            value = c.Value;
+        }
+
+        switch (value)
+        {
+            case AttributeProperty or ElementProperty:
+                {
+                    var json = Json((Property)value);
+                    return e => json(e) is { } v ? JsonText(v) : null;
+                }
+
+            case Conditional c:
+                {
+                    var (condition, then, otherwise) = (Build(c.Condition), ToText(c.Then), ToText(c.Else));
+                    return e => condition(e) ? then(e) : otherwise(e);
+                }
+
+            default:
+                {
+                    var (text, number, boolean) = (Text(value), Number(value), Boolean(value));
+                    return e => text(e) ?? (number(e) is { } n ? TqlText.Number(n) : null) ?? (boolean(e) is { } b ? (b ? "true" : "false") : null);
+                }
+        }
+    }
+
+    // A JSON value as to_text writes it: text, a boolean, a number (an integer of the 64-bit range exactly); else null.
+    private static string? JsonText(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.String => value.GetString(),
+        JsonValueKind.True => "true",
+        JsonValueKind.False => "false",
+        JsonValueKind.Number => Integer(value) is { } integer ? TqlText.Integer(integer) : TqlText.Number(Number(value)),
+        _ => null,
+    };
 
     /// <summary>The operand's boolean; null when it has none.</summary>
     private Func<Scope, bool?> Boolean(Operand operand)

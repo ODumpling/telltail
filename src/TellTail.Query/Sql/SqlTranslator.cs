@@ -641,6 +641,8 @@ public static partial class SqlTranslator
 
                 case TqlFunction.ToNumber:
                     return dialect.ToNumber(Text(arguments[0]), NextName());
+                case TqlFunction.ToText:
+                    return ToText(arguments[0]);
                 default:
                     throw new NotSupportedException($"Unsupported function {f.Function}.");
             }
@@ -648,6 +650,77 @@ public static partial class SqlTranslator
 
         // A text argument (the parser only lets operands that can hold text through).
         private SqlFragment Text(Operand operand) => Typed(operand, SqlType.String) ?? throw new NotSupportedException($"{operand} has no text.");
+
+        // to_text of the operand (see TqlFunction.ToText): an attribute's JSON value by its type, read once (a JSON integer
+        // by its exact digits, from the JSON even where the source has a typed column); a stats column's JSON value the
+        // same way; an if by its branches'; anything else as text, a number or a boolean, whichever it holds.
+        private SqlFragment ToText(Operand operand)
+        {
+            switch (Unaliased(operand))
+            {
+                case AttributeProperty or ElementProperty:
+                    {
+                        var property = (Property)Unaliased(operand);
+                        return ReadEach([property], exact: true, () =>
+                        {
+                            var (column, path, keys) = Json(property);
+                            return AnyText(
+                                Attribute(property, SqlType.String),
+                                dialect.IntegerText(dialect.JsonInteger(column, path, keys)),
+                                Attribute(property, SqlType.Number),
+                                Attribute(property, SqlType.Boolean));
+                        });
+                    }
+
+                case StatsColumn { Type: ColumnType.Json } stats:
+                    {
+                        var text = StatsAlias(stats);
+                        return AnyText(
+                            dialect.JsonTextValue(text, SqlType.String),
+                            dialect.IntegerText(dialect.JsonTextInteger(text)),
+                            dialect.JsonTextValue(text, SqlType.Number),
+                            dialect.JsonTextValue(text, SqlType.Boolean));
+                    }
+
+                case Conditional c:
+                    return $"CASE WHEN {Condition(c.Condition)} THEN {ToText(c.Then)} ELSE {ToText(c.Else)} END";
+                default:
+                    return AnyText(Typed(operand, SqlType.String), null, Typed(operand, SqlType.Number), Typed(operand, SqlType.Boolean));
+            }
+        }
+
+        // The first of text, an exact integer's text, a number's (TqlText.Number) and a boolean's that isn't NULL (each may
+        // be null: the value is never one).
+        private SqlFragment AnyText(SqlFragment? text, SqlFragment? integer, SqlFragment? number, SqlFragment? boolean)
+        {
+            var terms = new List<SqlFragment>(4);
+            if (text is not null)
+            {
+                terms.Add(text);
+            }
+
+            if (integer is not null)
+            {
+                terms.Add(integer);
+            }
+
+            if (number is not null)
+            {
+                terms.Add(dialect.NumberText(number, NextName()));
+            }
+
+            if (boolean is not null)
+            {
+                terms.Add($"CASE WHEN {boolean} THEN 'true' WHEN NOT {boolean} THEN 'false' END");
+            }
+
+            return terms.Count switch
+            {
+                0 => "NULL",
+                1 => terms[0],
+                _ => $"coalesce({SqlFragment.Join(", ", terms)})",
+            };
+        }
 
         // A run of the same operator is written flat, (a OR b OR c) rather than ((a OR b) OR c): a filter at the length
         // limit can chain hundreds of terms, and nested parentheses would pass ClickHouse's max_parser_depth.
