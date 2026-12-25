@@ -63,6 +63,7 @@ public sealed class PipelineTests
     [InlineData(
         "| stats count(Status) by Status | eval Status = Status | fields Status as Status, count(Status) | stats count(*) by count(Status) | where count(Status) > 0",
         "| stats count(Status) by Status | eval Status = Status | fields Status as Status, count(Status) | stats count(*) by count(Status) | where (count(Status) > 0)")]
+    [InlineData("| eval Status = 1 | eval Status = Status | stats sum(Status) by Status | stats count(*) by Status, sum(Status) | stats max(sum(Status))", "| eval Status = 1 | eval Status = Status | stats sum(Status) by Status | stats count(*) by Status, sum(Status) | stats max(sum(Status))")]
     public void Prints_back_as_it_parses(string tql, string canonical)
     {
         Assert.True(TqlParser.IsPipeline(tql));
@@ -141,7 +142,7 @@ public sealed class PipelineTests
     [InlineData(
         "| stats count(Status) by Status | eval Status = 'x' | stats count(*) by count(Status) | where count(Status) > 0",
         "count(Status) reads differently here than where its column was written")]
-    [InlineData("| stats count(*) by @Service | where sum(@Service) > 1","sum(@Service) isn't a column of the rows stats gives")]
+    [InlineData("| stats count(*) by @Service | where sum(@Service) > 1", "sum(@Service) isn't a column of the rows stats gives")]
     [InlineData(
         "| stats sum(Bytes) as Bytes by @Service | stats count(*) by Bytes | stats count(*) by max(Bytes)",
         "max(Bytes) isn't a column of the rows stats gives")]

@@ -950,8 +950,9 @@ public static partial class TqlParser
             }
 
             // A new field of a column's name is itself: it no longer keeps a field before, nor was written as that text;
-            // unless it is that field again (eval Status = Status), which stands for what it did.
-            if (value is ComputedProperty { Local: var local } && local == text && _scope!.Fields.ContainsKey(text))
+            // unless, after stats, it is that field again (eval Status = Status), which stands for what it did. (Before stats
+            // a field stands for itself: Bind reads no Kept there.)
+            if (_scope!.Events is not null && value is ComputedProperty { Local: var local } && local == text && _scope.Fields.ContainsKey(text))
             {
                 _scope.Kept[text] = Means(_scope, text);
             }
