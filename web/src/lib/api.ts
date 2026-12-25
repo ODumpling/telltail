@@ -2863,6 +2863,8 @@ export type Rollup = {
   status: 'pending' | 'building' | 'ready' | 'failing' | 'error'
   builtTo: string | null
   error: string | null
+  /** Declared by a template directory applied at startup: a start that applies it overwrites edits made here. */
+  managed: boolean
   createdAt: string
   updatedAt: string
 }
@@ -3302,23 +3304,25 @@ export async function restartPluginInstance(id: number): Promise<void> {
 }
 
 /** Kinds of objects templates hold, as `GET /api/templates/export?kinds=` names them. */
-export type TemplateKind = 'signals' | 'dashboards' | 'channels' | 'alerts'
+export type TemplateKind = 'signals' | 'dashboards' | 'channels' | 'alerts' | 'rollups'
 
 export const templateKinds: readonly { kind: TemplateKind; label: string }[] = [
   { kind: 'signals', label: 'Signals' },
   { kind: 'dashboards', label: 'Dashboards' },
   { kind: 'channels', label: 'Notification channels' },
   { kind: 'alerts', label: 'Alert rules' },
+  { kind: 'rollups', label: 'Rollups' },
 ]
 
 /** One changed field of an object (`panels[1].query`); null: no value. */
 export type TemplateChange = { field: string; before: string | null; after: string | null }
 
-export type TemplateAction = 'create' | 'update' | 'unchanged' | 'skip'
+/** `delete` only at startup: a managed rollup the template directory no longer declares (an import here never deletes). */
+export type TemplateAction = 'create' | 'update' | 'unchanged' | 'skip' | 'delete'
 
 /** What an import does (or would do) with one object; `errors` (by field) keep the whole import from being saved. */
 export type TemplateItem = {
-  kind: 'signal' | 'dashboard' | 'channel' | 'alert'
+  kind: 'signal' | 'dashboard' | 'channel' | 'alert' | 'rollup'
   name: string
   action: TemplateAction
   changes: TemplateChange[]
@@ -3331,7 +3335,7 @@ export type TemplateImportResult = {
   createOnly: boolean
   applied: boolean
   valid: boolean
-  summary: { create: number; update: number; unchanged: number; skip: number; invalid: number }
+  summary: { create: number; update: number; unchanged: number; skip: number; invalid: number; delete: number }
   items: TemplateItem[]
 }
 

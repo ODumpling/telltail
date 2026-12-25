@@ -6,7 +6,8 @@ minimums and maximums of a `select` query. Queries over long ranges that the rol
 reading the events.
 
 Rollups are under **Settings › Rollups** (Editors create and change them; everyone can see them), through the
-[API](/reference/api#rollups) and the [CLI](/guide/cli) (`telltail rollups`).
+[API](/reference/api#rollups) and the [CLI](/guide/cli) (`telltail rollups`), and can be defined as code
+([below](#rollups-as-code)).
 
 ## Defining a rollup
 
@@ -199,3 +200,23 @@ key, which changes whenever the rollup is built again (a new query or interval, 
 | `Rollups:Lag` | `00:05:00` | How long after a bucket ends it is built (the same on every node) |
 
 See [Configuration](/reference/configuration#rollups).
+
+## Rollups as code
+
+Rollups are a kind of [template](/features/templates): `telltail templates export --kind rollups --dir templates`
+writes one file each (`templates/rollups/<name>.json`), and an import creates or updates them by name:
+
+```json
+{
+  "kind": "Rollup",
+  "version": 1,
+  "spec": { "name": "Requests by level", "query": "select count(*), avg(Elapsed) group by @Service, @Level", "interval": "5m", "retainDays": 400 }
+}
+```
+
+An import keeps a rollup's buckets unless its query or interval changes what they hold (then it is built again, and
+the plan says so). It matches rollups by name, so renaming one in the templates makes a new rollup, built only from the
+events still stored: rename it on the server first to keep its older buckets. Applied when the server starts (`Templates:ApplyOnStartup`, or `templates.files` in the Helm chart),
+the template directory **manages** the rollups it declares: they are badged **Managed by startup templates**, the next
+start that applies it sets back edits made to them in the UI or the API, and it deletes the ones it no longer declares. See
+[Rollups managed by the startup apply](/features/templates#rollups-managed-by-the-startup-apply).

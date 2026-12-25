@@ -40,8 +40,11 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
     public Task<RollupDefinition?> GetAsync(int id, CancellationToken cancellationToken = default) =>
         db.Rollups.AsNoTracking().SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
 
-    /// <summary>Adds a rollup; inside the caller's transaction, which holds the count's lock (Postgres) until it commits.</summary>
-    public async Task<RollupChange> CreateAsync(RollupInput input, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Adds a rollup (<paramref name="managedBy"/>: what declares it, <see cref="RollupDefinition.ManagedBy"/>); inside the
+    /// caller's transaction, which holds the count's lock (Postgres) until it commits.
+    /// </summary>
+    public async Task<RollupChange> CreateAsync(RollupInput input, string? managedBy = null, CancellationToken cancellationToken = default)
     {
         if (db.Database.CurrentTransaction is null)
         {
@@ -56,7 +59,7 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
         }
 
         var now = time.GetUtcNow();
-        var rollup = new RollupDefinition { Name = "", NormalizedName = "", Query = "", CreatedAt = now, UpdatedAt = now };
+        var rollup = new RollupDefinition { Name = "", NormalizedName = "", Query = "", CreatedAt = now, UpdatedAt = now, ManagedBy = managedBy };
         if (await ApplyAsync(input, rollup, cancellationToken) is { } refused)
         {
             return refused;
@@ -67,7 +70,11 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
         return await SaveAsync(rollup, null, cancellationToken);
     }
 
-    public async Task<RollupChange> UpdateAsync(int id, RollupInput input, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Changes a rollup; <paramref name="managedBy"/> marks it as declared by that (<see cref="RollupDefinition.ManagedBy"/>),
+    /// null leaves the mark as it is.
+    /// </summary>
+    public async Task<RollupChange> UpdateAsync(int id, RollupInput input, string? managedBy = null, CancellationToken cancellationToken = default)
     {
         var rollup = await db.Rollups.SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
         if (rollup is null)
@@ -86,6 +93,11 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
             // Its buckets would hold something else: build them again.
             (rollup.DataKey, rollup.DataKeyAt) = (Guid.NewGuid(), time.GetUtcNow());
             rollup.BuildError = null;
+        }
+
+        if (managedBy is not null)
+        {
+            rollup.ManagedBy = managedBy;
         }
 
         rollup.UpdatedAt = time.GetUtcNow();
@@ -262,6 +274,7 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
         DataKey = rollup.DataKey,
         DataKeyAt = rollup.DataKeyAt,
         BuildError = rollup.BuildError,
+        ManagedBy = rollup.ManagedBy,
         CreatedAt = rollup.CreatedAt,
         UpdatedAt = rollup.UpdatedAt,
     };

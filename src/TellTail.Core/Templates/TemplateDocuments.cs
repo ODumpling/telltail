@@ -9,10 +9,11 @@ namespace TellTail.Core.Templates;
 
 /// <summary>
 /// Reads and writes template documents. A bundle: <c>{"kind": "Bundle", "version": 1, "signals": [...], "dashboards": [...],
-/// "channels": [...], "alerts": [...]}</c>. One object: <c>{"kind": "Signal", "version": 1, "spec": {...}}</c> (kinds
-/// <c>Signal</c>, <c>Dashboard</c>, <c>Channel</c>, <c>AlertRule</c>). Either may carry a <c>$schema</c>, which is
-/// ignored. Reading is strict, as the published schema: unknown properties, wrong types and missing required properties
-/// are errors. Writing is stable: fixed property order, objects sorted by name, <c>\n</c> line ends, nulls left out.
+/// "channels": [...], "alerts": [...], "rollups": [...]}</c>. One object: <c>{"kind": "Signal", "version": 1, "spec": {...}}</c>
+/// (kinds <c>Signal</c>, <c>Dashboard</c>, <c>Channel</c>, <c>AlertRule</c>, <c>Rollup</c>). Either may carry a
+/// <c>$schema</c>, which is ignored. Reading is strict, as the published schema: unknown properties, wrong types and
+/// missing required properties are errors. Writing is stable: fixed property order, objects sorted by name, <c>\n</c>
+/// line ends, nulls left out.
 /// </summary>
 public static class TemplateDocuments
 {
@@ -27,8 +28,9 @@ public static class TemplateDocuments
     public const string DashboardsFolder = "dashboards";
     public const string ChannelsFolder = "channels";
     public const string AlertsFolder = "alerts";
+    public const string RollupsFolder = "rollups";
 
-    public static IReadOnlyList<string> Folders { get; } = [SignalsFolder, DashboardsFolder, ChannelsFolder, AlertsFolder];
+    public static IReadOnlyList<string> Folders { get; } = [SignalsFolder, DashboardsFolder, ChannelsFolder, AlertsFolder, RollupsFolder];
 
     /// <summary>Names compare ignoring case (ordinal), as objects are matched.</summary>
     public static readonly StringComparer NameComparer = StringComparer.OrdinalIgnoreCase;
@@ -146,7 +148,8 @@ public static class TemplateDocuments
             [.. list.SelectMany(p => p.Signals ?? [])],
             [.. list.SelectMany(p => p.Dashboards ?? [])],
             [.. list.SelectMany(p => p.Channels ?? [])],
-            [.. list.SelectMany(p => p.Alerts ?? [])]);
+            [.. list.SelectMany(p => p.Alerts ?? [])],
+            [.. list.SelectMany(p => p.Rollups ?? [])]);
     }
 
     /// <summary>The bundle as a document (objects sorted by name, references sorted; the kinds that are null left out).</summary>
@@ -163,9 +166,9 @@ public static class TemplateDocuments
     }
 
     /// <summary>
-    /// The directory layout: one document per object, <c>signals/</c>, <c>dashboards/</c>, <c>channels/</c> and
-    /// <c>alerts/</c>, each file named after its object (lower case, <c>-</c> for anything but letters and digits; a
-    /// number added where two names would share a file).
+    /// The directory layout: one document per object, <c>signals/</c>, <c>dashboards/</c>, <c>channels/</c>,
+    /// <c>alerts/</c> and <c>rollups/</c>, each file named after its object (lower case, <c>-</c> for anything but
+    /// letters and digits; a number added where two names would share a file).
     /// </summary>
     public static IReadOnlyList<(string Path, string Json)> ToFiles(TemplateBundle bundle)
     {
@@ -175,6 +178,7 @@ public static class TemplateDocuments
         Add(DashboardsFolder, TemplateFormat.Dashboard, sorted.Dashboards, d => d.Title);
         Add(ChannelsFolder, TemplateFormat.Channel, sorted.Channels, c => c.Name);
         Add(AlertsFolder, TemplateFormat.AlertRule, sorted.Alerts, a => a.Title);
+        Add(RollupsFolder, TemplateFormat.Rollup, sorted.Rollups, r => r.Name);
         return files;
 
         void Add<T>(string folder, string kind, IReadOnlyList<T>? items, Func<T, string> name)
@@ -234,7 +238,8 @@ public static class TemplateDocuments
         bundle.Channels is null ? null : [.. bundle.Channels.OrderBy(c => c.Name, NameComparer).ThenBy(c => c.Name, StringComparer.Ordinal)],
         bundle.Alerts is null ? null : [.. bundle.Alerts
             .Select(a => a with { Signals = SortNames(a.Signals), Channels = SortNames(a.Channels) })
-            .OrderBy(a => a.Title, NameComparer).ThenBy(a => a.Title, StringComparer.Ordinal)]);
+            .OrderBy(a => a.Title, NameComparer).ThenBy(a => a.Title, StringComparer.Ordinal)],
+        bundle.Rollups is null ? null : [.. bundle.Rollups.OrderBy(r => r.Name, NameComparer).ThenBy(r => r.Name, StringComparer.Ordinal)]);
 
     private static IReadOnlyList<string>? SortNames(IReadOnlyList<string>? names) =>
         names is null ? null : [.. names.Order(NameComparer).ThenBy(n => n, StringComparer.Ordinal)];
@@ -252,7 +257,7 @@ public static class TemplateDocuments
         var kind = document["kind"] is JsonValue k && k.TryGetValue<string>(out var text) ? text : null;
         if (kind is null)
         {
-            errors.Add(new TemplateError(source, "$.kind", "Say what the document holds: \"kind\" is Bundle, Signal, Dashboard, Channel or AlertRule."));
+            errors.Add(new TemplateError(source, "$.kind", "Say what the document holds: \"kind\" is Bundle, Signal, Dashboard, Channel, AlertRule or Rollup."));
             return null;
         }
 
@@ -281,7 +286,8 @@ public static class TemplateDocuments
                 TemplateFormat.Dashboard => new TemplateBundle(Dashboards: [Spec<DashboardTemplate>(body)]),
                 TemplateFormat.Channel => new TemplateBundle(Channels: [Spec<ChannelTemplate>(body)]),
                 TemplateFormat.AlertRule => new TemplateBundle(Alerts: [Spec<AlertRuleTemplate>(body)]),
-                _ => throw new TemplateFormatException("$.kind", $"Unknown kind \"{kind}\": use Bundle, Signal, Dashboard, Channel or AlertRule."),
+                TemplateFormat.Rollup => new TemplateBundle(Rollups: [Spec<RollupTemplate>(body)]),
+                _ => throw new TemplateFormatException("$.kind", $"Unknown kind \"{kind}\": use Bundle, Signal, Dashboard, Channel, AlertRule or Rollup."),
             };
         }
         catch (TemplateFormatException ex)
@@ -302,6 +308,7 @@ public static class TemplateDocuments
         foreach (var (name, list) in new (string, System.Collections.IEnumerable?)[]
         {
             ("signals", bundle.Signals), ("dashboards", bundle.Dashboards), ("channels", bundle.Channels), ("alerts", bundle.Alerts),
+            ("rollups", bundle.Rollups),
         })
         {
             var index = 0;
@@ -366,6 +373,7 @@ public static class TemplateDocuments
         ($"{typeof(ThresholdTemplate).FullName}", "threshold"),
         ($"{typeof(ChannelTemplate).FullName}", "channel"),
         ($"{typeof(AlertRuleTemplate).FullName}", "alert rule"),
+        ($"{typeof(RollupTemplate).FullName}", "rollup"),
         ($"{typeof(TemplateBundle).FullName}", "bundle"),
         (nameof(SignalTemplate), "signal"),
         (nameof(DashboardTemplate), "dashboard"),
@@ -374,6 +382,7 @@ public static class TemplateDocuments
         (nameof(ThresholdTemplate), "threshold"),
         (nameof(ChannelTemplate), "channel"),
         (nameof(AlertRuleTemplate), "alert rule"),
+        (nameof(RollupTemplate), "rollup"),
         (nameof(TemplateBundle), "bundle"),
     ];
 
