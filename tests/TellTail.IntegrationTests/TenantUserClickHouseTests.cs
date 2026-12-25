@@ -72,6 +72,25 @@ public sealed class TenantUserClickHouseTests(TenantUserClickHouseBackend backen
 
     [Fact]
     public Task Other_users_still_see_a_tenants_queries_running() => TenantQueries.OthersSeeAsync(backend);
+
+    [Fact]
+    public async Task A_tenants_user_opens_its_store_under_query_settings_and_a_profile()
+    {
+        // Storage:ClickHouse:QuerySettings (#370) as a tenant's own user: the startup check and the settings spilling reads
+        // read system tables behind grants, and the user (no profile of its own) switches to the operator's.
+        var (_, connectionString) = backend.NewTenantStore();
+        var profile = "p370_" + Guid.NewGuid().ToString("N")[..8];
+        using (var server = backend.Client("default"))
+        {
+            await server.ExecuteNonQueryAsync($"CREATE SETTINGS PROFILE {profile} SETTINGS max_execution_time = 77, max_threads = 5", null, null, Ct);
+        }
+
+        using var store = await ClickHouseEventStore.OpenAsync(
+            new ClickHouseOptions { ConnectionString = connectionString, QuerySettings = { ["max_threads"] = "2", ["profile"] = profile } }, Ct);
+
+        Assert.Equal(TimeSpan.FromSeconds(77), store.QueryExecutionTimeLimit);
+        Assert.Equal(2, store.ServerThreads); // the setting named outright, sent after the profile
+    }
 }
 
 /// <summary>
