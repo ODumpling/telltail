@@ -899,13 +899,14 @@ public sealed class TenantTests : IDisposable
         var globex = await server.CreateTenantAsync(root, "globex");
         var (acmeKey, globexKey) = (await Tenancy.ApiKeyAsync(acme), await Tenancy.ApiKeyAsync(globex));
 
-        // Five at one a second: acme's next request waits about four seconds.
-        Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(server.Tenant("acme"), acmeKey, "a1", "a2", "a3", "a4", "a5"));
+        // Twenty at one a second: acme's next request waits about nineteen seconds, far longer than this test takes.
+        string[] batch = [.. Enumerable.Range(1, 20).Select(i => $"a{i}")];
+        Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(server.Tenant("acme"), acmeKey, batch));
         using var next = new HttpRequestMessage(HttpMethod.Post, "/api/ingest/json") { Content = JsonContent.Create(new[] { new { message = "a6" } }) };
         next.Headers.Authorization = new("Bearer", acmeKey);
         var refused = await server.Tenant("acme").SendAsync(next, Ct);
         Assert.Equal(HttpStatusCode.TooManyRequests, refused.StatusCode);
-        Assert.InRange(refused.Headers.RetryAfter!.Delta!.Value, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(4));
+        Assert.InRange(refused.Headers.RetryAfter!.Delta!.Value, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(20));
 
         // The other tenant has no limit of its own: its allowance is its own, not acme's.
         for (var i = 0; i < 3; i++)
@@ -914,7 +915,7 @@ public sealed class TenantTests : IDisposable
         }
 
         Assert.Equal(15, (await Tenancy.MessagesAsync(globex)).Count);
-        Assert.Equal(["a1", "a2", "a3", "a4", "a5"], await Tenancy.MessagesAsync(acme));
+        Assert.Equal(batch.Order(), await Tenancy.MessagesAsync(acme));
 
         // Each has its own query gate, from the defaults.
         var (acmeGate, globexGate) = (server.TenantServices("acme").GetRequiredService<QueryGate>(), server.TenantServices("globex").GetRequiredService<QueryGate>());

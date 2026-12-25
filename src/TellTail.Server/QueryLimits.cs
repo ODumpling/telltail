@@ -1,12 +1,15 @@
+using ClickHouse.Driver;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.Server;
 
 /// <summary>
 /// <c>Query:*</c> limits on the read endpoints (<see cref="QueryLimitOptions"/>). Errors are problem details with a
 /// <c>code</c> the web app shows: 503 <see cref="TimeoutCode"/>, 400 <see cref="RangeCode"/> (also for a
-/// <see cref="QueryTooLargeException"/>, such as one needing more archived data than <c>Storage:Archive:MaxQueryBytes</c>),
+/// <see cref="QueryTooLargeException"/>, such as one needing more archived data than <c>Storage:Archive:MaxQueryBytes</c>,
+/// and for one ClickHouse stops at its memory cap),
 /// 400 <see cref="SignalsCode"/>.
 /// </summary>
 public static partial class QueryLimits
@@ -92,20 +95,33 @@ public static partial class QueryLimits
             catch (QueryTooLargeException ex)
             {
                 // E.g. more archived data than one query may download: refused before reading it, like a range too wide.
-                LogTooLarge(http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(QueryLimits)), http.Request.Path.Value, ex.Message);
-                if (http.Response.HasStarted)
-                {
-                    http.Abort();
-                    return TypedResults.Empty;
-                }
-
-                return TypedResults.Problem(
-                    statusCode: StatusCodes.Status400BadRequest,
-                    title: "Query too large",
-                    detail: ex.Message,
-                    extensions: new Dictionary<string, object?> { ["code"] = RangeCode });
+                return TooLarge(http, ex.Message);
+            }
+            catch (ClickHouseServerException ex) when (ClickHouseEventStore.ServerErrorCode(ex) == MemoryLimitExceeded)
+            {
+                // Past ClickHouse's memory cap (an operator's max_memory_usage, Storage:ClickHouse:QuerySettings, or the
+                // server's own) even after the store's spill retries: the query asks too much, not the server failing.
+                return TooLarge(http, "ClickHouse stopped the query: it needed more memory than a query may use there. Narrow the time range or the filter.");
             }
         });
+
+    private const int MemoryLimitExceeded = 241;
+
+    private static IResult TooLarge(HttpContext http, string reason)
+    {
+        LogTooLarge(http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(QueryLimits)), http.Request.Path.Value, reason);
+        if (http.Response.HasStarted)
+        {
+            http.Abort();
+            return TypedResults.Empty;
+        }
+
+        return TypedResults.Problem(
+            statusCode: StatusCodes.Status400BadRequest,
+            title: "Query too large",
+            detail: reason,
+            extensions: new Dictionary<string, object?> { ["code"] = RangeCode });
+    }
 
     /// <summary>A 400 <see cref="RangeCode"/> if <c>Query:MaxRange</c> is set and the range is wider (no <c>from</c> = all time, no <c>to</c> = now).</summary>
     public static IResult? CheckRange(this QueryLimitOptions options, DateTimeOffset? from, DateTimeOffset? to, TimeProvider time)

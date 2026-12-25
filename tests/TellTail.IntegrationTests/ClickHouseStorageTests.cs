@@ -423,6 +423,61 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.Equal([("max_threads", "2"), ("priority", "5")], store.QuerySettings.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => (s.Key, s.Value)));
     }
 
+    [Fact]
+    public async Task A_read_stopped_at_the_operators_execution_time_is_a_query_timeout_and_one_past_its_memory_cap_too_large()
+    {
+        var options = new ClickHouseOptions
+        {
+            ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")),
+            QuerySettings = { ["max_execution_time"] = "1", ["max_memory_usage"] = "20000000" },
+        };
+        using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
+        static async Task<int> Drain(System.Data.Common.DbDataReader reader)
+        {
+            while (await reader.ReadAsync(Ct))
+            {
+            }
+
+            return 0;
+        }
+
+        // max_execution_time: as Query:Timeout (503 query_timeout), saying how long it was, whether ClickHouse stops it
+        // before any rows (the driver has its code) or after some were sent (the code is only in the message).
+        foreach (var sql in new[]
+        {
+            "SELECT sum(sleepEachRow(0.5)) FROM numbers(20) SETTINGS max_block_size = 1",
+            "SELECT sleepEachRow(0.5) FROM numbers(20) SETTINGS max_block_size = 1",
+        })
+        {
+            var timedOut = await Assert.ThrowsAsync<QueryTimeoutException>(() => store.ReadAsync(sql, null, Drain, Ct));
+            Assert.Equal(TimeSpan.FromSeconds(1), timedOut.Timeout);
+            Assert.Equal(159, ClickHouseEventStore.ServerErrorCode(Assert.IsType<ClickHouseServerException>(timedOut.InnerException)));
+        }
+
+        // max_memory_usage: the store passes it on (its spill retries look for it), the query endpoints answer it as too large.
+        var memory = await Assert.ThrowsAsync<ClickHouseServerException>(
+            () => store.ReadAsync("SELECT groupArray(number) FROM numbers(10000000)", null, Drain, Ct));
+        Assert.Equal(241, ClickHouseEventStore.ServerErrorCode(memory));
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(), services => services.ReadEventsWith(_ => new Refusing(memory)));
+        var refused = await server.CreateAuthenticatedClient().GetAsync("/api/events", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        var problem = await refused.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal((QueryLimits.RangeCode, "Query too large"), (problem.GetProperty("code").GetString(), problem.GetProperty("title").GetString()));
+        Assert.DoesNotContain("groupArray", problem.GetProperty("detail").GetString(), StringComparison.Ordinal);
+    }
+
+    private sealed class Refusing(Exception failure) : IEventQuery
+    {
+        public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+            Task.FromException<IReadOnlyList<LogEvent>>(failure);
+
+        public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default) =>
+            Task.FromException<AggregateResult>(failure);
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            Task.FromException<PropertyCatalog>(failure);
+    }
+
     [Theory]
     [InlineData("no_such_setting_370", "1", "no_such_setting_370")]
     [InlineData("profile", "no_such_profile_370", "no_such_profile_370")]

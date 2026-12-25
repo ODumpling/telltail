@@ -123,6 +123,21 @@ public sealed class IngestRateLimitTests
         Assert.Equal(EnqueueResult.Throttled, queue.TryEnqueue(Events(1), out _));
     }
 
+    [Fact]
+    public void Retry_after_is_when_the_balance_is_back_above_zero_not_at_it()
+    {
+        var clock = new ManualClock();
+        var rate = new IngestRateLimit(10, clock);
+        rate.Debit(30); // 20 short: at zero after 2 s, which still refuses
+
+        Assert.Equal(TimeSpan.FromSeconds(3), rate.RetryAfter());
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.False(rate.TryAdmit());
+        Assert.Equal(TimeSpan.FromSeconds(1), rate.RetryAfter());
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(rate.TryAdmit());
+    }
+
     private static TellTailFactory Server(ManualClock clock, params (string Key, string Value)[] settings) =>
         TellTailFactory.With(settings.ToDictionary(s => s.Key, s => s.Value), services => services.AddSingleton(sp => new IngestQueue(
             sp.GetRequiredService<IOptions<IngestOptions>>(), sp.GetRequiredService<IngestMetrics>(), NullLogger<IngestQueue>.Instance, clock,

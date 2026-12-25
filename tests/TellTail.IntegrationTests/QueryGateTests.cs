@@ -64,6 +64,54 @@ public sealed class QueryGateTests
     }
 
     [Fact]
+    public async Task An_export_holds_its_turn_until_it_is_downloaded()
+    {
+        var store = new HeldSearches { Hold = false, Rows = 3000 };
+        await using var server = Server(store, ("Query:MaxConcurrent", "1"));
+        var client = server.CreateAuthenticatedClient();
+        var gate = server.Services.GetRequiredService<QueryGate>();
+
+        // Far more than the response buffers: sending it waits for the client to read.
+        using var export = await client.GetAsync("/api/events/export?format=json&limit=3000", HttpCompletionOption.ResponseHeadersRead, Ct);
+        Assert.Equal(HttpStatusCode.OK, export.StatusCode);
+        var query = client.GetAsync("/api/events?limit=1", Ct);
+        await Task.Delay(TimeSpan.FromMilliseconds(500), Ct);
+        Assert.False(query.IsCompleted);
+        Assert.Equal((1, 1), (store.Searches, gate.Running));
+
+        var body = await export.Content.ReadAsStringAsync(Ct);
+        Assert.Equal(3000, JsonDocument.Parse(body).RootElement.GetArrayLength());
+        Assert.Equal(HttpStatusCode.OK, (await query).StatusCode);
+        Assert.Equal(0, gate.Running);
+    }
+
+    [Fact]
+    public async Task A_client_that_goes_away_while_waiting_takes_no_turn()
+    {
+        var store = new HeldSearches();
+        await using var server = Server(store, ("Query:MaxConcurrent", "1"));
+        var client = server.CreateAuthenticatedClient();
+        var gate = server.Services.GetRequiredService<QueryGate>();
+
+        var first = client.GetAsync("/api/events", Ct);
+        await store.Entered.WaitAsync(Ct);
+        using (var gone = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        {
+            var waiting = client.GetAsync("/api/events", gone.Token);
+            await Task.Delay(TimeSpan.FromMilliseconds(200), Ct);
+            gone.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        }
+
+        // Its place in line is given up, not kept: once the first is done, the next query runs at once and turns all come back.
+        Assert.Equal((1, 1), (store.Searches, gate.Running));
+        store.Release();
+        Assert.Equal(HttpStatusCode.OK, (await first).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/events", Ct)).StatusCode);
+        Assert.Equal((2, 0), (store.Searches, gate.Running));
+    }
+
+    [Fact]
     public async Task Without_a_limit_nothing_waits()
     {
         var store = new HeldSearches();
@@ -99,6 +147,12 @@ public sealed class QueryGateTests
 
         public int Searches => Volatile.Read(ref _searches);
 
+        /// <summary>False: searches don't wait for <see cref="Release"/>.</summary>
+        public bool Hold { get; init; } = true;
+
+        /// <summary>Set: searches return this many made-up events (at most the search's limit) instead of the store's.</summary>
+        public int? Rows { get; init; }
+
         public void Release() => _released.TrySetResult();
 
         public IEventQuery On(DuckDbEventStore store)
@@ -113,7 +167,26 @@ public sealed class QueryGateTests
             {
                 Interlocked.Increment(ref held._searches);
                 held._entered.TrySetResult();
-                await held._released.Task;
+                if (held.Hold)
+                {
+                    await held._released.Task;
+                }
+
+                if (held.Rows is { } rows)
+                {
+                    var padding = new string('x', 200);
+                    return [.. Enumerable.Range(0, Math.Min(rows, search.Limit)).Select(i => new LogEvent
+                    {
+                        Timestamp = DateTimeOffset.UnixEpoch.AddSeconds(rows - i),
+                        IngestedAt = DateTimeOffset.UnixEpoch,
+                        Id = Guid.CreateVersion7(),
+                        Level = "Information",
+                        MessageTemplate = "event",
+                        TemplateHash = 0,
+                        Message = $"event {i} {padding}",
+                    })];
+                }
+
                 return await held._store!.SearchAsync(search, CancellationToken.None);
             }
 

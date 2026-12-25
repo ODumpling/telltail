@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
@@ -602,7 +603,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// with this store's clients and read settings (<see cref="ReadSettings"/>, with <paramref name="settings"/>, the
     /// read's own, on top). A read the connection string's own <c>Timeout</c> cuts off (when it is shorter than
     /// <c>Query:Timeout</c>; the driver's default is 100 s) is killed like any other, and is a
-    /// <see cref="QueryTimeoutException"/> (a 503 at the query endpoints), not the HTTP client's cancellation.
+    /// <see cref="QueryTimeoutException"/> (a 503 at the query endpoints), not the HTTP client's cancellation. So is
+    /// one ClickHouse stops at an operator's <c>max_execution_time</c> (<see cref="ClickHouseOptions.QuerySettings"/>).
     /// </summary>
     internal async Task<T> ReadAsync<T>(
         string sql, ClickHouseParameterCollection? parameters, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null,
@@ -616,7 +618,33 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         {
             throw new QueryTimeoutException(_http.Timeout, e);
         }
+        catch (ClickHouseServerException e) when (ServerErrorCode(e) == TimeoutExceeded && !cancellationToken.IsCancellationRequested)
+        {
+            throw new QueryTimeoutException(ExecutionTimeLimit() ?? _http.Timeout, e);
+        }
     }
+
+    private const int TimeoutExceeded = 159;
+
+    /// <summary>
+    /// <paramref name="exception"/>'s ClickHouse error code: the driver's or, for an error ClickHouse sent after the
+    /// response had started (rows already on their way, so the driver's code is 0), the one in its message
+    /// (<c>Code: 159. DB::Exception: ...</c>). 0 if neither says.
+    /// </summary>
+    public static int ServerErrorCode(ClickHouseServerException exception) =>
+        exception.ErrorCode != 0 ? exception.ErrorCode
+        : ErrorCodeInMessage().Match(exception.Message) is { Success: true } match ? int.Parse(match.Groups[1].ValueSpan, CultureInfo.InvariantCulture)
+        : 0;
+
+    [GeneratedRegex(@"Code: (\d+)\. DB::Exception")]
+    private static partial Regex ErrorCodeInMessage();
+
+    /// <summary>The operator's <c>max_execution_time</c> (seconds), for the message of a read ClickHouse stopped at it.</summary>
+    private TimeSpan? ExecutionTimeLimit() =>
+        _querySettings.TryGetValue("max_execution_time", out var value)
+        && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) && seconds > 0
+            ? TimeSpan.FromSeconds(seconds)
+            : null;
 
     // A filter at the length limit can name attributes hundreds of times (a = b or a = b or ..., a + a + ...), and
     // each one is a long JSON walk in SQL: about 1.8 MB of SQL at worst (a % a % ... = b), twice

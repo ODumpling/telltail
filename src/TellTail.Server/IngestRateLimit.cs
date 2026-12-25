@@ -59,13 +59,16 @@ public sealed class IngestRateLimit
         }
     }
 
-    /// <summary>When to try again: how long the balance takes to get back what it is short, in whole seconds, 1 to 60.</summary>
+    /// <summary>
+    /// When to try again: the first whole second at which the balance is back above zero (a request is let in only then,
+    /// not at zero), 1 to 60.
+    /// </summary>
     public TimeSpan RetryAfter()
     {
         lock (_lock)
         {
             Refill();
-            var seconds = Math.Ceiling(Math.Max(0, -_balance) / PerSecond);
+            var seconds = Math.Floor(Math.Max(0, -_balance) / PerSecond) + 1;
             return TimeSpan.FromSeconds(Math.Clamp(seconds, 1, MaxRetryAfter.TotalSeconds));
         }
     }
