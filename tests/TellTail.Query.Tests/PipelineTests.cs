@@ -838,5 +838,12 @@ public sealed class PipelineTests
         Assert.Equal(two.Size(), sorted.Size());
         Assert.Equal(two.Size() + 3, limited.Size());
         Assert.True(ClickHouseDialect.UrlLengthBound(two) > ClickHouseDialect.UrlLengthBound(one));
+
+        // Opus r1: the bound counts each top-N's limit too, which the SQL binds.
+        foreach (var query in new[] { two, limited, TqlParser.ParseAggregate("| stats count(*) as n | limit 1 | stats sum(n) as s | limit 1 | stats count(*) | limit 1 | stats count(*)") })
+        {
+            var statement = SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1");
+            Assert.True(ClickHouseDialect.UrlLengthBound(query) >= ClickHouseDialect.UrlLength(statement.Parameters));
+        }
     }
 }

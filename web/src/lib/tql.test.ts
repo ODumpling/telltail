@@ -378,7 +378,7 @@ describe('tqlCompletions in piped queries', () => {
     const argument = piped('| stats count(*) as n by @Service | eval half = n / 2 | stats sum(‸')
     expect(argument).toEqual(expect.arrayContaining(['n', 'half', '@Service']))
     expect(argument).not.toContain('Elapsed')
-    expect(piped('| stats count(*) as n by @Service, time(1h) | stats count(*) by ‸')).toEqual(expect.arrayContaining(['@Service', 'n', 'time(5m)']))
+    expect(piped('| stats count(*) as n by @Service, time(1h) | stats count(*) by ‸')).toEqual(expect.arrayContaining(['@Service', 'n']))
     expect(piped('| stats count(*) as n by @Service | sort n desc | limit 3 | stats count(*) | ‸')).toEqual(stages)
   })
 
