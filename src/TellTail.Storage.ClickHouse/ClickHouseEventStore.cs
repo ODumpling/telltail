@@ -74,6 +74,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             ServiceMapSpillBytes = options.ServiceMapSpillBytes,
             SpilledSortBlockBytes = options.SpilledSortBlockBytes,
             QuerySettings = options.QuerySettings,
+            SpillThreads = options.SpillThreads,
         };
         try
         {
