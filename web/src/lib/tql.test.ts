@@ -478,6 +478,11 @@ describe('tqlCompletions in piped queries', () => {
     // A time key's value is a time (Sol r4): @Timestamp, or after stats a column of these rows.
     expect(piped('| join (| stats count(*) as n by time(1h)) on time(1h) = ‸')).toEqual(['@Timestamp'])
     expect(piped('| join (| stats count(*) as n by time(1h) as t) on t = ‸')).toEqual(['@Timestamp'])
+    // A key grouping an earlier time column is a time too (Opus r5).
+    expect(piped('| join (| stats count(*) as n by time(1h) as t | stats sum(n) as s by t) on t = ‸')).toEqual(['@Timestamp'])
+    expect(piped('| join (| stats count(*) as n by time(1h) as t | eval u = t | stats sum(n) as s by u) on u = ‸')).toEqual(['@Timestamp'])
+    expect(piped('| join (| stats count(*) as n by time(1h) as t | fields t as u, n | stats sum(n) as s by u) on u = ‸')).toEqual(['@Timestamp'])
+    expect(piped('| join (| stats count(*) as n by time(1h) as t | eval t = 1 | stats sum(n) as s by t) on t = ‸')).not.toEqual(['@Timestamp'])
     expect(piped('| stats count(*) as c by time(1h) | join (| stats count(*) as n by time(1h)) on time(1h) = ‸')).toContain('time(1h)')
     expect(piped('| join (| stats count(*) as n by @Service) on @Service = ‸')).toContain('@Service')
     // A key named by an eval of itself stays the key; one parse names anew isn't (Sol r4).
@@ -486,6 +491,7 @@ describe('tqlCompletions in piped queries', () => {
     // A built-in's name in any case is the built-in; a quoted attribute named like one isn't (Sol r4).
     expect(piped('| join (| stats count(*) as n by @Service, Host) on @service, ‸')).toEqual(['Host'])
     expect(piped('| join (| stats count(*) as n by `@Service`, @Service) on `@Service`, ‸')).toEqual(['@Service'])
+    expect(piped('| join (| stats count(*) as n by @Resource.`a`, @Resource.`A`) on @Resource.`A`, ‸')).toEqual(['@Resource.`a`'])
     const columns = piped('| stats count(*) as c by @Service | join (| stats count(*) as all) | where ‸')
     expect(columns).toEqual(expect.arrayContaining(['c', 'all']))
     expect(columns).not.toContain('@Level')

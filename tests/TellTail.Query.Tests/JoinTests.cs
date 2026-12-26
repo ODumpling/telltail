@@ -151,6 +151,18 @@ public sealed class JoinTests
         Assert.Single(TqlParser.ParseAggregate("| join (| stats count(*) as n by time(1h) as t) on t = @Timestamp").Pipeline!.Joins);
         Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| join (| stats count(*) as n by time(1h)) on time(1h) = @Service"));
         Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| join (| stats count(*) as n, max(Elapsed) by @Service) on @Service"));
+
+        // A key grouping an earlier time column is a time too (Opus r5).
+        foreach (var joined in (string[])[
+            "| stats count(*) as n by time(1h) as t | stats sum(n) as s by t",
+            "| stats count(*) as n by time(1h) as t | eval u = t | stats sum(n) as s by u",
+            "| stats count(*) as n by time(1h) as t | fields t as u, n | stats sum(n) as s by u",
+        ])
+        {
+            var key = joined[(joined.LastIndexOf(" by ", StringComparison.Ordinal) + 4)..];
+            Assert.Single(TqlParser.ParseAggregate($"| join ({joined}) on {key} = @Timestamp").Pipeline!.Joins);
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate($"| join ({joined}) on {key} = @Service"));
+        }
     }
 
     [Fact]

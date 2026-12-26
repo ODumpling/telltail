@@ -463,7 +463,8 @@ export function tqlCompletions(
     const stage = piped?.stage
     // Where a stage takes a name of its own (eval x =, as x, lookup's table and columns) or a number (limit): nothing to offer.
     const stageAt = stage !== undefined ? stageSlot(stage, before, text) : undefined
-    // A joined time key's value is a time (Sol r4): @Timestamp, or after stats one of these rows' columns.
+    // A joined time key's value is a time (Sol r4): @Timestamp, or after stats one of these rows' columns. Another name
+    // of a time before stats (eval t = @Timestamp) is taken too but not offered: the server says which are (Opus r5).
     if (stageAt === 'time' && !piped?.columnsOnly) {
       return typing || context.explicit ? { from, to, options: [{ label: '@Timestamp', type: 'constant' }] } : null
     }
@@ -726,9 +727,19 @@ function joinedColumns(tokens: Token[]): { columns: string[]; keys: Map<string, 
   let columns: string[] = []
   // Every name of a key so far (an eval's too), whether a column or not.
   let aliases = new Map<string, string>()
-  // The keys that are times (time(1h), @Timestamp), by their names in that stats: matched only by a time (Sol r4).
+  // The keys that are times (time(1h), @Timestamp, a time column of an earlier stats), by their names in that stats:
+  // matched only by a time (Sol r4, Opus r5).
   let times = new Set<string>()
+  // Every name of a time so far (a time key's, an eval's or fields' name for one): what makes a later key a time.
+  let timeNames = new Set<string>()
   const keyOfName = (text: string) => [...aliases].find(([label]) => sameName(label, text))?.[1]
+  const isTime = (written: Token[]) => {
+    const part = unwrapped(written)
+    return isTimeKey(part) || (part.length === 1 && [...timeNames].some((label) => sameName(label, part[0].text)))
+  }
+  const forget = (names: Set<string> | Map<string, string>, defined: string) => {
+    for (const label of [...names.keys()]) if (sameName(label, defined)) names.delete(label)
+  }
   const pipes = pipesOf(tokens)
   pipes.forEach((pipe, k) => {
     const name = stageName(tokens[pipe + 1])
@@ -737,7 +748,8 @@ function joinedColumns(tokens: Token[]): { columns: string[]; keys: Map<string, 
       columns = []
       const keyed = stageParts(name, stage).filter((part) => part.keys)
       aliases = new Map(keyed.flatMap(keyName).map((key) => [key, key]))
-      times = new Set(keyed.filter((part) => isTimeKey(unwrapped(part.tokens))).flatMap(keyName))
+      times = new Set(keyed.filter((part) => isTime(part.tokens)).flatMap(keyName))
+      timeNames = new Set(times)
     }
     if (name === 'eval') {
       // name = <a key's name>: another name of it; a name given anything else is no longer one. The value is read
@@ -745,22 +757,29 @@ function joinedColumns(tokens: Token[]): { columns: string[]; keys: Map<string, 
       for (const { tokens: [defined, equals, ...value] } of stageParts(name, stage)) {
         if (defined?.type !== 'name' || equals?.text !== '=') continue
         const key = keyOfName(joined(unwrapped(value)))
-        for (const label of [...aliases.keys()]) if (sameName(label, defined.text)) aliases.delete(label)
+        const time = isTime(value)
+        forget(aliases, defined.text)
+        forget(timeNames, defined.text)
         if (key !== undefined) aliases.set(defined.text, key)
+        if (time) timeNames.add(defined.text)
       }
     }
     if (name === 'parse') {
       // parse's names are new fields: a key's name it gives is no longer the key's (Sol r4).
-      for (const [defined] of stageFields(name, stage)) for (const label of [...aliases.keys()]) if (sameName(label, defined)) aliases.delete(label)
+      for (const [defined] of stageFields(name, stage)) {
+        forget(aliases, defined)
+        forget(timeNames, defined)
+      }
     }
     if (name === 'fields') {
       // Its columns are the rows' now: each named by its as name, or as written; a key under another name is still one (Sol r1).
-      const parts = stageParts(name, stage).map((part) => ({ written: joined(unwrapped(part.tokens)), name: part.name?.text }))
+      const parts = stageParts(name, stage).map((part) => ({ written: joined(unwrapped(part.tokens)), name: part.name?.text, time: isTime(part.tokens) }))
       columns = parts.map((part) => part.name ?? part.written)
       aliases = new Map(parts.flatMap((part) => {
         const key = keyOfName(part.written)
         return key === undefined ? [] : [[part.name ?? part.written, key] as const]
       }))
+      timeNames = new Set(parts.filter((part) => part.time).map((part) => part.name ?? part.written))
       return
     }
     columns = [...new Set([...columns, ...stageFields(name, stage).map(([label]) => label)])]
@@ -779,7 +798,8 @@ function isTimeKey(part: Token[]): boolean {
  */
 function sameName(a: string, b: string): boolean {
   const bare = (text: string) => {
-    if (!/^`(?:[^`]|``)*`$/.test(text)) return text.startsWith('@') ? text.toLowerCase() : text
+    // Only the built-in's own name is in any case: a path after it (@Resource.`a`) is as written (Opus r5).
+    if (!/^`(?:[^`]|``)*`$/.test(text)) return text.startsWith('@') ? text.replace(/^@[^.]*/, (builtin) => builtin.toLowerCase()) : text
     const name = text.slice(1, -1).replaceAll('``', '`')
     return name.startsWith('@') ? `\`${name}` : name
   }
