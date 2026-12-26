@@ -280,7 +280,7 @@ public sealed class TenantConsoleTests : IAsyncDisposable
             ("SetSuperAdminPassword", TenantAuditActions.SuperAdminPasswordReset, () => root.PutAsJsonAsync("/api/console/super-admins/2/password", new { password = secret }, Ct)),
             ("ResetSuperAdminTwoFactor", TenantAuditActions.SuperAdminTwoFactorReset, async () =>
             {
-                Assert.True(await registry.EnableTwoFactorAsync(2, null, "not a key", 0, [], null, Ct));
+                Assert.True((await registry.EnableTwoFactorAsync(2, null, "not a key", 0, [], null, Ct)).Enabled);
                 return await root.DeleteAsync("/api/console/super-admins/2/two-factor", Ct);
             }),
             ("DeleteSuperAdmin", TenantAuditActions.SuperAdminDelete, () => root.DeleteAsync("/api/console/super-admins/2", Ct)),

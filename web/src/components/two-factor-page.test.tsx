@@ -169,6 +169,29 @@ describe('Super-admins’ console: two-factor sign-in', () => {
     ])
   })
 
+  it('stays on the page while new recovery codes are on their way, so they aren’t lost', async () => {
+    const user = userEvent.setup()
+    let answer: (response: Response) => void = () => {}
+    stubConsole({
+      'GET /api/auth/state': () => state({ userName: 'ann', twoFactor: true }),
+      'POST /api/console/two-factor/recovery-codes': () => new Promise<Response>((resolve) => (answer = resolve)),
+    })
+    const { router } = renderApp('/tenants/two-factor')
+
+    await user.click(await screen.findByRole('button', { name: 'New recovery codes' }))
+    await user.type(screen.getByLabelText('Code from your app, or a recovery code'), '123456{Enter}')
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Checking…' })).toBeDisabled())
+    await user.click(within(screen.getByRole('navigation', { name: 'Main' })).getByRole('link', { name: 'Tenants' }))
+    expect(router.state.location.pathname).toBe('/tenants/two-factor')
+
+    answer(Response.json({ recoveryCodes: codes }))
+    const shown = await screen.findByTestId('recovery-codes')
+    expect(within(shown).getAllByRole('listitem').map((item) => item.textContent)).toEqual(codes)
+    await user.click(screen.getByRole('button', { name: 'I’ve saved them' }))
+    await user.click(within(screen.getByRole('navigation', { name: 'Main' })).getByRole('link', { name: 'Tenants' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/tenants'))
+  })
+
   it('can only be replaced where it is required, and is the identity provider’s with single sign-on', async () => {
     stubConsole({ 'GET /api/auth/state': () => state({ userName: 'ann', twoFactor: true }, true) })
     const { unmount } = renderApp('/tenants/two-factor')

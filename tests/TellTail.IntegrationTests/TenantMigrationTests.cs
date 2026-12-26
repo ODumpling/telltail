@@ -92,7 +92,7 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         await using (var before = TellTailFactory.WithDataPath(_data, Before()))
         {
             await before.ConsoleAsync();
-            Assert.True(await before.Services.GetRequiredService<TenantRegistry>().EnableTwoFactorAsync(1, null, "not a key", 5, [new string('0', 64)], null, Ct));
+            Assert.True((await before.Services.GetRequiredService<TenantRegistry>().EnableTwoFactorAsync(1, null, "not a key", 5, [new string('0', 64)], null, Ct)).Enabled);
         }
 
         var after = After();

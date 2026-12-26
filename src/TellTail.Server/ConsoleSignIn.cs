@@ -62,7 +62,7 @@ internal static class ConsoleSignIn
         if (result == SuperAdminSignIn.Succeeded && admin!.TwoFactor)
         {
             // Nothing recorded yet: the code decides.
-            return TypedResults.Ok(new ChallengeDto(twoFactor.Challenge(admin), ConsoleTwoFactor.ChallengeLifetime.TotalSeconds));
+            return TypedResults.Ok(new ChallengeDto(await twoFactor.ChallengeAsync(admin, cancellationToken), ConsoleTwoFactor.ChallengeLifetime.TotalSeconds));
         }
 
         var secret = result == SuperAdminSignIn.Succeeded ? await registry.CreateSessionAsync(admin!, cancellationToken) : null;
@@ -169,7 +169,8 @@ internal static class ConsoleSignIn
     }
 
     private static async Task<IResult> Enable(
-        EnableRequest request, HttpContext http, TenantRegistry registry, ConsoleTwoFactor twoFactor, SuperAdminAudit audit, CancellationToken cancellationToken)
+        EnableRequest request, HttpContext http, TenantRegistry registry, ConsoleTwoFactor twoFactor, SuperAdminAudit audit, IOptions<AuthOptions> auth,
+        CancellationToken cancellationToken)
     {
         if (await SelfAsync(http, registry, cancellationToken) is not { } admin)
         {
@@ -193,12 +194,15 @@ internal static class ConsoleSignIn
         }
 
         var (codes, hashes) = ConsoleTwoFactor.NewRecoveryCodes();
-        if (!await registry.EnableTwoFactorAsync(
-            admin.Id, admin.TwoFactorSecret, twoFactor.Protect(key), step, hashes, SuperAdminAuthentication.SessionIdOf(http.User), cancellationToken))
+        var (enabled, session) = await registry.EnableTwoFactorAsync(
+            admin.Id, admin.TwoFactorSecret, twoFactor.Protect(key), step, hashes, SuperAdminAuthentication.SessionIdOf(http.User), cancellationToken);
+        if (!enabled || session is null)
         {
             return ChangedMeanwhile();
         }
 
+        // This browser's session ended with the others: it goes on in a new one.
+        http.Response.Cookies.Append(SuperAdminAuthentication.CookieName, session, SessionCookie(http, auth.Value, TenantRegistry.SessionLifetime));
         await audit.RecordAsync(
             TenantAuditActions.SuperAdminTwoFactorEnable, TenantConsole.TargetOf(admin),
             admin.TwoFactor ? "Replaced the authenticator app; new recovery codes" : "Authenticator app", cancellationToken: cancellationToken);
@@ -232,7 +236,7 @@ internal static class ConsoleSignIn
             return wrong;
         }
 
-        if (await registry.RemoveTwoFactorAsync(admin.Id, cancellationToken) is not { Had: true })
+        if (await registry.RemoveTwoFactorAsync(admin.Id, cancellationToken, current: admin.TwoFactorSecret) is not { Had: true })
         {
             return ChangedMeanwhile();
         }

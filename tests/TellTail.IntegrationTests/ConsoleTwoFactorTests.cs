@@ -124,6 +124,77 @@ public sealed class ConsoleTwoFactorTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Codes_tried_at_once_are_counted_before_they_are_checked()
+    {
+        await _server.SuperAdminAsync();
+        var registry = _server.Services.GetRequiredService<TenantRegistry>();
+        var admin = (await registry.CheckPasswordAsync(Tenancy.SuperAdmin, Tenancy.SuperAdminPassword, Ct)).Admin!;
+
+        // However many come at once (on any node), no more are let through to be checked than the lockout allows, and the
+        // last of them locks the account.
+        var admitted = await Task.WhenAll(Enumerable.Range(0, 3 * TenantRegistry.MaxFailedSignIns).Select(_ => registry.AdmitCodeAsync(admin.Id, Ct)));
+        Assert.Equal(TenantRegistry.MaxFailedSignIns, admitted.Count(a => a));
+        Assert.NotNull((await registry.FindSuperAdminAsync(admin.Id, Ct))!.LockedUntil);
+        _clock.Advance(TenantRegistry.LockoutTime);
+        Assert.True(await registry.AdmitCodeAsync(admin.Id, Ct));
+    }
+
+    [Fact]
+    public async Task Setting_it_up_ends_the_sessions_of_the_password_alone_and_this_one_goes_on_in_a_new_one()
+    {
+        var root = await _server.SuperAdminAsync();
+        var registry = _server.Services.GetRequiredService<TenantRegistry>();
+
+        // A copy of a session's cookie, and a password checked just before it is set up.
+        var copy = _server.At(Tenancy.ConsoleHost, cookies: false);
+        var cookie = CookieOf(await SignInAsync(copy));
+        copy.DefaultRequestHeaders.Add("Cookie", cookie);
+        var checkedBefore = (await registry.CheckPasswordAsync(Tenancy.SuperAdmin, Tenancy.SuperAdminPassword, Ct)).Admin!;
+
+        var setup = await (await copy.GetAsync("/api/console/two-factor/setup", Ct)).JsonAsync();
+        var key = KeyOf(setup);
+        var enabled = await copy.PutAsJsonAsync("/api/console/two-factor", new { setupToken = setup.GetProperty("setupToken").GetString(), code = Code(key) }, Ct);
+        Assert.Equal(HttpStatusCode.OK, enabled.StatusCode);
+        var newCookie = CookieOf(enabled);
+        Assert.NotEqual(cookie, newCookie);
+
+        // The cookie that set it up, and every other of the password alone, no longer gets in; the new one does.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await copy.GetAsync("/api/tenants", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await root.GetAsync("/api/tenants", Ct)).StatusCode);
+        var browser = _server.At(Tenancy.ConsoleHost, cookies: false);
+        browser.DefaultRequestHeaders.Add("Cookie", newCookie);
+        Assert.Equal(HttpStatusCode.OK, (await browser.GetAsync("/api/tenants", Ct)).StatusCode);
+
+        // The password checked before makes no session after (it wasn't asked for a code).
+        Assert.Null(await registry.CreateSessionAsync(checkedBefore, Ct));
+
+        // A code of one app doesn't turn off another, set up meanwhile.
+        Assert.False((await registry.RemoveTwoFactorAsync(checkedBefore.Id, Ct, current: "another key")).Had);
+        Assert.True((await registry.FindSuperAdminAsync(checkedBefore.Id, Ct))!.TwoFactor);
+    }
+
+    [Fact]
+    public async Task A_challenge_signs_in_once_but_outlasts_a_wrong_code()
+    {
+        var root = await _server.SuperAdminAsync();
+        var setup = await (await root.GetAsync("/api/console/two-factor/setup", Ct)).JsonAsync();
+        var key = KeyOf(setup);
+        var codes = await EnableAsync(root, setup, Code(key));
+        var browser = _server.At(Tenancy.ConsoleHost);
+
+        var challenge = await ChallengeAsync(browser);
+        _clock.Advance(TimeSpan.FromSeconds(Totp.StepSeconds));
+        Assert.Equal(HttpStatusCode.Unauthorized, (await CodeAsync(browser, challenge, "000000")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await CodeAsync(browser, challenge, Code(key))).StatusCode);
+        _clock.Advance(TimeSpan.FromSeconds(Totp.StepSeconds));
+        Assert.Equal(HttpStatusCode.BadRequest, (await CodeAsync(browser, challenge, Code(key))).StatusCode);
+
+        challenge = await ChallengeAsync(browser);
+        Assert.Equal(HttpStatusCode.OK, (await CodeAsync(browser, challenge, codes[0])).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await CodeAsync(browser, challenge, codes[1])).StatusCode);
+    }
+
+    [Fact]
     public async Task A_challenge_runs_out_and_ends_with_a_new_password()
     {
         var root = await _server.SuperAdminAsync();
@@ -275,6 +346,10 @@ public sealed class ConsoleTwoFactorTests : IAsyncDisposable
         Assert.False(response.Headers.Contains("Set-Cookie"));
         return (await response.JsonAsync()).GetProperty("challenge").GetString()!;
     }
+
+    /// <summary>The session cookie a response sets, as a request sends it back.</summary>
+    private static string CookieOf(HttpResponseMessage response) =>
+        response.Headers.GetValues("Set-Cookie").Single(c => c.StartsWith(SuperAdminAuthentication.CookieName + "=", StringComparison.Ordinal)).Split(';')[0];
 
     private static Task<HttpResponseMessage> CodeAsync(HttpClient client, string challenge, string code) =>
         client.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code }, Ct);

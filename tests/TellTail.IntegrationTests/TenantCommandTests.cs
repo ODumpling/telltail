@@ -68,7 +68,7 @@ public sealed class TenantCommandTests : IDisposable
         // The way back in for one who lost their app and recovery codes: the password alone signs in again.
         var registry = server.Services.GetRequiredService<TenantRegistry>();
         var ann = (await registry.ListSuperAdminsAsync(Ct)).Single(a => a.UserName == "ann");
-        Assert.True(await registry.EnableTwoFactorAsync(ann.Id, null, "not a key", 0, [new string('0', 64)], null, Ct));
+        Assert.True((await registry.EnableTwoFactorAsync(ann.Id, null, "not a key", 0, [new string('0', 64)], null, Ct)).Enabled);
         Assert.True((await SignInBody("a second password")).TryGetProperty("challenge", out _));
         (exitCode, output) = await Run("a third password", "tenants", "super-admin", "set-password", "ann", "--reset-two-factor");
         Assert.True(exitCode == 0 && output.Contains("Their two-factor sign-in was reset.", StringComparison.Ordinal), output);

@@ -488,6 +488,20 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
             () => Both(registry.CreateSessionAsync(signedIn, Ct), registry.CreateTokenAsync(eve.Id, session.Id, "late", TimeSpan.FromDays(1), Ct)));
         Assert.Equal((null, null), (made, token));
 
+        // Another node is setting two-factor sign-in up: a session of a password checked before that waits, and isn't made.
+        var ann = (await registry.AddSuperAdminAsync("ann", password, Ct))!;
+        var annSignedIn = (await registry.CheckPasswordAsync("ann", password, Ct)).Admin!;
+        var withoutCode = await DuringAsync(
+            $"""UPDATE {Schema}."SuperAdmins" SET "TwoFactorSecret" = 'a key' WHERE "Id" = {ann.Id}; DELETE FROM {Schema}."Tokens" WHERE "SuperAdminId" = {ann.Id}""", 1,
+            () => registry.CreateSessionAsync(annSignedIn, Ct));
+        Assert.Null(withoutCode);
+
+        // Codes tried at once, on any node, are counted before they are checked: no more than the lockout allows.
+        var admitted = await Task.WhenAll(Enumerable.Range(0, 3 * TenantRegistry.MaxFailedSignIns).Select(_ => registry.AdmitCodeAsync(ann.Id, Ct)));
+        Assert.Equal(TenantRegistry.MaxFailedSignIns, admitted.Count(a => a));
+        Assert.NotNull((await registry.FindSuperAdminAsync(ann.Id, Ct))!.LockedUntil);
+        Assert.Equal("ann", (await registry.RemoveSuperAdminAsync(ann.Id, Ct)).Removed?.UserName);
+
         // Another node is in the middle of making a token (or a session): a removal waits for it, and isn't refused.
         var root = (await registry.AddSuperAdminAsync("root", password, Ct))!;
         var (removed, last) = await DuringAsync(

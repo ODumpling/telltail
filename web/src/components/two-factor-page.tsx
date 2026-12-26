@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from '@tanstack/react-router'
+import { useBlocker, useNavigate } from '@tanstack/react-router'
 import { Check, Copy, ShieldCheck } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ConsoleForm, TextField } from '@/components/console-forms'
@@ -46,7 +46,8 @@ export function TwoFactorPage() {
       queryClient.invalidateQueries({ queryKey: superAdminsQuery.queryKey }),
     ])
   const action = useMutation({
-    mutationFn: ({ run }: { run: () => Promise<Panel | null>; done?: string }) => run(),
+    // `issues`: answers with new recovery codes, which the old ones make way for.
+    mutationFn: ({ run }: { run: () => Promise<Panel | null>; done?: string; issues?: boolean }) => run(),
     onSuccess: (next, { done }) => {
       if (!mounted()) return
       setPanel(next)
@@ -60,6 +61,14 @@ export function TwoFactorPage() {
     setPanel(next)
   }
   const errors = errorsOf(action.error)
+
+  // New recovery codes are shown once, on this page: leaving it while they are on their way would lose them (and the old
+  // ones are used up by then), and closing the tab while they are shown asks first.
+  const issuing = action.isPending && action.variables?.issues === true
+  useBlocker({
+    shouldBlockFn: () => issuing,
+    enableBeforeUnload: () => issuing || panel?.kind === 'codes',
+  })
 
   if (!user) return null
   const heading = (
@@ -119,6 +128,7 @@ export function TwoFactorPage() {
           onSubmit={(request) =>
             action.mutate({
               run: async () => ({ kind: 'codes', codes: (await enableTwoFactor({ setupToken: panel.setup.setupToken, ...request })).recoveryCodes }),
+              issues: true,
             })
           }
         />
@@ -130,7 +140,9 @@ export function TwoFactorPage() {
           errors={errors}
           pending={action.isPending}
           onCancel={() => show(null)}
-          onSubmit={(code) => action.mutate({ run: async () => ({ kind: 'codes', codes: (await newRecoveryCodes(code)).recoveryCodes }) })}
+          onSubmit={(code) =>
+            action.mutate({ run: async () => ({ kind: 'codes', codes: (await newRecoveryCodes(code)).recoveryCodes }), issues: true })
+          }
         />
       ) : panel?.kind === 'disable' ? (
         <CodeForm

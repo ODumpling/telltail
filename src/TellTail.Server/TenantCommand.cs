@@ -108,7 +108,9 @@ public static class TenantCommand
         else
         {
             var id = (await registry.ListSuperAdminsAsync(cancellationToken)).FirstOrDefault(a => a.NormalizedName == SuperAdmin.Normalize(command.Name))?.Id;
-            var (changed, external) = id is null ? (null, false) : await registry.SetPasswordAsync(id.Value, password!, cancellationToken);
+            var (changed, external, twoFactorReset) = id is null
+                ? (null, false, false)
+                : await registry.SetPasswordAsync(id.Value, password!, cancellationToken, resetTwoFactor: command.ResetTwoFactor);
             if (external)
             {
                 await error.WriteLineAsync($"{command.Name} signs in with single sign-on, and has no password here. For a password, add another super-admin.");
@@ -122,7 +124,8 @@ public static class TenantCommand
                 return false;
             }
 
-            if (command.ResetTwoFactor && (await registry.RemoveTwoFactorAsync(admin.Id, cancellationToken)).Had)
+            // Together with the password, at once: an interrupted reset doesn't leave a new password behind a lost app.
+            if (twoFactorReset)
             {
                 await AuditAsync(registry, TenantAuditActions.SuperAdminTwoFactorReset, TenantConsole.TargetOf(admin), "Their recovery codes no longer work", cancellationToken);
                 reset = true;

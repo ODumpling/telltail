@@ -210,7 +210,7 @@ internal static class TenantConsole
             return Invalid("password", problem);
         }
 
-        var (admin, external) = await registry.SetPasswordAsync(id, request.Password!, cancellationToken);
+        var (admin, external, _) = await registry.SetPasswordAsync(id, request.Password!, cancellationToken);
         if (external)
         {
             return TypedResults.Problem(
