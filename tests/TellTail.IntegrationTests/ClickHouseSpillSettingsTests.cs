@@ -799,20 +799,23 @@ public sealed class ClickHouseSpillSettingsTests
 
     [Theory]
     // A user that may not read the server's metrics (select_from_system_db_requires_grant), or a metric read that stalls
-    // past the deadline: the server's setting stands, and the rest is read.
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_cgroup_memory_the_server_wont_show_leaves_its_limit_as_read(bool stalls)
+    // past the deadline, before its row or after it (council r2): the server's setting stands, and the rest is read.
+    [InlineData("denied")]
+    [InlineData("stalls")]
+    [InlineData("stalls after its row")]
+    public async Task A_cgroup_memory_the_server_wont_show_leaves_its_limit_as_read(string answer)
     {
         await using var server = await FakeClickHouse.StartAsync(_ => null);
         server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
             ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, "1"), (Memory, "188743680")), null)
             : sql.Contains("system.server_settings", StringComparison.Ordinal)
                 ? (SettingRows((ClickHouseEventStore.ServerMemorySetting, "13900000000")), null)
-                : sql.Contains("system.asynchronous_metrics", StringComparison.Ordinal) && !stalls
-                    ? (null, (497, "user: Not enough privileges. To execute this query, it's necessary to have the grant SELECT(metric, value) ON system.asynchronous_metrics. (ACCESS_DENIED)"))
-                    : null;
-        server.Stall = sql => stalls && sql.Contains("system.asynchronous_metrics", StringComparison.Ordinal);
+                : !sql.Contains("system.asynchronous_metrics", StringComparison.Ordinal)
+                    ? null
+                    : answer == "denied"
+                        ? (null, (497, "user: Not enough privileges. To execute this query, it's necessary to have the grant SELECT(metric, value) ON system.asynchronous_metrics. (ACCESS_DENIED)"))
+                        : answer == "stalls after its row" ? (MetricRows("2147483648"), null) : null;
+        server.Stall = sql => answer != "denied" && sql.Contains("system.asynchronous_metrics", StringComparison.Ordinal);
         using var store = server.Connect(new ManualTime());
         store.ServerSpillingTimeout = TimeSpan.FromSeconds(1);
         (store.ServerMemoryLimit, store.CGroupMemory) = (1, 1);
@@ -840,6 +843,7 @@ public sealed class ClickHouseSpillSettingsTests
         store.ServerMemoryLimit = 1_932_735_283L;
         Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsWithoutBatches);
         Assert.Equal(1_932_735_283L / 8, store.BatchesOnAtOrBelow);
+        Assert.False(store.BatchRoomIsTheUsersCap);
         // A server with 1 GiB: neither.
         store.ServerMemoryLimit = 966_367_641L;
         Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes), nameof(ClickHouseOptions.ServicePerformanceSpillBytes)], store.SpillLimitsWithoutBatches);
@@ -852,13 +856,23 @@ public sealed class ClickHouseSpillSettingsTests
         store.QueryMemoryLimit = 600L << 20;
         Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsWithoutBatches);
         Assert.Equal(150L << 20, store.BatchesOnAtOrBelow);
-        // A cap so low that no limit TellTail takes (at least 1 MiB) would turn them on: nothing to name.
-        store.QueryMemoryLimit = (4L << 20) - 1;
-        Assert.True(store.BatchesOnAtOrBelow < ClickHouseOptions.MinSpillBytes);
-        Assert.Empty(store.SpillLimitsWithoutBatches);
+        Assert.True(store.BatchRoomIsTheUsersCap);
+        // A cap whose room holds twice the least limit TellTail takes (1 MiB): that.
         store.QueryMemoryLimit = 4L << 20;
         Assert.Equal(ClickHouseOptions.MinSpillBytes, store.BatchesOnAtOrBelow);
         Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes), nameof(ClickHouseOptions.ServicePerformanceSpillBytes)], store.SpillLimitsWithoutBatches);
+        // A room above the least limit but under twice it (council r2): the least limit still turns batches on, until
+        // the room (1.5 MiB here).
+        store.QueryMemoryLimit = 3L << 20;
+        Assert.Equal(ClickHouseOptions.MinSpillBytes, store.BatchesOnAtOrBelow);
+        Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes), nameof(ClickHouseOptions.ServicePerformanceSpillBytes)], store.SpillLimitsWithoutBatches);
+        store.TraceSpillBytes = ClickHouseOptions.MinSpillBytes;
+        Assert.Equal([nameof(ClickHouseOptions.ServicePerformanceSpillBytes)], store.SpillLimitsWithoutBatches);
+        store.TraceSpillBytes = 512L << 20;
+        // A room of the least limit or less: no limit TellTail takes turns them on, so nothing to name.
+        store.QueryMemoryLimit = 2L << 20;
+        Assert.Equal(0, store.BatchesOnAtOrBelow);
+        Assert.Empty(store.SpillLimitsWithoutBatches);
         store.QueryMemoryLimit = 600L << 20;
         // From 26.9 the server spills aggregations by their own size: no batches to turn off.
         store.SpillAggregationsByKeys = false;
@@ -868,19 +882,20 @@ public sealed class ClickHouseSpillSettingsTests
     [Fact]
     public async Task A_server_s_memory_limit_that_stalls_past_the_deadline_is_unknown_and_the_rest_is_read()
     {
-        // Behind a load balancer the second read may reach another server (council r4): the user's settings stand.
+        // Behind a load balancer the second read may reach another server (council r4): the user's settings stand. The
+        // cgroup's memory, read after it, finds the deadline spent (council r2 of #357): unknown too.
         await using var server = await FakeClickHouse.StartAsync(_ => null);
         server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
             ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, "1"), (ClickHouseEventStore.AggregationMemoryTrackerSetting, "1"), (Memory, "188743680")), null)
-            : null;
+            : sql.Contains("system.asynchronous_metrics", StringComparison.Ordinal) ? (MetricRows("2147483648"), null) : null;
         server.Stall = sql => sql.Contains("system.server_settings", StringComparison.Ordinal);
         using var store = server.Connect(new ManualTime());
         store.ServerSpillingTimeout = TimeSpan.FromSeconds(1);
-        store.ServerMemoryLimit = 1;
+        (store.ServerMemoryLimit, store.CGroupMemory) = (1, 1);
 
         await store.ReadServerSpillingAsync(Ct);
 
-        Assert.Equal((true, false, 188_743_680L, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
+        Assert.Equal((true, false, 188_743_680L, 0L, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit, store.CGroupMemory));
         Assert.Null(store.ServerSpillingUnread);
     }
 
@@ -1593,7 +1608,10 @@ public sealed class ClickHouseSpillSettingsTests
         /// </summary>
         public Func<string, IReadOnlyDictionary<string, string>, (byte[]? Rows, (int Code, string Message)? Error)?>? Answer { get; set; }
 
-        /// <summary>Whether to stall the answer to a query, given its SQL, after its headers and a byte of its body.</summary>
+        /// <summary>
+        /// Whether to stall the answer to a query, given its SQL, after its headers and a byte of its body, or after the
+        /// rows <see cref="Answer"/> gives it.
+        /// </summary>
         public Func<string, bool>? Stall { get; set; }
 
         /// <summary>Whether to mark the answer to a query, given its SQL, gzip-encoded, though it isn't.</summary>
@@ -1650,9 +1668,11 @@ public sealed class ClickHouseSpillSettingsTests
 
                 if (server.Stall?.Invoke(sql) == true)
                 {
-                    // The headers and a byte of the body, then nothing until the client gives up.
+                    // The headers and a byte of the body (or the rows given, but not the end), then nothing until the
+                    // client gives up.
                     context.Response.ContentType = "application/octet-stream";
-                    await context.Response.Body.WriteAsync(NoRows.AsMemory(0, 1), context.RequestAborted);
+                    var rows = server.Answer?.Invoke(sql, settings)?.Rows;
+                    await context.Response.Body.WriteAsync(rows is { } stalled ? stalled.AsMemory() : NoRows.AsMemory(0, 1), context.RequestAborted);
                     await context.Response.Body.FlushAsync(context.RequestAborted);
                     try
                     {

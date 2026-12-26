@@ -86,6 +86,7 @@ public sealed class ClickHouseSmallServerTests
         var on = limit / (2 * ClickHouseEventStore.DefaultServerRoomDivisor);
         Assert.Equal((limit, on), (store.ServerMemoryLimit, store.BatchesOnAtOrBelow));
         var warning = Assert.Single(logs.Messages, m => m.Level == LogLevel.Warning && m.Text.StartsWith("Key batches are off", StringComparison.Ordinal)).Text;
+        Assert.Contains(": the ClickHouse server's memory leaves no room above them", warning, StringComparison.Ordinal);
         Assert.Contains("Storage:ClickHouse:TraceSpillBytes, Storage:ClickHouse:ServicePerformanceSpillBytes, Storage:ClickHouse:ServiceMapSpillBytes", warning, StringComparison.Ordinal);
         Assert.Contains(string.Create(CultureInfo.InvariantCulture, $"Set them to {on} or less"), warning, StringComparison.Ordinal);
 
@@ -197,7 +198,7 @@ public sealed class ClickHouseSmallServerTests
         var report = Path.Combine(Path.GetTempPath(), "telltail-small-server-matrix.md");
         File.WriteAllText(report, $"| ClickHouse | Server | Limit | Shape | No batches | {string.Join(" | ", divisors.Select(d => $"÷{d}"))} |{Environment.NewLine}| --- | --- | --- | --- | --- |{string.Concat(divisors.Select(_ => " --- |"))}{Environment.NewLine}");
         TestContext.Current.TestOutputHelper?.WriteLine($"Matrix: {report}");
-        var failed = new List<string>();
+        var (failed, inconclusive) = (new List<string>(), new List<string>());
         void Report(string line)
         {
             File.AppendAllText(report, line + Environment.NewLine);
@@ -210,7 +211,7 @@ public sealed class ClickHouseSmallServerTests
             var expected = new Dictionary<string, string>();
             foreach (var size in sizes)
             {
-                await using var server = await StartAsync(image, size);
+                await using var server = await StartAsync(image, size, fourCpus: true);
                 var version = await server.VersionAsync();
                 var idle = await server.ScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'");
                 ClickHouseQueryLog.Note($"ClickHouse {version} with {size / GiB} GiB", $"idle at {long.Parse(idle, CultureInfo.InvariantCulture) / MiB} MiB");
@@ -241,14 +242,16 @@ public sealed class ClickHouseSmallServerTests
                     {
                         // No limit read: a room of 0 would send batches until twice the limit, not none.
                         Report($"| {version} | {size / GiB} GiB | | {data}: the server's memory limit wasn't read, not measured |");
+                        await DropAsync(server, seeded.ConnectionString);
                         continue;
                     }
 
                     foreach (var shape in Shapes.Where(s => s.Data == data))
                     {
                         var (store, connectionString) = seeded;
-                        // No batches first, then each threshold a divisor sends (a divisor whose threshold another sends
-                        // shares its runs), taking turns run by run so that no setting always runs first or last.
+                        // No batches and each threshold a divisor sends (a divisor whose threshold another sends shares
+                        // its runs), taking turns run by run, each round starting one setting further on (council r1,
+                        // r2): no setting always runs first, or after the same one.
                         var settings = new List<(long Divisor, long? Threshold, List<Run> Results)> { (Math.Max(1, limit), null, []) };
                         foreach (var divisor in divisors)
                         {
@@ -261,12 +264,13 @@ public sealed class ClickHouseSmallServerTests
 
                         for (var i = 0; i < runs; i++)
                         {
-                            foreach (var (divisor, _, results) in settings)
+                            for (var j = 0; j < settings.Count; j++)
                             {
+                                var (divisor, threshold, results) = settings[(i + j) % settings.Count];
                                 store.ServerRoomDivisor = divisor;
                                 var run = await RunAsync(connectionString, store, shape);
                                 results.Add(run);
-                                if (divisor == settings[0].Divisor && run.Result is { } result)
+                                if (threshold is null && run.Result is { } result)
                                 {
                                     expected.TryAdd(shape.Name, result);
                                 }
@@ -287,7 +291,13 @@ public sealed class ClickHouseSmallServerTests
                             var results = settings.Single(s => s.Threshold == threshold).Results;
                             Assert.All(results.Where(r => r.Spill is not null), r => Assert.Equal(threshold, r.Spill!.Value.AggregationKeyBytes));
                             cells.Add(Cell(results, limit, reference, threshold));
-                            if (!Passes(results, limit, reference))
+                            if (reference is null && results.All(r => r.Failure is null && r.Spill!.Value.MemoryBytes <= limit * PeakShare))
+                            {
+                                // Every run finished, but none without batches did, here or at another size: nothing to hold
+                                // the results to. A run that failed fails the cell all the same.
+                                inconclusive.Add($"{version}, {size / GiB} GiB, {shape.Name}, ÷{divisor}");
+                            }
+                            else if (!Passes(results, limit, reference))
                             {
                                 failed.Add($"{version}, {size / GiB} GiB, {shape.Name}, ÷{divisor}");
                             }
@@ -301,15 +311,13 @@ public sealed class ClickHouseSmallServerTests
                         await ConcurrentSearchesAsync(server, seeded, divisors, report);
                     }
 
-                    if (await server.AliveAsync())
-                    {
-                        await server.ExecuteAsync($"DROP DATABASE {new ClickHouseClientSettings(seeded.ConnectionString).Database} SYNC");
-                    }
+                    await DropAsync(server, seeded.ConnectionString);
                 }
             }
         }
 
         File.AppendAllText(report, $"{Environment.NewLine}Cells that failed: {(failed.Count == 0 ? "none" : string.Join("; ", failed))}{Environment.NewLine}");
+        File.AppendAllText(report, $"{Environment.NewLine}Cells without a result to compare: {(inconclusive.Count == 0 ? "none" : string.Join("; ", inconclusive))}{Environment.NewLine}");
         ClickHouseQueryLog.Note("ClickHouse small servers (#357), cells that failed", failed.Count == 0 ? "none" : string.Join("; ", failed));
     }
 
@@ -330,7 +338,7 @@ public sealed class ClickHouseSmallServerTests
             var outcomes = await Task.WhenAll(Outcome(store), Outcome(other));
             var spills = await ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: outcomes.Count(o => o is null), Ct, dispose: false);
             var line = string.Create(CultureInfo.InvariantCulture,
-                $"Two 10M-span searches at once, {(divisor == limit ? "no batches" : $"÷{divisor}")}: {string.Join(", ", outcomes.Select(o => o ?? "finished"))}; peaks {string.Join(" and ", spills.Select(s => $"{s.MemoryBytes / MiB} MiB in {s.DurationMs} ms"))}");
+                $"Two 10M-span searches at once, {(divisor == limit ? "no batches" : Math.Min(2 * SpillBytes, limit / divisor) <= SpillBytes ? $"÷{divisor} (off: no batches)" : $"÷{divisor}")}: {string.Join(", ", outcomes.Select(o => o ?? "finished"))}; peaks {string.Join(" and ", spills.Select(s => $"{s.MemoryBytes / MiB} MiB in {s.DurationMs} ms"))}");
             File.AppendAllText(report, $"{Environment.NewLine}{line}{Environment.NewLine}");
             ClickHouseQueryLog.Note($"ClickHouse {await server.VersionAsync()} with 2 GiB (#357)", line);
         }
@@ -418,9 +426,10 @@ public sealed class ClickHouseSmallServerTests
     }
 
     private static bool Passes(IReadOnlyList<Run> runs, long limit, string? expected) =>
-        runs.All(r => r.Failure is null && (expected is null || r.Result == expected) && r.Spill!.Value.MemoryBytes <= limit * PeakShare);
+        expected is not null && runs.All(r => r.Failure is null && r.Result == expected && r.Spill!.Value.MemoryBytes <= limit * PeakShare);
 
-    // A cell: how many runs passed, and their peaks (as a share of the server's limit) and durations.
+    // A cell: how many runs finished, and their peaks (as a share of the server's limit) and durations; a pass needs a
+    // result without batches to hold it to.
     private static string Cell(IReadOnlyList<Run> runs, long limit, string? expected, long? threshold = null)
     {
         var finished = runs.Where(r => r.Spill is not null).Select(r => r.Spill!.Value).ToList();
@@ -436,6 +445,11 @@ public sealed class ClickHouseSmallServerTests
         if (runs.Any(r => r.Result is not null && expected is not null && r.Result != expected))
         {
             text.Append(", results differ");
+        }
+
+        if (expected is null)
+        {
+            text.Append(", no result without batches to compare");
         }
 
         if (runs.Select(r => r.Failure).OfType<string>().Distinct().ToList() is [_, ..] failures)
@@ -456,48 +470,79 @@ public sealed class ClickHouseSmallServerTests
     {
         var connectionString = server.ConnectionString("d" + Guid.NewGuid().ToString("N"));
         var store = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connectionString }, Ct);
-        store.TraceSearchWindows = false;
-        using var client = new ClickHouseClient(ClickHouseConnections.Settings(connectionString));
-        var settings = new Dictionary<string, object>
-        {
-            ["max_block_size"] = blockRows,
-            ["max_insert_block_size"] = blockRows,
-            ["min_insert_block_size_rows"] = blockRows,
-            ["min_insert_block_size_bytes"] = 0,
-            ["max_insert_threads"] = 1,
-            ["max_threads"] = 1,
-        };
-        await client.ExecuteNonQueryAsync(
-            $$"""
-            INSERT INTO spans (trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, attributes, events, links, service, ingested_at)
-            SELECT trace_id, span_id, parent_span_id, name, kind, start, duration_ns, 'Unset', '{}', '[]', '[]', 'api', toDateTime64('2026-12-03 12:00:00', 6, 'UTC')
-            FROM ({{sql}})
-            """,
-            null, new QueryOptions { CustomSettings = settings }, Ct);
-        await client.ExecuteNonQueryAsync("OPTIMIZE TABLE spans FINAL", null, new QueryOptions { CustomSettings = new Dictionary<string, object> { ["max_threads"] = 1 } }, Ct);
-        await SettleAsync(client);
-        return new(store, connectionString);
-    }
-
-    // ClickHouse in a container with memory bytes and 4 CPUs; skipped without Docker, except in CI.
-    private static async Task<ClickHouseServer> StartAsync(string image, long memory)
-    {
-        var container = new ClickHouseBuilder(image)
-            .WithUsername(ClickHouseBackend.Username)
-            .WithPassword(ClickHouseBackend.Password)
-            .WithCreateParameterModifier(p =>
-            {
-                var host = p.HostConfig ??= new HostConfig();
-                (host.Memory, host.MemorySwap, host.NanoCPUs) = (memory, memory, 4_000_000_000);
-            })
-            .Build();
         try
         {
+            store.TraceSearchWindows = false;
+            using var client = new ClickHouseClient(ClickHouseConnections.Settings(connectionString));
+            var settings = new Dictionary<string, object>
+            {
+                ["max_block_size"] = blockRows,
+                ["max_insert_block_size"] = blockRows,
+                ["min_insert_block_size_rows"] = blockRows,
+                ["min_insert_block_size_bytes"] = 0,
+                ["max_insert_threads"] = 1,
+                ["max_threads"] = 1,
+            };
+            await client.ExecuteNonQueryAsync(
+                $$"""
+                INSERT INTO spans (trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, attributes, events, links, service, ingested_at)
+                SELECT trace_id, span_id, parent_span_id, name, kind, start, duration_ns, 'Unset', '{}', '[]', '[]', 'api', toDateTime64('2026-12-03 12:00:00', 6, 'UTC')
+                FROM ({{sql}})
+                """,
+                null, new QueryOptions { CustomSettings = settings }, Ct);
+            await client.ExecuteNonQueryAsync("OPTIMIZE TABLE spans FINAL", null, new QueryOptions { CustomSettings = new Dictionary<string, object> { ["max_threads"] = 1 } }, Ct);
+            await SettleAsync(client);
+            return new(store, connectionString);
+        }
+        catch
+        {
+            // A seeding that failed leaves nothing behind for the next data set (council r2): its store, and the parts
+            // it committed.
+            store.Dispose();
+            await DropAsync(server, connectionString);
+            throw;
+        }
+    }
+
+    // A seeded database dropped, where the server still answers.
+    private static async Task DropAsync(ClickHouseServer server, string connectionString)
+    {
+        if (await server.AliveAsync())
+        {
+            await server.ExecuteAsync($"DROP DATABASE IF EXISTS {new ClickHouseClientSettings(connectionString).Database} SYNC");
+        }
+    }
+
+    // ClickHouse in a container with memory bytes, and 4 CPUs for the matrix (the gating tests ask for none, so that a
+    // Docker host with fewer runs them, council r2); skipped without Docker, except in CI.
+    private static async Task<ClickHouseServer> StartAsync(string image, long memory, bool fourCpus = false)
+    {
+        // Built inside the try: without Docker, Build() itself may throw (council r2).
+        ClickHouseContainer? container = null;
+        try
+        {
+            container = new ClickHouseBuilder(image)
+                .WithUsername(ClickHouseBackend.Username)
+                .WithPassword(ClickHouseBackend.Password)
+                .WithCreateParameterModifier(p =>
+                {
+                    var host = p.HostConfig ??= new HostConfig();
+                    (host.Memory, host.MemorySwap) = (memory, memory);
+                    if (fourCpus)
+                    {
+                        host.NanoCPUs = 4_000_000_000;
+                    }
+                })
+                .Build();
             await container.StartAsync(Ct);
         }
         catch (DockerUnavailableException) when (Environment.GetEnvironmentVariable("CI") is null)
         {
-            await container.DisposeAsync();
+            if (container is not null)
+            {
+                await container.DisposeAsync();
+            }
+
             Assert.Skip("Docker is not available.");
         }
 
