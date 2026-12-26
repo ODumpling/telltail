@@ -36,8 +36,10 @@ export function TwoFactorPage() {
   const mounted = useMounted()
   const [panel, setPanel] = useState<Panel | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  // Whether they were made to set it up: once the codes are seen, the console opens.
-  const [required] = useState(user?.twoFactorSetupRequired === true)
+  // Whether they were made to set it up (as soon as the state says so, which may come after the first render): once the
+  // codes are seen, the console opens.
+  const [required, setRequired] = useState(false)
+  if (user?.twoFactorSetupRequired && !required) setRequired(true)
   // Whether the recovery codes shown were saved, as they say: then the page may be left without asking.
   const saved = useRef(false)
 

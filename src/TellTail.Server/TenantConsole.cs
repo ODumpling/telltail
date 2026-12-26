@@ -538,9 +538,9 @@ internal static class TenantConsole
 
     /// <summary>
     /// <see cref="External"/>: made by single sign-on, which signs them in; they have no password. <see cref="TwoFactor"/>:
-    /// signs in with a code of an authenticator app too.
+    /// signs in with a code of an authenticator app too. <see cref="MustSetUpTwoFactor"/>: theirs was left behind by a moved
+    /// registry; they set it up again with a recovery code.
     /// </summary>
-    /// <summary><see cref="MustSetUpTwoFactor"/>: theirs was left behind by a moved registry; they set it up again with a recovery code.</summary>
     internal sealed record SuperAdminDto(int Id, string UserName, DateTimeOffset CreatedAt, bool External, bool TwoFactor, bool MustSetUpTwoFactor);
 
     internal sealed record TokenRequest(string? Name, int? ExpiresInDays);
