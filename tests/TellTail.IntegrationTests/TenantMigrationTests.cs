@@ -627,6 +627,9 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         var sessionId = (await sqlite.FindTokenAsync(session, SuperAdminTokenKind.Session, Ct))!.Id;
         var (_, token) = (await sqlite.CreateTokenAsync(admin.Id, sessionId, "deploys", TimeSpan.FromDays(1), Ct))!.Value;
         sqlite.AddConsoleKey("key-1", "<key id=\"1\" />");
+        var usedSaml = new string('a', ConsoleSamlMessage.IdLength);
+        Assert.True(await sqlite.UseSamlMessageAsync(usedSaml, DateTimeOffset.UtcNow.AddHours(1), Ct));
+        Assert.False(await sqlite.UseSamlMessageAsync(usedSaml, DateTimeOffset.UtcNow.AddHours(1), Ct));
         SqliteConnection.ClearAllPools();
 
         await using (var open = new SqliteConnection($"Data Source={registry};Pooling=False"))
@@ -655,6 +658,9 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         Assert.NotNull(await postgres.FindTokenAsync(token, SuperAdminTokenKind.Access, Ct));
         Assert.Null(await postgres.FindTokenAsync(session, SuperAdminTokenKind.Session, Ct));
         Assert.Empty(postgres.ConsoleKeys());
+
+        // Nor the SAML messages its single sign-on used: none can be used again without the keys left behind.
+        Assert.True(await postgres.UseSamlMessageAsync(usedSaml, DateTimeOffset.UtcNow.AddHours(1), Ct));
         Assert.Contains(await postgres.AuditAsync(null, 100, Ct), e => e.Action == TenantAuditActions.TenantCreate && e.TargetId == "acme");
     }
 

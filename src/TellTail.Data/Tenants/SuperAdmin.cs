@@ -25,8 +25,8 @@ public sealed class SuperAdmin
     public required string PasswordHash { get; set; }
 
     /// <summary>
-    /// The identity provider (its issuer) of one made by single sign-on, with <see cref="ExternalSubject"/> (its <c>sub</c>);
-    /// null for one with a password. The pair is unique.
+    /// The identity provider of one made by single sign-on, with <see cref="ExternalSubject"/>: for OIDC its issuer and the
+    /// <c>sub</c>, for SAML <c>saml:</c> and its entity ID, and the NameID. Null for one with a password. The pair is unique.
     /// </summary>
     public string? ExternalIssuer { get; set; }
 

@@ -109,6 +109,22 @@ namespace TellTail.Data.Migrations.PostgresTenants
                     b.ToTable("ConsoleKeys", "telltail_tenants");
                 });
 
+            modelBuilder.Entity("TellTail.Data.Tenants.ConsoleSamlMessage", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.ToTable("ConsoleSamlMessages", "telltail_tenants");
+                });
+
             modelBuilder.Entity("TellTail.Data.Tenants.SuperAdmin", b =>
                 {
                     b.Property<int>("Id")

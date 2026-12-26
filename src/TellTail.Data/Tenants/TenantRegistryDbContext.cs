@@ -25,6 +25,9 @@ public abstract class TenantRegistryDbContext(DbContextOptions options) : DbCont
     /// <summary>The super-admins' console's Data Protection keys, which every node shares; no tenant's.</summary>
     public DbSet<ConsoleProtectionKey> ConsoleKeys => Set<ConsoleProtectionKey>();
 
+    /// <summary>The SAML messages the console's single sign-on has used, so none is used twice; no tenant's.</summary>
+    public DbSet<ConsoleSamlMessage> ConsoleSamlMessages => Set<ConsoleSamlMessage>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         var tenant = modelBuilder.Entity<Tenant>();
@@ -79,6 +82,10 @@ public abstract class TenantRegistryDbContext(DbContextOptions options) : DbCont
 
         var key = modelBuilder.Entity<ConsoleProtectionKey>();
         key.Property(k => k.FriendlyName).HasMaxLength(ConsoleProtectionKey.MaxNameLength);
+
+        var saml = modelBuilder.Entity<ConsoleSamlMessage>();
+        saml.Property(m => m.Id).HasMaxLength(ConsoleSamlMessage.IdLength);
+        saml.HasIndex(m => m.ExpiresAt);
     }
 }
 

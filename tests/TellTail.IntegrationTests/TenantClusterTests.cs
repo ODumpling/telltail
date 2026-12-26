@@ -76,6 +76,47 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
     }
 
     [Fact]
+    public async Task A_super_admins_saml_sign_in_begun_on_one_node_ends_on_another_and_its_assertion_is_used_once_on_any()
+    {
+        var idp = new FakeSamlIdp();
+        const string console = $"http://{Tenancy.ConsoleHost}";
+        var settings = Settings();
+        settings["Tenants:Console:Saml:IdpSsoUrl"] = FakeSamlIdp.SsoUrl;
+        settings["Tenants:Console:Saml:IdpEntityId"] = FakeSamlIdp.EntityId;
+        settings["Tenants:Console:Saml:IdpCertificate"] = idp.CertificatePem;
+        settings["Tenants:Console:Saml:BaseUrl"] = console;
+        settings["Tenants:Console:Saml:SuperAdminGroups:0"] = "super-admins";
+        await using var a = Node(settings);
+        await using var b = Node(settings);
+        await Task.WhenAll(a.ConsoleAsync(), b.ConsoleAsync());
+
+        // Begun at node A, posted to node B, finished at node A: each reads what the other protected.
+        var start = await a.At(Tenancy.ConsoleHost, cookies: false).GetAsync("/api/console/saml/login?returnUrl=/tenants", Ct);
+        var state = start.Headers.GetValues("Set-Cookie").Single().Split(';')[0];
+        var response = FakeSamlIdp.Encode(idp.Respond(new FakeSamlIdp.Assertion
+        {
+            RequestId = FakeSamlIdp.ReadRequest(start.Headers.Location!).Id,
+            Audience = $"{console}/api/console/saml/metadata",
+            Recipient = $"{console}/api/console/saml/acs",
+            Destination = $"{console}/api/console/saml/acs",
+            Attributes = new() { ["groups"] = ["super-admins"] },
+        }));
+        var form = new Dictionary<string, string> { ["SAMLResponse"] = response };
+        var acs = await b.At(Tenancy.ConsoleHost, cookies: false).PostAsync("/api/console/saml/acs", new FormUrlEncodedContent(form), Ct);
+        Assert.Equal(HttpStatusCode.SeeOther, acs.StatusCode);
+        var finish = a.At(Tenancy.ConsoleHost, cookies: false);
+        finish.DefaultRequestHeaders.Add("Cookie", state);
+        Assert.Equal("/tenants", (await finish.GetAsync(acs.Headers.Location, Ct)).Headers.Location!.OriginalString);
+
+        // The same response at node A: used already, on B.
+        var replayed = await a.At(Tenancy.ConsoleHost, cookies: false).PostAsync("/api/console/saml/acs", new FormUrlEncodedContent(form), Ct);
+        Assert.Equal("/login?error=failed", replayed.Headers.Location!.OriginalString);
+        Assert.Contains(
+            await a.Services.GetRequiredService<TenantRegistry>().AuditAsync(null, 20, Ct),
+            e => e.Details == "SAML single sign-on refused: the assertion was used before (replayed)");
+    }
+
+    [Fact]
     public async Task What_is_done_to_a_tenant_on_one_node_reaches_the_others()
     {
         var settings = Settings();

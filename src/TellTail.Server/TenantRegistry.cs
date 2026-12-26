@@ -797,6 +797,37 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         db.SaveChanges();
     }
 
+    // The console's SAML sign-in (ConsoleSaml)
+
+    /// <summary>
+    /// Records that the console's SAML sign-in used the message <paramref name="key"/> (<see cref="SamlReplayGuard.Key"/>),
+    /// until <paramref name="expiresAt"/>, and forgets those past theirs; false when it was used already (on any node).
+    /// </summary>
+    public async Task<bool> UseSamlMessageAsync(string key, DateTimeOffset expiresAt, CancellationToken cancellationToken)
+    {
+        var now = time.GetUtcNow();
+        await using var db = Open();
+        await db.ConsoleSamlMessages.Where(m => m.ExpiresAt < now).ExecuteDeleteAsync(cancellationToken);
+        db.ConsoleSamlMessages.Add(new ConsoleSamlMessage { Id = key, ExpiresAt = expiresAt.ToUniversalTime() });
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+            return true;
+        }
+        catch (DbUpdateException)
+        {
+            // Its key is taken: used before, here or on another node. Anything else the store got wrong isn't a
+            // replay: it's thrown, so the sign-in fails as such (logged) instead of being audited as replayed.
+            await using var check = Open();
+            if (await check.ConsoleSamlMessages.AnyAsync(m => m.Id == key, cancellationToken))
+            {
+                return false;
+            }
+
+            throw;
+        }
+    }
+
     // Audit log
 
     public async Task AppendAsync(AuditEntry entry, CancellationToken cancellationToken)
