@@ -218,6 +218,9 @@ public sealed record JoinKey(string Name, Operand Inner, Operand Value, bool Sho
     /// </summary>
     public ComputedProperty? Reference { get; init; }
 
+    /// <summary>The value of the rows as written, before it is read as text (<see cref="Value"/>): printed to parse again.</summary>
+    public Operand? Written { get; init; }
+
     public override string ToString() => Short ? Name : $"{Name} = {Value.ToColumnText()}";
 }
 

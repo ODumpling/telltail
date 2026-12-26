@@ -181,27 +181,41 @@ internal static partial class QueryText
 
     /// <summary>
     /// A <c>join</c> stage: its query printed as a query of its own, its columns renamed with as names of its own (its stats
-    /// columns are numbered from 0 too), and each key in <c>on</c> named as that query prints its column. A key written by
-    /// its name alone (<c>on @Service</c>) stays so while that name prints as written, as it then names the same in both
-    /// queries; else it is written out (<c>on column_1 = to_text(Bytes)</c>), the same match.
+    /// columns are numbered from 0 too), and each key in <c>on</c> named as that query prints its column, matched with the
+    /// value as written (the parser reads it as text again). A key written by its name alone (<c>on @Service</c>) stays so
+    /// while that name prints as the value does (it names both); else it is written out (<c>on column_1 = Bytes</c>), the
+    /// same match. Where the joined query renames a column with as and leaves out columns the join doesn't take (a key's
+    /// other name, which renamed could read as a name a field can have), it ends with <c>fields</c> of just those it takes.
     /// </summary>
     internal static string Join(JoinStage stage)
     {
         var outer = Aliases;
         string query;
         List<string> names;
+        var renames = false;
         Aliases = stage.Query.Pipeline is { } pipeline ? PipelineAliases.Of(pipeline) : null;
         try
         {
             query = stage.Query.ToString();
             names = stage.Keys.Select(k => k.Reference is { } reference ? Exactly(reference) : k.Name).ToList();
+            renames = Aliases is { } aliases && (aliases.Columns.Count > 0 || aliases.Fields.Count > 0);
         }
         finally
         {
             Aliases = outer;
         }
 
-        var keys = stage.Keys.Select((k, i) => k.Short && names[i] == k.Name ? names[i] : $"{names[i]} = {k.Value.ToColumnText()}");
+        var keys = stage.Keys.Select((k, i) => (k, i, Value: (k.Written ?? k.Value).ToColumnText()))
+            .Select(key => key.k.Short && names[key.i] == key.Value ? key.Value : $"{names[key.i]} = {key.Value}")
+            .ToList();
+
+        // The columns the join takes: its keys and the fields it gives (each of a plain name, so never renamed).
+        var taken = stage.Fields.Select(f => f.Value is JoinColumn column ? column.Name : f.Name).Concat(stage.Keys.Select(k => k.Name)).ToHashSet(StringComparer.Ordinal);
+        if (renames && stage.Query.Pipeline!.Columns.Any(c => !taken.Contains(c.Name)))
+        {
+            query += " | fields " + string.Join(", ", names.Concat(stage.Fields.Select(f => TqlNames.Name(f.Name))));
+        }
+
         return $"join {(stage.Inner ? "inner " : "")}({query})" + (stage.Keys.Count == 0 ? "" : " on " + string.Join(", ", keys));
     }
 

@@ -727,7 +727,7 @@ public static partial class TqlParser
 
                 // Another name of a key matched by one of its names (@Service beside its eval name svc): a field only if it
                 // can be one, else left out, as the rows have its value already (Opus r4).
-                if ((PlainName(column.Name) is null || ListedBare(joined, column)) && KeyOf(column) is { } held && matched.ContainsKey(held))
+                if (PlainName(column.Name) is null && KeyOf(column) is { } held && matched.ContainsKey(held))
                 {
                     continue;
                 }
@@ -860,13 +860,8 @@ public static partial class TqlParser
             var joinKey = time
                 ? new JoinKey(column.Name, column.Value, value, !written, span)
                 : new JoinKey(column.Name, AsText(column.Value, Textable), AsText(value, Textable), !written, span);
-            return joinKey with { Reference = (ComputedProperty)named };
+            return joinKey with { Reference = (ComputedProperty)named, Written = value };
         }
-
-        // A column a fields stage lists without as (fields s, s as t): the key again under its own name, not a name given it.
-        // (Printed to parse again, one named by its text can read as a plain name: fields column_1.)
-        private static bool ListedBare(Pipeline pipeline, PipelineColumn column) =>
-            pipeline.Stages.OfType<FieldsStage>().Any(f => f.Fields.Where((_, i) => !f.Named[i]).Any(field => ReferenceEquals(field, column.Value)));
 
         private static string Dropped(string key) => $"The joined query's fields leave out its key {key}: keep it in fields to join on it.";
 
