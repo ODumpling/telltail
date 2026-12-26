@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -298,11 +299,11 @@ public class TellTailFactory : WebApplicationFactory<Program>
     /// wait, can end the wait early. Every event must be stored: not for ingest filters or pipelines that drop events, nor
     /// a tenant's host (its app has no such listener).
     /// </remarks>
-    public async Task IngestJsonAsync(HttpClient client, object events)
+    public async Task IngestJsonAsync(HttpClient client, object events, JsonSerializerOptions? options = null)
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         var before = _listenersReached.Count;
-        var response = await client.PostAsJsonAsync("/api/ingest/json", events, cancellationToken);
+        var response = await client.PostAsJsonAsync("/api/ingest/json", events, options, cancellationToken);
         Assert.True(response.IsSuccessStatusCode, $"Ingest: {(int)response.StatusCode} {await response.Content.ReadAsStringAsync(cancellationToken)}");
         var ingested = (await response.Content.ReadFromJsonAsync<EventEndpoints.IngestResult>(cancellationToken))!.Ingested;
         var deadline = DateTime.UtcNow.AddSeconds(30);
