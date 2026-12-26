@@ -1,3 +1,4 @@
+using System.Text;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
 using DotNet.Testcontainers.Networks;
@@ -176,12 +177,9 @@ public sealed class TenantRedisUserTests(RedisAclFixture redis) : IClassFixture<
         await AssertRefusedAsync(() => database.ExecuteAsync("PUBSUB", "CHANNELS"));
 
         // Its password is the one derived for it: another one is refused.
-        await using (var signIn = await ConnectionMultiplexer.ConnectAsync(redis.Primary))
-        {
-            var wrong = await Assert.ThrowsAsync<RedisServerException>(() => signIn.GetDatabase().ExecuteAsync("AUTH", acme.DatabaseName, "not the one"));
-            Assert.StartsWith("WRONGPASS", wrong.Message, StringComparison.Ordinal);
-            Assert.Equal("OK", (string?)await signIn.GetDatabase().ExecuteAsync("AUTH", acme.DatabaseName, options.Password!));
-        }
+        // (On a socket of its own: the client takes AUTH as its own business.)
+        Assert.StartsWith("-WRONGPASS", await AuthAsync(redis.Primary, acme.DatabaseName, "not the one"), StringComparison.Ordinal);
+        Assert.Equal("+OK", await AuthAsync(redis.Primary, acme.DatabaseName, options.Password!));
 
         // Dropped with the tenant.
         await server.Users.DropAsync(acme, Ct);
@@ -504,6 +502,19 @@ public sealed class TenantRedisUserTests(RedisAclFixture redis) : IClassFixture<
     }
 
     private static async Task<string[]> AclUsersAsync(string endpoint) => (string[])(await AdminAsync(endpoint, "ACL", "USERS"))!;
+
+    /// <summary>Sends <c>AUTH</c> on a plain socket to <paramref name="endpoint"/> (<c>host:port</c>) and returns Redis's reply line.</summary>
+    private static async Task<string> AuthAsync(string endpoint, string user, string password)
+    {
+        var colon = endpoint.LastIndexOf(':');
+        using var client = new System.Net.Sockets.TcpClient();
+        await client.ConnectAsync(endpoint[..colon], int.Parse(endpoint[(colon + 1)..], System.Globalization.CultureInfo.InvariantCulture), Ct);
+        var stream = client.GetStream();
+        string Bulk(string s) => $"${Encoding.UTF8.GetByteCount(s)}\r\n{s}\r\n";
+        await stream.WriteAsync(Encoding.UTF8.GetBytes("*3\r\n" + Bulk("AUTH") + Bulk(user) + Bulk(password)), Ct);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return await reader.ReadLineAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(30), Ct) ?? "";
+    }
 
     /// <summary>A <see cref="TenantRedisUsers"/> of a process whose <c>Cluster:Redis</c> is <c>endpoint</c> (null: not in scaled mode).</summary>
     private sealed class RedisProcess(ServiceProvider services, ListLoggerProvider log) : IAsyncDisposable
