@@ -390,6 +390,7 @@ public sealed class ConsoleSamlTests : IAsyncDisposable
     [Theory]
     [InlineData("acme", "https://acme.example.com/", "https://acme.example.com/api/auth/saml/metadata")]
     [InlineData("my_team", "https://{tenant}.example.com/", "https://my-team.example.com/api/auth/saml/metadata")] // as the tenant gets it
+    [InlineData("MY_TEAM", "https://logs.example.com/{tenant}/", "https://logs.example.com/my-team/api/auth/saml/metadata")] // an environment variable's key
     public void An_entity_id_a_tenant_has_by_default_doesnt_start_either(string tenant, string baseUrl, string entityId)
     {
         // The tenant sets no entity ID: its BaseUrl gives it one, which the console can't take.

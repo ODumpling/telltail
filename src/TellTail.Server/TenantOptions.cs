@@ -381,12 +381,12 @@ public sealed class ConsoleSamlOptions
     /// The entity IDs tenants' SAML sign-in has: the server's (the default tenant's), and those of
     /// <c>Tenants:Settings:&lt;slug&gt;</c>; each its <c>EntityId</c>, or without one the default its <c>BaseUrl</c> gives
     /// (as <see cref="SamlOptions.Validate"/> works it out), with <see cref="TenantConfiguration.SlugPlaceholder"/> the
-    /// tenant's slug, as <see cref="TenantConfiguration"/> gives it them.
+    /// tenant's slug (lower-case, whatever case its key is written in), as <see cref="TenantConfiguration"/> gives it them.
     /// </summary>
     private static IEnumerable<string> TenantEntityIds(IConfiguration configuration) =>
         new[] { (Slug: (string?)null, Saml: configuration.GetSection(SamlOptions.SectionName)) }
             .Concat(configuration.GetSection("Tenants:Settings").GetChildren()
-                .Select(tenant => (Slug: (string?)tenant.Key.Replace('_', '-'), Saml: tenant.GetSection(SamlOptions.SectionName))))
+                .Select(tenant => (Slug: (string?)tenant.Key.Replace('_', '-').ToLowerInvariant(), Saml: tenant.GetSection(SamlOptions.SectionName))))
             .Select(t =>
             {
                 string? Setting(string key) =>
