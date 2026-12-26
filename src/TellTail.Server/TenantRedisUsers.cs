@@ -153,6 +153,11 @@ internal sealed partial class TenantRedisUsers(
                 {
                     // No users there: none to drop. (Once users were made, a refusal leaves one behind: said below.)
                 }
+                catch (Exception ex) when (Unavailable(ex))
+                {
+                    // Lost since it was listed, loading or slow: as one that isn't connected.
+                    unreachable.Add(Name(server));
+                }
                 catch (Exception ex) when (ex is RedisException or TimeoutException || NotSupported(ex) is not null)
                 {
                     LogDropFailed(ex, tenant.DatabaseName, Name(server));
