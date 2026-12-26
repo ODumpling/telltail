@@ -806,6 +806,15 @@ public static class MigrateCommand
             {
                 await output.WriteLineAsync($"  {table.Table}: {table.Rows} rows");
             }
+
+            // The copy migrated the source first: it has the column now.
+            var twoFactor = await source.SuperAdmins.Where(a => a.TwoFactorSecret != null).Select(a => a.UserName).ToListAsync(cancellationToken);
+            if (twoFactor.Count > 0)
+            {
+                // Their keys are encrypted with the console's key ring, which stays behind.
+                await output.WriteLineAsync(
+                    $"Two-factor sign-in was reset for {string.Join(", ", twoFactor)}: they sign in with their password, and set it up again in the console.");
+            }
         }
         catch (TargetNotEmptyException)
         {

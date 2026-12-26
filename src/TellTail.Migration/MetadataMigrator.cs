@@ -56,12 +56,27 @@ public static class MetadataMigrator
     /// Copies the tenant registry (SQLite) into PostgreSQL as <see cref="CopyToPostgresAsync"/> copies metadata: tenants,
     /// super-admins, their access tokens and the audit log, but not their browser sessions (they sign in again) nor the
     /// console's single sign-on keys (<see cref="ConsoleProtectionKey"/>: maybe bound to this machine, and made again as the
-    /// server starts, in turn on every node; they only protect cookies of a sign-in under way). Refuses
-    /// (<see cref="TargetNotEmptyException"/>) a target that lists tenants unless <paramref name="overwrite"/>.
+    /// server starts, in turn on every node; they only protect cookies of a sign-in under way). Without those keys, two-factor
+    /// sign-in (each super-admin's key, encrypted with them, and recovery codes) can't come along either: super-admins set it
+    /// up again. Refuses (<see cref="TargetNotEmptyException"/>) a target that lists tenants unless <paramref name="overwrite"/>.
     /// </summary>
     public static Task<IReadOnlyList<TableCopy>> CopyRegistryToPostgresAsync(
         SqliteTenantRegistryDbContext source, PostgresTenantRegistryDbContext target, bool overwrite, CancellationToken cancellationToken = default) =>
-        CopyAsync(source, target, overwrite ? null : TenantsListedAsync, static row => row is not (SuperAdminToken { Kind: SuperAdminTokenKind.Session } or ConsoleProtectionKey), cancellationToken);
+        CopyAsync(source, target, overwrite ? null : TenantsListedAsync, static row => row switch
+        {
+            SuperAdminToken { Kind: SuperAdminTokenKind.Session } or ConsoleProtectionKey or SuperAdminRecoveryCode => false,
+            SuperAdmin admin => WithoutTwoFactor(admin),
+            _ => true,
+        }, cancellationToken);
+
+    /// <summary>Copies a super-admin without their two-factor sign-in (a row read for the copy alone).</summary>
+    private static bool WithoutTwoFactor(SuperAdmin admin)
+    {
+        admin.TwoFactorSecret = null;
+        admin.TwoFactorLastStep = 0;
+        admin.TwoFactorEnabledAt = null;
+        return true;
+    }
 
     private static async Task<IReadOnlyList<string>> TenantsListedAsync(DbContext target, CancellationToken cancellationToken) =>
         await ((TenantRegistryDbContext)target).Tenants.AnyAsync(cancellationToken) ? ["Tenants"] : [];

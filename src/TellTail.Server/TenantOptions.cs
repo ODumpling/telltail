@@ -148,6 +148,13 @@ public sealed partial class TenantOptions
 public sealed class ConsoleOptions
 {
     public ConsoleOidcOptions Oidc { get; set; } = new();
+
+    /// <summary>
+    /// Super-admins with a password must sign in with a code of an authenticator app too (<see cref="ConsoleTwoFactor"/>): one
+    /// who hasn't set it up is asked to at their next sign-in, and can do nothing else until then. Their access tokens go on
+    /// working. Single sign-on's super-admins are left to their identity provider.
+    /// </summary>
+    public bool RequireTwoFactor { get; set; }
 }
 
 /// <summary>

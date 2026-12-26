@@ -73,7 +73,7 @@ public sealed class TenantConsoleTests : IAsyncDisposable
             var path = endpoint.RoutePattern.RawText!.Replace("{slug}", "acme", StringComparison.Ordinal).Replace("{id:int}", "1", StringComparison.Ordinal);
             using var request = new HttpRequestMessage(new HttpMethod(MethodOf(endpoint)), path) { Content = MethodOf(endpoint) == "GET" ? null : JsonContent.Create(new { }) };
             var status = (await anonymous.SendAsync(request, Ct)).StatusCode;
-            if (NameOf(endpoint) is "GetConsoleVersion" or "GetConsoleState" or "SuperAdminSignIn" or "SuperAdminOidcLogin")
+            if (NameOf(endpoint) is "GetConsoleVersion" or "GetConsoleState" or "SuperAdminSignIn" or "SuperAdminTwoFactorSignIn" or "SuperAdminOidcLogin")
             {
                 Assert.NotNull(endpoint.Metadata.GetMetadata<IAllowAnonymous>());
             }
@@ -270,12 +270,42 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         var root = await _server.SuperAdminAsync();
         const string secret = "a secret pass phrase";
         var token = "";
+        var registry = _server.Services.GetRequiredService<TenantRegistry>();
+        List<string> codes = [];
+        string key = "";
         var recipes = new List<(string Endpoint, string Action, Func<Task<HttpResponseMessage>> Send)>
         {
             ("SuperAdminSignIn", TenantAuditActions.SignIn, () => root.PostAsJsonAsync("/api/console/session", new { userName = Tenancy.SuperAdmin, password = Tenancy.SuperAdminPassword }, Ct)),
             ("CreateSuperAdmin", TenantAuditActions.SuperAdminCreate, () => root.PostAsJsonAsync("/api/console/super-admins", new { userName = "ann", password = secret }, Ct)),
             ("SetSuperAdminPassword", TenantAuditActions.SuperAdminPasswordReset, () => root.PutAsJsonAsync("/api/console/super-admins/2/password", new { password = secret }, Ct)),
+            ("ResetSuperAdminTwoFactor", TenantAuditActions.SuperAdminTwoFactorReset, async () =>
+            {
+                Assert.True(await registry.EnableTwoFactorAsync(2, null, "not a key", 0, [], null, Ct));
+                return await root.DeleteAsync("/api/console/super-admins/2/two-factor", Ct);
+            }),
             ("DeleteSuperAdmin", TenantAuditActions.SuperAdminDelete, () => root.DeleteAsync("/api/console/super-admins/2", Ct)),
+            ("EnableTwoFactor", TenantAuditActions.SuperAdminTwoFactorEnable, async () =>
+            {
+                var setup = await (await root.GetAsync("/api/console/two-factor/setup", Ct)).JsonAsync();
+                key = setup.GetProperty("key").GetString()!;
+                var code = Totp.Code(ConsoleTwoFactorTests.FromBase32(key), Totp.StepAt(DateTimeOffset.UtcNow));
+                var response = await root.PutAsJsonAsync("/api/console/two-factor", new { setupToken = setup.GetProperty("setupToken").GetString(), code }, Ct);
+                codes = [.. (await response.JsonAsync()).GetProperty("recoveryCodes").EnumerateArray().Select(c => c.GetString()!)];
+                return response;
+            }),
+            ("SuperAdminTwoFactorSignIn", TenantAuditActions.SignIn, async () =>
+            {
+                var challenge = (await (await root.PostAsJsonAsync("/api/console/session", new { userName = Tenancy.SuperAdmin, password = Tenancy.SuperAdminPassword }, Ct)).JsonAsync())
+                    .GetProperty("challenge").GetString();
+                return await root.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code = codes[0] }, Ct);
+            }),
+            ("NewRecoveryCodes", TenantAuditActions.SuperAdminRecoveryCodes, async () =>
+            {
+                var response = await root.PostAsJsonAsync("/api/console/two-factor/recovery-codes", new { code = codes[1] }, Ct);
+                codes = [.. codes, .. (await response.JsonAsync()).GetProperty("recoveryCodes").EnumerateArray().Select(c => c.GetString()!)];
+                return response;
+            }),
+            ("DisableTwoFactor", TenantAuditActions.SuperAdminTwoFactorDisable, () => root.PostAsJsonAsync("/api/console/two-factor/disable", new { code = codes[^1] }, Ct)),
             ("CreateSuperAdminToken", TenantAuditActions.TokenCreate, async () =>
             {
                 var response = await root.PostAsJsonAsync("/api/console/tokens", new { name = "ci" }, Ct);
@@ -298,7 +328,6 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         };
         Assert.Equal(Endpoints().Where(e => MethodOf(e) != "GET").Select(NameOf).Order(), recipes.Select(r => r.Endpoint).Order());
 
-        var registry = _server.Services.GetRequiredService<TenantRegistry>();
         foreach (var (endpoint, action, send) in recipes)
         {
             var last = (await registry.AuditAsync(null, 1, Ct)).FirstOrDefault()?.Id ?? 0;
@@ -313,6 +342,8 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         Assert.DoesNotContain(secret, log, StringComparison.Ordinal);
         Assert.DoesNotContain(token, log, StringComparison.Ordinal);
         Assert.DoesNotContain(Tenancy.SuperAdminPassword, log, StringComparison.Ordinal);
+        Assert.All(codes, code => Assert.DoesNotContain(code, log, StringComparison.Ordinal));
+        Assert.DoesNotContain(key.Replace("-", "", StringComparison.Ordinal), log, StringComparison.Ordinal);
         Assert.Contains(AuditTargets.SuperAdmin, log, StringComparison.Ordinal);
     }
 

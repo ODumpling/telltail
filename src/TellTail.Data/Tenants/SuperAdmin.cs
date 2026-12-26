@@ -11,6 +11,9 @@ public sealed class SuperAdmin
     /// <summary>Longest <see cref="ExternalIssuer"/> and <see cref="ExternalSubject"/>.</summary>
     public const int MaxExternalLength = 256;
 
+    /// <summary>Longest <see cref="TwoFactorSecret"/>.</summary>
+    public const int MaxTwoFactorSecretLength = 1024;
+
     public int Id { get; set; }
 
     public required string UserName { get; set; }
@@ -34,13 +37,42 @@ public sealed class SuperAdmin
 
     public DateTimeOffset CreatedAt { get; set; }
 
-    /// <summary>Wrong passwords since the last right one.</summary>
+    /// <summary>Wrong passwords and two-factor codes since the last sign-in.</summary>
     public int FailedSignIns { get; set; }
 
-    /// <summary>No sign-in until then, after too many wrong passwords.</summary>
+    /// <summary>No sign-in until then, after too many wrong passwords or two-factor codes.</summary>
     public DateTimeOffset? LockedUntil { get; set; }
 
+    /// <summary>
+    /// The key of their authenticator app (TOTP), encrypted with the console's key ring; null without two-factor sign-in.
+    /// Only one with a password has one: an identity provider asks for its own second factor.
+    /// </summary>
+    public string? TwoFactorSecret { get; set; }
+
+    /// <summary>The time step of the last code that was taken: no code of it, or of an earlier one, is taken again.</summary>
+    public long TwoFactorLastStep { get; set; }
+
+    /// <summary>Since when they sign in with two factors; null without.</summary>
+    public DateTimeOffset? TwoFactorEnabledAt { get; set; }
+
+    /// <summary>Signs in with a code from an authenticator app after the password.</summary>
+    public bool TwoFactor => TwoFactorSecret is not null;
+
     public static string Normalize(string name) => name.Trim().ToUpperInvariant();
+}
+
+/// <summary>
+/// A recovery code of a super-admin with two-factor sign-in (<see cref="SuperAdmin.TwoFactorSecret"/>): signs in once in
+/// place of a code from their authenticator app. Only a hash of it is stored.
+/// </summary>
+public sealed class SuperAdminRecoveryCode
+{
+    public int Id { get; set; }
+
+    public int SuperAdminId { get; set; }
+
+    /// <summary>Lowercase hex SHA-256 of the code, as typed without dashes and in lower case.</summary>
+    public required string CodeHash { get; set; }
 }
 
 public enum SuperAdminTokenKind

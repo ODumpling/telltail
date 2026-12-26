@@ -12,7 +12,8 @@ namespace TellTail.Server;
 
 /// <summary>
 /// <c>TellTail.Server tenants super-admin add|set-password &lt;name&gt;</c>: adds a super-admin (the first one can't be added
-/// any other way: it takes access to the server), or gives one a new password. <c>tenants adopt &lt;slug&gt;</c>: makes a
+/// any other way: it takes access to the server), or gives one a new password, and with <c>--reset-two-factor</c> ends their
+/// two-factor sign-in too (the way back in for one who lost their app and recovery codes). <c>tenants adopt &lt;slug&gt;</c>: makes a
 /// separate install a tenant of this one, by moving its data in. Both work while this server runs, and before
 /// <c>Tenants:Enabled</c> is set.
 /// </summary>
@@ -29,11 +30,12 @@ public static class TenantCommand
     public const string Usage =
         $"""
         Usage: TellTail.Server tenants super-admin add <name> [--password-file <file>]
-               TellTail.Server tenants super-admin set-password <name> [--password-file <file>]
+               TellTail.Server tenants super-admin set-password <name> [--password-file <file>] [--reset-two-factor]
                TellTail.Server tenants adopt <slug> [--name <name>] [--data <folder>]
                                       [--metadata-database <database>] [--events-database <database>]
 
         The password is read from --password-file, the variable {PasswordVariable}, or standard input.
+        --reset-two-factor also ends their two-factor sign-in, with its recovery codes.
         """;
 
     public static bool Matches(string[] args) => args is ["tenants", ..];
@@ -93,6 +95,7 @@ public static class TenantCommand
         }
 
         SuperAdmin? admin;
+        var reset = false;
         if (command.What == What.AddSuperAdmin)
         {
             admin = await registry.AddSuperAdminAsync(command.Name, password!, cancellationToken);
@@ -118,6 +121,12 @@ public static class TenantCommand
                 await error.WriteLineAsync($"There is no super-admin {command.Name}.");
                 return false;
             }
+
+            if (command.ResetTwoFactor && (await registry.RemoveTwoFactorAsync(admin.Id, cancellationToken)).Had)
+            {
+                await AuditAsync(registry, TenantAuditActions.SuperAdminTwoFactorReset, TenantConsole.TargetOf(admin), "Their recovery codes no longer work", cancellationToken);
+                reset = true;
+            }
         }
 
         await AuditAsync(
@@ -125,7 +134,8 @@ public static class TenantCommand
             cancellationToken);
         await output.WriteLineAsync(command.What == What.AddSuperAdmin
             ? $"Added the super-admin {admin.UserName}."
-            : $"{admin.UserName} has a new password; their sessions and access tokens ended.");
+            : $"{admin.UserName} has a new password; their sessions and access tokens ended."
+                + (reset ? " Their two-factor sign-in was reset." : command.ResetTwoFactor ? " They had no two-factor sign-in." : ""));
         return true;
 
         static string FirstLine(string text) => text.Split('\n', 2)[0].TrimEnd('\r');
@@ -654,6 +664,12 @@ public static class TenantCommand
             // --name value or --name=value.
             var equals = arguments[i].IndexOf('=', StringComparison.Ordinal);
             var option = equals < 0 ? arguments[i] : arguments[i][..equals];
+            if (option == "--reset-two-factor" && equals < 0 && command.What == What.SetPassword)
+            {
+                command = command with { ResetTwoFactor = true };
+                continue;
+            }
+
             var value = equals >= 0 ? arguments[i][(equals + 1)..] : i + 1 < arguments.Count ? arguments[i + 1] : null;
             i += equals >= 0 ? 0 : 1;
 
@@ -703,6 +719,8 @@ public static class TenantCommand
     private sealed record Command(What What, string Name)
     {
         public string? PasswordFile { get; init; }
+
+        public bool ResetTwoFactor { get; init; }
 
         public string? DisplayName { get; init; }
 

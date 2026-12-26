@@ -69,13 +69,24 @@ A tenant's name in the address is 1 to 32 of `a`–`z`, `0`–`9` and `-` (not f
 
 ## Super-admins
 
-Super-admins are accounts of the console, not of any tenant. No Admin of a tenant, the default one included, can become one or add one. They are added in the console, by another super-admin, by the command above, or by [single sign-on](#single-sign-on). `tenants super-admin set-password <name>` gives one who is locked out a new password.
+Super-admins are accounts of the console, not of any tenant. No Admin of a tenant, the default one included, can become one or add one. They are added in the console, by another super-admin, by the command above, or by [single sign-on](#single-sign-on). `tenants super-admin set-password <name>` gives one who is locked out a new password (and with `--reset-two-factor`, resets their [two-factor sign-in](#two-factor-sign-in)).
 
 **A super-admin can't read a tenant's events**, dashboards or users' names: the console shows status, number of users and events, storage size, ingest rate, the time of the newest event and how many errors it logged, and no more. They can add an Admin to a tenant, though (for one whose Admins are all gone), and sign in as that. Doing so is recorded twice: in the console's audit log, and in the tenant's own, where its Admins see it as `super-admin <name>`.
 
 - Everything super-admins do (sign-ins, failed ones too) is in the console's **Audit log**. What they do to a tenant is also in that tenant's audit log, without the super-admin's IP address.
-- 5 wrong passwords in a row lock an account for 5 minutes. A session lasts 8 hours; a new password or the account's removal ends it, and its access tokens, at once.
+- 5 wrong passwords (or two-factor codes) in a row lock an account for 5 minutes. A session lasts 8 hours; a new password or the account's removal ends it, and its access tokens, at once.
 - Access tokens (`tts_…`, created in the console) are for scripts and [`telltail tenants`](/guide/cli#tenants). One can create, rename, disable, enable and delete tenants; it can't manage super-admins or tokens, or add an Admin to an existing tenant.
+
+### Two-factor sign-in
+
+A super-admin with a password can sign in with a code of an authenticator app too (TOTP: any app that reads a QR code, 6 digits every 30 seconds). Under **Two-factor sign-in** in the console, scan the code, or type the key in, and enter the code the app shows. They get 10 **recovery codes**, shown once: each signs in once in place of a code, for a lost phone. Keep them apart from the password.
+
+- After the right password the sign-in asks for the code. Wrong codes count toward the lockout with wrong passwords (5 in a row lock the account for 5 minutes), and the right password alone doesn't end the count: only a right code does. A code signs in once: not again, nor one of an earlier 30 seconds, on any node.
+- Setting it up ends their other sessions. Replacing the app (a new phone) or getting new recovery codes takes a code of the app, or a recovery code, as turning it off does.
+- **Lost the app and the recovery codes?** Another super-admin resets it under **Super-admins**, or, on the server, `tenants super-admin set-password <name> --reset-two-factor` gives them a new password and resets it. Then they sign in with the password alone (and set it up again where it is required). Both are in the **Audit log**, as are setting it up, turning it off and wrong codes; codes and keys never are.
+- **Require it** with `Tenants:Console:RequireTwoFactor=true`: a super-admin without it is asked to set it up at their next sign-in (a session from before too), and can do nothing else until then. Their access tokens go on working: they are for scripts, which can't type a code, and are made in a session that had it. It can't be turned off then, only replaced.
+- The app's key is kept in the registry, encrypted with the console's key ring (itself encrypted at rest as `DataProtection:*` [says](/operations/security#cookie-keys)). A registry [moved to PostgreSQL](/operations/migration#metadata-and-the-registry) leaves the ring behind, and with it everyone's two-factor sign-in: they set it up again.
+- [Single sign-on](#single-sign-on)'s super-admins don't have it here: their identity provider asks for its own second factor. Access tokens don't use it either.
 
 ### Single sign-on
 

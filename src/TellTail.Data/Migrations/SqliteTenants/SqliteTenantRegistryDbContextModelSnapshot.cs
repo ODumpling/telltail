@@ -132,6 +132,16 @@ namespace TellTail.Data.Migrations.SqliteTenants
                         .HasMaxLength(256)
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("TwoFactorEnabledAt")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("TwoFactorLastStep")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("TwoFactorSecret")
+                        .HasMaxLength(1024)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("UserName")
                         .IsRequired()
                         .HasMaxLength(100)
@@ -146,6 +156,28 @@ namespace TellTail.Data.Migrations.SqliteTenants
                         .IsUnique();
 
                     b.ToTable("SuperAdmins");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Tenants.SuperAdminRecoveryCode", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("CodeHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("SuperAdminId")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("SuperAdminId", "CodeHash")
+                        .IsUnique();
+
+                    b.ToTable("RecoveryCodes");
                 });
 
             modelBuilder.Entity("TellTail.Data.Tenants.SuperAdminToken", b =>
@@ -244,6 +276,15 @@ namespace TellTail.Data.Migrations.SqliteTenants
                         .IsUnique();
 
                     b.ToTable("Tenants");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Tenants.SuperAdminRecoveryCode", b =>
+                {
+                    b.HasOne("TellTail.Data.Tenants.SuperAdmin", null)
+                        .WithMany()
+                        .HasForeignKey("SuperAdminId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("TellTail.Data.Tenants.SuperAdminToken", b =>

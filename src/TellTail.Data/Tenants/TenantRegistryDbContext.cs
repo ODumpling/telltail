@@ -18,6 +18,8 @@ public abstract class TenantRegistryDbContext(DbContextOptions options) : DbCont
 
     public DbSet<SuperAdminToken> Tokens => Set<SuperAdminToken>();
 
+    public DbSet<SuperAdminRecoveryCode> RecoveryCodes => Set<SuperAdminRecoveryCode>();
+
     public DbSet<AuditEntry> AuditEntries => Set<AuditEntry>();
 
     /// <summary>The super-admins' console's Data Protection keys, which every node shares; no tenant's.</summary>
@@ -45,6 +47,13 @@ public abstract class TenantRegistryDbContext(DbContextOptions options) : DbCont
         admin.Property(a => a.ExternalIssuer).HasMaxLength(SuperAdmin.MaxExternalLength);
         admin.Property(a => a.ExternalSubject).HasMaxLength(SuperAdmin.MaxExternalLength);
         admin.HasIndex(a => new { a.ExternalIssuer, a.ExternalSubject }).IsUnique();
+        admin.Ignore(a => a.TwoFactor);
+        admin.Property(a => a.TwoFactorSecret).HasMaxLength(SuperAdmin.MaxTwoFactorSecretLength);
+
+        var recovery = modelBuilder.Entity<SuperAdminRecoveryCode>();
+        recovery.HasOne<SuperAdmin>().WithMany().HasForeignKey(c => c.SuperAdminId).OnDelete(DeleteBehavior.Cascade);
+        recovery.Property(c => c.CodeHash).HasMaxLength(64);
+        recovery.HasIndex(c => new { c.SuperAdminId, c.CodeHash }).IsUnique();
 
         var token = modelBuilder.Entity<SuperAdminToken>();
         token.HasOne(t => t.SuperAdmin).WithMany().HasForeignKey(t => t.SuperAdminId).OnDelete(DeleteBehavior.Cascade);

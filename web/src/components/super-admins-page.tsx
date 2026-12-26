@@ -5,7 +5,15 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { ConsoleForm, CredentialsFields, TextField } from '@/components/console-forms'
-import { authStateQuery, createSuperAdmin, removeSuperAdmin, setSuperAdminPassword, superAdminsQuery, type SuperAdmin } from '@/lib/api'
+import {
+  authStateQuery,
+  createSuperAdmin,
+  removeSuperAdmin,
+  resetSuperAdminTwoFactor,
+  setSuperAdminPassword,
+  superAdminsQuery,
+  type SuperAdmin,
+} from '@/lib/api'
 import { checkCredentials, errorsOf, minPasswordLength, reasonOf, type FieldErrors } from '@/lib/console'
 import { formatDateTime } from '@/lib/format'
 import { useMounted } from '@/lib/use-mounted'
@@ -98,6 +106,12 @@ export function SuperAdminsPage() {
         />
       )}
 
+      {/* A form shows its own; a reset has none. */}
+      {!panel && action.isError && (
+        <p role="alert" className="text-sm text-destructive">
+          {reasonOf(action.error)}
+        </p>
+      )}
       {remove.isError && (
         <p role="alert" className="text-sm text-destructive">
           {reasonOf(remove.error)}
@@ -134,6 +148,11 @@ export function SuperAdminsPage() {
                         SSO
                       </Badge>
                     )}
+                    {admin.twoFactor && (
+                      <Badge variant="secondary" className="ml-2" title="Signs in with a code of an authenticator app too">
+                        2FA
+                      </Badge>
+                    )}
                   </TableCell>
                   <TableCell className="text-xs tabular-nums">
                     <time dateTime={admin.createdAt}>{formatDateTime(admin.createdAt)}</time>
@@ -150,6 +169,26 @@ export function SuperAdminsPage() {
                           onClick={() => show({ kind: 'password', admin })}
                         >
                           Set password
+                        </Button>
+                      )}
+                      {/* Their way back in after losing their app and recovery codes; one's own is turned off with a code. */}
+                      {admin.twoFactor && !you && (
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          disabled={busy}
+                          aria-label={`Reset two-factor sign-in of ${admin.userName}`}
+                          onClick={() => {
+                            const question = `Reset the two-factor sign-in of “${admin.userName}”? Their password alone signs them in until they set it up again, and their recovery codes stop working.`
+                            if (!window.confirm(question)) return
+                            show(null)
+                            action.mutate({
+                              run: () => resetSuperAdminTwoFactor(admin.id),
+                              done: `Two-factor sign-in of ${admin.userName} reset.`,
+                            })
+                          }}
+                        >
+                          Reset 2FA
                         </Button>
                       )}
                       <Button

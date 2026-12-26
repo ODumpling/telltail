@@ -87,6 +87,14 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
     public async Task A_tenant_moves_to_clickhouse_and_postgres_while_the_server_runs_and_starts_without_a_restart()
     {
         await MakeAsync("acme");
+
+        // Two-factor sign-in can't come along: its keys are encrypted with the console's key ring, which stays behind.
+        await using (var before = TellTailFactory.WithDataPath(_data, Before()))
+        {
+            await before.ConsoleAsync();
+            Assert.True(await before.Services.GetRequiredService<TenantRegistry>().EnableTwoFactorAsync(1, null, "not a key", 5, [new string('0', 64)], null, Ct));
+        }
+
         var after = After();
 
         // Not before the registry: the server on Postgres wouldn't know the tenant.
@@ -96,13 +104,15 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         var (exitCode, output) = await Migrate(after, "registry", "--to", "postgres");
         Assert.True(exitCode == 0, output);
         Assert.Contains("Tenants: 1 rows", output, StringComparison.Ordinal);
+        Assert.Contains("RecoveryCodes: 0 rows", output, StringComparison.Ordinal);
+        Assert.Contains("Two-factor sign-in was reset for root", output, StringComparison.Ordinal);
         Assert.False(File.Exists(Path.Combine(_data, "tenants", "registry.db")));
         Assert.True(File.Exists(Path.Combine(_data, "tenants", "registry.db.migrated")));
         Assert.Equal(1, (await Migrate(after, "registry", "--to", "postgres")).ExitCode);
 
         // The super-admin came along.
         await using var server = TellTailFactory.WithDataPath(_data, after);
-        Assert.Single(await server.Services.GetRequiredService<TenantRegistry>().ListSuperAdminsAsync(Ct));
+        Assert.False(Assert.Single(await server.Services.GetRequiredService<TenantRegistry>().ListSuperAdminsAsync(Ct)).TwoFactor);
         var root = await server.SuperAdminAsync();
 
         // The console says what to run.
