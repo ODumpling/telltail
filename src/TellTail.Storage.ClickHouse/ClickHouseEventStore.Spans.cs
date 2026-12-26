@@ -38,6 +38,12 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     internal long? CandidateSetBytes { get; set; }
 
     /// <summary>
+    /// Tests: the query memory past which a trace search's candidate ids spill to disk (<see cref="ExternalSetSetting"/>,
+    /// from ClickHouse 26.10; 0 sends none) in place of half their cap, so a few thousand candidates spill uncapped.
+    /// </summary>
+    internal long? ExternalSetBytes { get; set; }
+
+    /// <summary>
     /// From this many characters of filter SQL, a trace search's filter is heavy (#210): the query writes it once, for
     /// each first copy, rather than also to pick the candidate traces (which are then every trace with a span in range),
     /// and the search runs one at a time on each TellTail node. Analysing a filter that reads attributes hundreds of
@@ -296,9 +302,10 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// a filter; <see cref="FirstCopies"/>), which, with the aggregation by trace, spills to disk past
     /// <see cref="TraceSpillBytes"/>; on a server whose aggregations don't measure their own size, the aggregation spills
     /// by its keys (<see cref="SpillAggregationsByKeys"/>), on one thread. What still grows with the data: the candidate
-    /// ids (a set of every candidate trace's id, which doesn't spill before 26.10: newest first, a light search reads the newest of them
-    /// first, <see cref="TraceSearchWindowSteps"/>, and past <see cref="TraceSpillBytes"/> the search is refused,
-    /// <see cref="CandidateSetSetting"/>) and, merging a spilled sort, a block and a read buffer per file (the
+    /// ids (a set of every candidate trace's id: newest first, a light search reads the newest of them first,
+    /// <see cref="TraceSearchWindowSteps"/>; from ClickHouse 26.10 the set spills to disk once the query holds half of
+    /// <see cref="TraceSpillBytes"/>, <see cref="ExternalSetSetting"/>, and before, past <see cref="TraceSpillBytes"/> the
+    /// search is refused, <see cref="CandidateSetSetting"/>) and, merging a spilled sort, a block and a read buffer per file (the
     /// sorted spans over the limit's share of a thread). (A GROUP BY with argMin, as the service map keeps its copies,
     /// measured four to ten times slower, and four times the memory without spilling.) The filter
     /// is written twice, for the candidates and for each first copy; a heavy one (<see cref="TraceFilterWeight"/>)
@@ -426,8 +433,9 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         }
         catch (ClickHouseServerException e) when (ServerErrorCode(e) == SetSizeLimitExceeded)
         {
-            // The candidate trace ids passed CandidateSetSetting (TraceSpillBytes): a bounded refusal, a 400, rather than
-            // a set that grows with the traces in range.
+            // The candidate trace ids passed CandidateSetSetting (TraceSpillBytes) in memory, on a server that doesn't spill
+            // them (before 26.10, or a profile that forbids ExternalSetSetting): a bounded refusal, a 400, rather than a
+            // set that grows with the traces in range.
             throw new QueryTooLargeException(TooManyTraces);
         }
         finally
@@ -531,7 +539,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             """;
 
     // Reads a trace search's summaries (Summaries), its first-copy sort and aggregation spilling at TraceSpillBytes and its
-    // candidate ids refused past it (CandidateSetSetting).
+    // candidate ids refused past it (CandidateSetSetting), or from ClickHouse 26.10 spilled before (ExternalSetSetting).
     private Task<List<TraceSummary>> ReadTraceSummariesAsync(
         string sql, ClickHouseParameterCollection parameters, Dictionary<string, object> settings, bool oldAnalyzer, CancellationToken cancellationToken) =>
         ReadSpillingSortAsync(sql, parameters, async reader =>
@@ -553,5 +561,6 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
             return traces;
         }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent, sortByBytes: TraceSpillBytes > 0,
-            threadsFor: TraceSpillBytes, setBytes: CandidateSetBytes ?? TraceSpillBytes);
+            threadsFor: TraceSpillBytes, setBytes: CandidateSetBytes ?? TraceSpillBytes,
+            externalSetBytes: ExternalSetBytes ?? (CandidateSetBytes ?? TraceSpillBytes) / 2);
 }

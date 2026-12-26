@@ -482,7 +482,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     /// over and over (<see cref="ClickHouseEventStore.TraceFilterWeight"/>), and its query (the last one sent, which
     /// finished) ran on it exactly when the server still has it (before 26.9). A server that refuses the setting (26.9)
     /// gets the search again without it, and later searches leave it out (for 5 minutes, which
-    /// <c>ClickHouseSpillSettingsTests</c> covers). With <paramref name="report"/>, reports the time it took on the server.
+    /// <c>ClickHouseSpillSettingsTests</c> covers), as does one that refuses the settings that spill the candidates' set
+    /// (before 26.10). With <paramref name="report"/>, reports the time it took on the server.
     /// </summary>
     private async Task AssertTraceSearchSentAsync(
         Dataset data, string filter, IReadOnlyList<(string Id, IReadOnlyDictionary<string, object> Settings)> sent, bool report = false)
@@ -497,7 +498,11 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.NotEmpty(sent);
         var askedFirst = sent[0].Settings.ContainsKey(ClickHouseEventStore.OldAnalyzerSetting);
         Assert.True(asks ? askedFirst || refused : !askedFirst, $"Asked for the old analyzer: {askedFirst}; expected: {asks}; refused: {refused}.");
-        Assert.Equal(askedFirst && refused ? 2 : 1, sent.Count);
+        // So too for the settings that spill the candidates' set (#414), which servers before 26.10 refuse: the search
+        // runs again without them (and the store's later searches leave them out).
+        var spilledSetFirst = sent[0].Settings.ContainsKey(ClickHouseEventStore.ExternalSetSetting);
+        var setRefused = await ClickHouseQueryLog.ExternalSetRefusalAsync(data, Ct) is not null;
+        Assert.Equal(1 + (askedFirst && refused ? 1 : 0) + (spilledSetFirst && setRefused ? 1 : 0), sent.Count);
         var (id, _) = sent[^1];
         if (report && Backend is ClickHouseBackend)
         {
@@ -904,6 +909,30 @@ public abstract partial class StorageConformanceTests<TBackend>
                 clickHouse.TraceSpillBytes = spillBytes;
                 clickHouse.SpillAggregationsByKeys = byKeys;
                 (clickHouse.TraceSearchWindows, clickHouse.CandidateSetBytes) = (windows, setBytes);
+            }
+
+            // And with the candidates' set spilled to disk from its first byte (#414): the same lists. From ClickHouse
+            // 26.10 each search's query writes its set (max_bytes_before_external_set); a server before rejects the
+            // setting, and the search runs again without it, as the spill settings' fallback has it.
+            var external = clickHouse.ExternalSetBytes;
+            (clickHouse.TraceSearchWindows, clickHouse.CandidateSetBytes, clickHouse.ExternalSetBytes) = (false, 0, 1);
+            try
+            {
+                var since = await ClickHouseQueryLog.NowAsync(data, Ct);
+                for (var s = 0; s < searches.Length; s++)
+                {
+                    Assert.Equal(JsonSerializer.Serialize(lists[s]), JsonSerializer.Serialize(await ListTracesAsync(data, searches[s].Filter, searches[s].Extra)));
+                }
+
+                var spillsSets = await ClickHouseQueryLog.VersionAsync(data, Ct) >= new Version(26, 10);
+                var setParts = await ClickHouseQueryLog.SetSpillsAsync(data, since, 1, expected: spillsSets ? searches.Length : 0, Ct);
+                ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} trace search, candidates' set spilling", $"{string.Join(", ", setParts)} set parts");
+                Assert.Equal(spillsSets ? searches.Length : 0, setParts.Count);
+                Assert.All(setParts, parts => Assert.True(parts > 0));
+            }
+            finally
+            {
+                (clickHouse.TraceSearchWindows, clickHouse.CandidateSetBytes, clickHouse.ExternalSetBytes) = (windows, setBytes, external);
             }
         }
     }

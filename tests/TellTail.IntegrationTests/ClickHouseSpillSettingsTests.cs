@@ -562,11 +562,25 @@ public sealed class ClickHouseSpillSettingsTests
 
         Assert.Equal([null, "23068672", null, null, null], Sent(server, ClickHouseEventStore.CandidateSetSetting));
         Assert.Equal([null, "throw", null, null, null], Sent(server, ClickHouseEventStore.CandidateSetOverflowSetting));
+        // From ClickHouse 26.10 the set spills to disk once the query holds half the cap, with a quarter of it each for
+        // the spilled set's Bloom filter and cache of blocks (#414).
+        Assert.Equal([null, "11534336", null, null, null], Sent(server, ClickHouseEventStore.ExternalSetSetting));
+        Assert.Equal([null, "5767168", null, null, null], Sent(server, ClickHouseEventStore.ExternalSetBloomFilterSetting));
+        Assert.Equal([null, "5767168", null, null, null], Sent(server, ClickHouseEventStore.ExternalSetCacheSetting));
+
+        // At the default 512 MiB: the spilled set's budgets at ClickHouse's own (128 MiB).
+        store.TraceSpillBytes = ClickHouseOptions.DefaultSpillBytes;
+        await Reads["trace search"](store);
+        Assert.Equal(["268435456"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: Reads.Count));
+        Assert.Equal(["134217728"], Sent(server, ClickHouseEventStore.ExternalSetBloomFilterSetting, skip: Reads.Count));
+        Assert.Equal(["134217728"], Sent(server, ClickHouseEventStore.ExternalSetCacheSetting, skip: Reads.Count));
 
         // None at 0.
         store.TraceSpillBytes = 0;
         await Reads["trace search"](store);
-        Assert.Equal([null], Sent(server, ClickHouseEventStore.CandidateSetSetting, skip: Reads.Count));
+        Assert.Equal([null], Sent(server, ClickHouseEventStore.CandidateSetSetting, skip: Reads.Count + 1));
+        Assert.Equal([null], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: Reads.Count + 1));
+        Assert.Equal([null], Sent(server, ClickHouseEventStore.ExternalSetCacheSetting, skip: Reads.Count + 1));
 
         // SET_SIZE_LIMIT_EXCEEDED, as 25.8 and 26.11 say it: refused as too large (a 400).
         store.TraceSpillBytes = 1L << 20;
@@ -600,6 +614,55 @@ public sealed class ClickHouseSpillSettingsTests
         await Reads["trace search"](store);
         await Reads["trace search"](store);
         Assert.Equal(["536870912", "536870912"], Sent(server, ClickHouseEventStore.CandidateSetSetting, skip: 3));
+    }
+
+    [Theory]
+    // ClickHouse 25.8's and 26.9's own answers (25.8.33.6 and 26.9.51.8), which don't know the settings (#414).
+    [InlineData(115, "Setting max_bytes_before_external_set is neither a builtin setting nor started with the prefix 'SQL_' registered for user-defined settings: Maybe you meant ['max_bytes_before_external_sort','max_bytes_before_external_group_by']. (UNKNOWN_SETTING) (version 25.8.33.6 (official build))")]
+    [InlineData(115, "Setting max_bytes_before_external_set is neither a builtin setting nor started with the prefix 'SQL_' registered for user-defined settings: Maybe you meant ['max_bytes_before_external_sort','max_bytes_before_external_join']. (UNKNOWN_SETTING) (version 26.9.51.8 (official build))")]
+    [InlineData(115, "Setting max_bytes_for_external_set_cache is neither a builtin setting nor started with the prefix 'SQL_' registered for user-defined settings: Maybe you meant ['max_bytes_before_external_sort']. (UNKNOWN_SETTING) (version 25.8.33.6 (official build))")]
+    [InlineData(452, "Setting max_bytes_for_external_set_bloom_filter shouldn't be greater than 1000000. (SETTING_CONSTRAINT_VIOLATION)")]
+    [InlineData(164, "Cannot modify 'max_bytes_before_external_set' setting in readonly mode. (READONLY)")]
+    public async Task A_server_that_rejects_spilling_the_candidates_gets_the_search_again_without_it_and_the_cap_kept_until_the_retry_time(int code, string message)
+    {
+        var accepts = false;
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (_, settings) => !accepts && settings.ContainsKey(ClickHouseEventStore.ExternalSetSetting) ? (null, (code, message)) : null;
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+
+        // Rejected, the search runs again without all three, the cap and the spill settings kept; the next leaves them out.
+        await Reads["trace search"](store);
+        await Reads["trace search"](store);
+        Assert.Equal(["268435456", null, null], Sent(server, ClickHouseEventStore.ExternalSetSetting));
+        Assert.Equal(["134217728", null, null], Sent(server, ClickHouseEventStore.ExternalSetBloomFilterSetting));
+        Assert.Equal(["134217728", null, null], Sent(server, ClickHouseEventStore.ExternalSetCacheSetting));
+        Assert.Equal(Enumerable.Repeat<string?>("536870912", 3), Sent(server, ClickHouseEventStore.CandidateSetSetting));
+        Assert.Equal(Enumerable.Repeat<string?>(SmallBlocks, 3), server.Blocks);
+        Assert.Equal(Enumerable.Repeat<string?>("0", 3), server.Queries);
+
+        // Then one search sends them again, and once the server takes them, every one does.
+        accepts = true;
+        time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
+        await Reads["trace search"](store);
+        await Reads["trace search"](store);
+        Assert.Equal(["268435456", "268435456"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: 3));
+    }
+
+    [Fact]
+    public async Task A_server_that_rejects_the_candidate_cap_still_spills_the_candidates()
+    {
+        // A profile may forbid max_bytes_in_set and take the spill settings (26.10 on): the search runs again without
+        // the cap alone, its set still spilling.
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (_, settings) => settings.ContainsKey(ClickHouseEventStore.CandidateSetSetting)
+            ? (null, (452, "Setting max_bytes_in_set should not be changed. (SETTING_CONSTRAINT_VIOLATION)"))
+            : null;
+        using var store = server.Connect(new ManualTime());
+
+        await Reads["trace search"](store);
+        Assert.Equal(["536870912", null], Sent(server, ClickHouseEventStore.CandidateSetSetting));
+        Assert.Equal(["268435456", "268435456"], Sent(server, ClickHouseEventStore.ExternalSetSetting));
     }
 
     // RowBinaryWithNamesAndTypes: the trace search's columns, a row per trace (its id and start; one root span).
