@@ -305,9 +305,9 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// ids (a set of every candidate trace's id: newest first, a light search reads the newest of them first,
     /// <see cref="TraceSearchWindowSteps"/>; past <see cref="TraceSpillBytes"/> in memory the search is refused,
     /// <see cref="CandidateSetSetting"/>, but from ClickHouse 26.10 the set spills to disk once the query holds half of
-    /// it, <see cref="ExternalSetSetting"/>, and is refused only at about 5 times as many ids, 16 bytes an id) and,
-    /// merging a spilled sort, a block and a read buffer per file (the
-    /// sorted spans over the limit's share of a thread). (A GROUP BY with argMin, as the service map keeps its copies,
+    /// it or would with its next block, <see cref="ExternalSetSetting"/>, and is refused only at about 5 times as many
+    /// ids, 16 bytes an id) and, merging a spilled sort, a block and a read buffer per file (the sorted spans over the
+    /// limit's share of a thread). (A GROUP BY with argMin, as the service map keeps its copies,
     /// measured four to ten times slower, and four times the memory without spilling.) The filter
     /// is written twice, for the candidates and for each first copy; a heavy one (<see cref="TraceFilterWeight"/>)
     /// only for each first copy, the candidates being every trace with a span in range, and it waits for the node's
