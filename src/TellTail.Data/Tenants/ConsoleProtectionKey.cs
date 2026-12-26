@@ -1,8 +1,8 @@
 namespace TellTail.Data.Tenants;
 
 /// <summary>
-/// A Data Protection key of the super-admins' console (its single sign-on's state and nonce cookies), kept in the registry so
-/// that every node has the same ones. No tenant's key ring is here, nor this one in a tenant's.
+/// A Data Protection key of the super-admins' console (its single sign-on's cookies and tickets, its two-factor keys), kept
+/// in the registry so that every node has the same ones. No tenant's key ring is here, nor this one in a tenant's.
 /// </summary>
 public sealed class ConsoleProtectionKey
 {

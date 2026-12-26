@@ -118,7 +118,7 @@ describe('Super-admins’ console: sign-in', () => {
   })
 
   it('offers its own single sign-on, back to where they were, and says why it was refused', async () => {
-    const sso = { displayName: 'Corp SSO', loginUrl: '/api/console/oidc/login' }
+    const sso = [{ displayName: 'Corp SSO', loginUrl: '/api/console/oidc/login' }]
     stubConsole({
       'GET /api/auth/state': () =>
         Response.json({
@@ -136,8 +136,51 @@ describe('Super-admins’ console: sign-in', () => {
     expect(screen.getByLabelText('User name')).not.toHaveFocus()
   })
 
+  it('offers each of its ways of single sign-on, OIDC and SAML', async () => {
+    const sso = [
+      { displayName: 'Corp SSO', loginUrl: '/api/console/oidc/login' },
+      { displayName: 'Corp SAML', loginUrl: '/api/console/saml/login' },
+    ]
+    stubConsole({
+      'GET /api/auth/state': () =>
+        Response.json({
+          enabled: true,
+          setupRequired: false,
+          user: null,
+          console: { user: null, baseDomain: 'logs.example.com', noSuperAdmins: false, sso },
+        }),
+    })
+    renderApp('/login?redirect=%2Ftenants%2Faudit')
+
+    expect(await screen.findByRole('link', { name: 'Sign in with Corp SSO' })).toHaveAttribute(
+      'href',
+      '/api/console/oidc/login?returnUrl=%2Ftenants%2Faudit',
+    )
+    expect(screen.getByRole('link', { name: 'Sign in with Corp SAML' })).toHaveAttribute(
+      'href',
+      '/api/console/saml/login?returnUrl=%2Ftenants%2Faudit',
+    )
+    expect(screen.getByLabelText('User name')).not.toHaveFocus()
+  })
+
+  it('has only the password without single sign-on', async () => {
+    stubConsole({
+      'GET /api/auth/state': () =>
+        Response.json({
+          enabled: true,
+          setupRequired: false,
+          user: null,
+          console: { user: null, baseDomain: 'logs.example.com', noSuperAdmins: false, sso: null },
+        }),
+    })
+    renderApp('/login')
+
+    expect(await screen.findByLabelText('User name')).toHaveFocus()
+    expect(screen.queryByRole('link', { name: /^Sign in with/ })).not.toBeInTheDocument()
+  })
+
   it('goes back only to its own pages after single sign-on', async () => {
-    const sso = { displayName: 'Corp SSO', loginUrl: '/api/console/oidc/login' }
+    const sso = [{ displayName: 'Corp SSO', loginUrl: '/api/console/oidc/login' }]
     stubConsole({
       'GET /api/auth/state': () =>
         Response.json({

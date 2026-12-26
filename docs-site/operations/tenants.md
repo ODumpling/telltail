@@ -87,7 +87,7 @@ A super-admin with a password can sign in with a code of an authenticator app to
 - **Require it** with `Tenants:Console:RequireTwoFactor=true`: a super-admin without it is asked to set it up at their next sign-in (a session from before too), and can do nothing else until then. An access token of theirs is refused until then too, one made before the setting included; tokens of super-admins who have it go on working (scripts can't type a code). It can't be turned off then, only replaced. Whoever signs in next with a super-admin's password sets up the app, so turn it on once they have set it up, or after giving them new passwords, and look for `super_admin.two_factor_enable` in the **Audit log**.
 - The app's key is kept in the registry, encrypted with the console's key ring, which is kept in the registry too, itself encrypted at rest only as `DataProtection:*` [says](/operations/security#cookie-keys): without a certificate (on Linux, or on a cluster) the ring is stored as is, and a copy of the registry gives away every app's key. Set `DataProtection:CertificatePath` where super-admins use two-factor sign-in, and keep backups of the registry as safe as the server. On Windows without one, the ring is encrypted with DPAPI, bound to the machine: on another (or with the certificate lost) the apps' keys can't be read, and their super-admins sign in with a recovery code, or are reset. A registry [moved to PostgreSQL](/operations/migration#metadata-and-the-registry) leaves the ring behind, and with it the apps' keys, but not the recovery codes: who had two-factor sign-in signs in with the password and one of those, and can only set it up again until they have (or another super-admin resets it, shown as **2FA to set up again** under **Super-admins**).
 - A session of one with two-factor sign-in must have been signed in with a code: one a node made with the password alone (an older version, during an upgrade, say) is refused, by nodes of this version: an older node still lets the password alone in, so upgrade every node before anyone sets it up.
-- [Single sign-on](#single-sign-on)'s super-admins don't have it here: their identity provider asks for its own second factor. Access tokens don't use it either.
+- [Single sign-on](#single-sign-on)'s super-admins (OIDC or SAML) don't have it here: they have no password, and their identity provider asks for its own second factor. Access tokens don't use it either.
 
 ### Single sign-on
 
@@ -104,6 +104,22 @@ Tenants__Console__Oidc__SuperAdminGroups__0=telltail-super-admins
 - Someone's first sign-in makes a super-admin of them, named after their `preferred_username`, else `email`, else `sub` (with `-2` after it when that name is taken). It is never linked to a super-admin with a password, whatever their name or email: that one stays a separate account. The console's **Audit log** records it as made by `single sign-on`.
 - Who has left the groups is refused at their next sign-in, and their sessions end then. Until then a session lasts its 8 hours: remove them under **Super-admins** to end it at once (a later sign-in, still in a group, makes them again). What they did meanwhile stays: a super-admin with a password they added, or a password they set, goes on working until removed or changed (the **Audit log** says who did it).
 - These super-admins have **no password and no access tokens**: a token would go on working after they left the groups. Scripts use a super-admin with a password, as does `tenants super-admin add` on the server, which still works when the provider is down.
+
+#### With SAML
+
+The console can sign super-admins in with a SAML 2.0 identity provider of its own instead, or as well (a button each), set in `Tenants:Console:Saml:*` ([settings](/reference/configuration#tenants)). It is apart from `Auth:Saml`, the default tenant's and every tenant's, as the OIDC one is from `Auth:Oidc`: the console trusts only its own identity provider's certificates, and only assertions meant for it (its entity ID as the audience, its assertion consumer as the recipient), so an assertion sent to a tenant is refused here, even from the same identity provider. Its entity ID can't be a tenant's (one its `Auth:Saml:EntityId` sets, or without that, the one its `Auth:Saml:BaseUrl` gives): the server doesn't start. Register the console at the identity provider from its metadata, `https://admin.<base domain>/api/console/saml/metadata`, and name the groups whose members are super-admins:
+
+```bash
+Tenants__Console__Saml__IdpMetadataUrl=https://login.example.com/realms/corp/protocol/saml/descriptor
+Tenants__Console__Saml__SuperAdminGroups__0=telltail-super-admins
+```
+
+It works as the tenants' [SAML sign-in](/operations/security#single-sign-on-saml) does (the identity provider's metadata or certificate, signed assertions, encrypted ones with `CertificateFile`, no sign-in the identity provider starts), with what the OIDC one settled for the console:
+
+- **Only members of `SuperAdminGroups`** (as the assertion's `GroupAttribute`, `groups` by default, says) get in, checked at every sign-in; without a group the server doesn't start. An identity provider that leaves the groups out for being too many (Microsoft Entra ID's `groups.link`) gets nobody in: have it send only the groups assigned to the application.
+- Each identity (the identity provider's entity ID and the NameID, persistent by default) is a super-admin of its own, made at its first sign-in, named after `UserNameAttribute` when set, else the `email` attribute, else the NameID. Never linked to a super-admin with a password, nor to one the OIDC sign-in made, by name or email. The **Audit log** records it as made by `SAML single sign-on`.
+- Who has left the groups is refused at their next sign-in, and their sessions end then; **no password, no access tokens, no two-factor sign-in** of the console's: the identity provider asks for its own second factor.
+- `BaseUrl` is the console's address, `https://admin.<base domain>` by default; set it for another scheme or port (`http://admin.logs.example.com:8080`), on the console's host. Each assertion and sign-in request is used once, on any node: they are recorded in the registry until they expire.
 
 ## Disable and delete
 

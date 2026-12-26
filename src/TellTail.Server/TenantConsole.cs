@@ -52,6 +52,7 @@ internal static class TenantConsole
         var authentication = builder.Services.AddAuthentication(SuperAdminAuthentication.SchemeName)
             .AddScheme<AuthenticationSchemeOptions, SuperAdminAuthentication>(SuperAdminAuthentication.SchemeName, null);
         ConsoleOidc.Add(builder, authentication, options.Console.Oidc);
+        ConsoleSaml.Add(builder, options.Console.Saml, auth);
 
         // Everything needs a super-admin unless it says otherwise, and one who has set up what they must.
         ConsoleSignIn.AddPolicies(builder.Services.AddAuthorizationBuilder());
@@ -108,6 +109,11 @@ internal static class TenantConsole
             console.MapGet("/oidc/login", ConsoleOidc.Login).WithName("SuperAdminOidcLogin").AllowAnonymous().RequireRateLimiting(SignInRateLimit);
         }
 
+        if (app.Services.GetRequiredService<TenantOptions>().Console.Saml.Protocol is not null)
+        {
+            ConsoleSaml.Map(console);
+        }
+
         ConsoleSignIn.Map(console);
         console.MapGet("/super-admins", ListSuperAdmins).WithName("ListSuperAdmins");
         console.MapPost("/super-admins", CreateSuperAdmin).WithName("CreateSuperAdmin");
@@ -133,7 +139,8 @@ internal static class TenantConsole
     /// <summary>
     /// Every request that may change something as the cookie's super-admin must carry the CSRF header, and the sign-in too,
     /// unless it carries an access token: a browser adds neither to a request another site makes it send. The cookie's
-    /// <c>SameSite</c> alone isn't enough, as tenants' hosts are the same site as this one.
+    /// <c>SameSite</c> alone isn't enough, as tenants' hosts are the same site as this one. Only SAML's assertion consumer
+    /// goes without (<see cref="ConsoleSaml.IsAssertionConsumer"/>).
     /// </summary>
     private static Task RequireCsrfHeaderAsync(HttpContext http, RequestDelegate next)
     {
@@ -141,6 +148,7 @@ internal static class TenantConsole
         var safe = HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsOptions(method);
         return safe
             || SuperAdminAuthentication.TryGetToken(http.Request, out _)
+            || ConsoleSaml.IsAssertionConsumer(http)
             || !string.IsNullOrEmpty(http.Request.Headers[UserAuthentication.CsrfHeader])
             || !(http.Request.Cookies.ContainsKey(SuperAdminAuthentication.CookieName) || http.Request.Path.StartsWithSegments(ConsolePath))
             ? next(http)
@@ -156,13 +164,22 @@ internal static class TenantConsole
             ? new ConsoleSignIn.SuperAdminName(
                 name, SuperAdminAuthentication.IsExternal(http.User), SuperAdminAuthentication.HasTwoFactor(http.User), SuperAdminAuthentication.MustSetUpTwoFactor(http.User))
             : null;
-        var oidc = options.Console.Oidc;
-        var sso = oidc.Enabled ? new SsoInfo(oidc.DisplayName, ConsoleOidc.LoginPath) : null;
+        var (oidc, saml) = (options.Console.Oidc, options.Console.Saml);
+        List<SsoInfo> sso = [];
+        if (oidc.Enabled)
+        {
+            sso.Add(new SsoInfo(oidc.DisplayName, ConsoleOidc.LoginPath));
+        }
+
+        if (saml.Protocol is not null)
+        {
+            sso.Add(new SsoInfo(saml.DisplayName, ConsoleSaml.LoginPath));
+        }
 
         // With single sign-on, someone can sign in before there is any super-admin: that makes the first.
-        var anyone = user is not null || sso is not null || (await registry.ListSuperAdminsAsync(cancellationToken)).Count > 0;
+        var anyone = user is not null || sso.Count > 0 || (await registry.ListSuperAdminsAsync(cancellationToken)).Count > 0;
         return TypedResults.Ok(new ConsoleState(
-            Enabled: true, SetupRequired: false, User: null, new ConsoleInfo(user, TenantOptions.NormalizeHost(options.BaseDomain)!, NoSuperAdmins: !anyone, sso, options.Console.RequireTwoFactor)));
+            Enabled: true, SetupRequired: false, User: null, new ConsoleInfo(user, TenantOptions.NormalizeHost(options.BaseDomain)!, NoSuperAdmins: !anyone, sso.Count > 0 ? sso : null, options.Console.RequireTwoFactor)));
     }
 
     // Super-admins and their tokens
@@ -524,10 +541,11 @@ internal static class TenantConsole
 
     /// <summary>
     /// <see cref="NoSuperAdmins"/>: nobody can sign in yet; the first super-admin is added on the server. <see cref="Sso"/>:
-    /// single sign-on, when it is set up (<c>Tenants:Console:Oidc</c>). <see cref="RequireTwoFactor"/>: super-admins with a
-    /// password must sign in with two factors (<c>Tenants:Console:RequireTwoFactor</c>).
+    /// the ways of single sign-on that are set up (<c>Tenants:Console:Oidc</c>, then <c>Tenants:Console:Saml</c>); null
+    /// without (not an empty list, which an older page still open would show as a button). <see cref="RequireTwoFactor"/>:
+    /// super-admins with a password must sign in with two factors (<c>Tenants:Console:RequireTwoFactor</c>).
     /// </summary>
-    internal sealed record ConsoleInfo(ConsoleSignIn.SuperAdminName? User, string BaseDomain, bool NoSuperAdmins, SsoInfo? Sso, bool RequireTwoFactor);
+    internal sealed record ConsoleInfo(ConsoleSignIn.SuperAdminName? User, string BaseDomain, bool NoSuperAdmins, IReadOnlyList<SsoInfo>? Sso, bool RequireTwoFactor);
 
     /// <summary>Sign-in with <see cref="DisplayName"/> starts at <see cref="LoginUrl"/> (<c>?returnUrl=</c> a page of the console's).</summary>
     internal sealed record SsoInfo(string DisplayName, string LoginUrl);

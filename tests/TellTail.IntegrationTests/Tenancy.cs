@@ -73,6 +73,15 @@ internal static class Tenancy
             return apps;
         });
 
+    /// <summary>Changes the console's services (it starts with the server, so its hook is set as the server's services are made).</summary>
+    public static void UseConsoleServices(this IServiceCollection services, Action<IServiceCollection> console) =>
+        services.AddSingleton(sp =>
+        {
+            var apps = ActivatorUtilities.CreateInstance<TenantApps>(sp);
+            apps.ConfigureConsoleServices = console;
+            return apps;
+        });
+
     /// <summary>A client of one host of the server, as a browser at that address: its own cookies, and the CSRF header.</summary>
     public static HttpClient At(this TellTailFactory server, string host, bool cookies = true)
     {

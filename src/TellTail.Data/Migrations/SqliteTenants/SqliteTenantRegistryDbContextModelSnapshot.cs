@@ -99,6 +99,22 @@ namespace TellTail.Data.Migrations.SqliteTenants
                     b.ToTable("ConsoleKeys");
                 });
 
+            modelBuilder.Entity("TellTail.Data.Tenants.ConsoleSamlMessage", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("ExpiresAt")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.ToTable("ConsoleSamlMessages");
+                });
+
             modelBuilder.Entity("TellTail.Data.Tenants.SuperAdmin", b =>
                 {
                     b.Property<int>("Id")

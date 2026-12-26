@@ -248,7 +248,7 @@ internal sealed class SamlIdentityProvider(
 
         if (Options.IdpEntityId is { } expected && !string.Equals(expected, entity.EntityId, StringComparison.Ordinal))
         {
-            throw new InvalidOperationException($"The metadata is for entity {entity.EntityId}, not {SamlOptions.SectionName}:IdpEntityId {expected}.");
+            throw new InvalidOperationException($"The metadata is for entity {entity.EntityId}, not {Options.Section}:IdpEntityId {expected}.");
         }
 
         var sso = idp.SingleSignOnServices?.FirstOrDefault(s => s.Binding == ProtocolBindings.HttpRedirect)?.Location
@@ -290,7 +290,7 @@ internal sealed class SamlIdentityProvider(
         if (Options.IdpEntityId is not { } expected)
         {
             throw new InvalidOperationException(
-                $"The metadata is an EntitiesDescriptor aggregate: set {SamlOptions.SectionName}:IdpEntityId to the identity provider's entity ID to pick its EntityDescriptor.");
+                $"The metadata is an EntitiesDescriptor aggregate: set {Options.Section}:IdpEntityId to the identity provider's entity ID to pick its EntityDescriptor.");
         }
 
         var matches = root.GetElementsByTagName("EntityDescriptor", MetadataNamespace).OfType<XmlElement>()
@@ -299,8 +299,8 @@ internal sealed class SamlIdentityProvider(
         return matches switch
         {
             [var only] => only.OuterXml,
-            [] => throw new InvalidOperationException($"The metadata aggregate has no EntityDescriptor for {SamlOptions.SectionName}:IdpEntityId {expected}."),
-            _ => throw new InvalidOperationException($"The metadata aggregate has several EntityDescriptors for {SamlOptions.SectionName}:IdpEntityId {expected}."),
+            [] => throw new InvalidOperationException($"The metadata aggregate has no EntityDescriptor for {Options.Section}:IdpEntityId {expected}."),
+            _ => throw new InvalidOperationException($"The metadata aggregate has several EntityDescriptors for {Options.Section}:IdpEntityId {expected}."),
         };
     }
 }
@@ -359,8 +359,8 @@ internal sealed class SamlServiceProvider(
 
     private static readonly string[] StrongDigests = [Saml2SecurityAlgorithms.Sha256Digest, Saml2SecurityAlgorithms.Sha384Digest, Saml2SecurityAlgorithms.Sha512Digest];
 
-    private readonly ITimeLimitedDataProtector _state = protection.CreateProtector("TellTail.Saml.State").ToTimeLimitedDataProtector();
-    private readonly ITimeLimitedDataProtector _ticket = protection.CreateProtector("TellTail.Saml.Ticket").ToTimeLimitedDataProtector();
+    private readonly ITimeLimitedDataProtector _state = protection.CreateProtector("TellTail.Saml.State", options.Value.Purposes).ToTimeLimitedDataProtector();
+    private readonly ITimeLimitedDataProtector _ticket = protection.CreateProtector("TellTail.Saml.Ticket", options.Value.Purposes).ToTimeLimitedDataProtector();
 
     private SamlOptions Options => options.Value;
 
@@ -442,7 +442,7 @@ internal sealed class SamlServiceProvider(
 
         if (WeakAlgorithm(response) is { } weak)
         {
-            logger.LogWarning("SAML response refused: signed with {Algorithm} ({Setting} is off)", weak, $"{SamlOptions.SectionName}:AllowSha1");
+            logger.LogWarning("SAML response refused: signed with {Algorithm} ({Setting} is off)", weak, $"{Options.Section}:AllowSha1");
             return Refused("signed with SHA-1");
         }
 
@@ -514,7 +514,7 @@ internal sealed class SamlServiceProvider(
                 "SAML response refused: its NameID format is {Format}, not {Expected} ({Setting})",
                 format ?? "(none)",
                 Options.NameIdFormat,
-                $"{SamlOptions.SectionName}:NameIdFormat");
+                $"{Options.Section}:NameIdFormat");
             return Refused("wrong NameID format");
         }
 
@@ -863,6 +863,6 @@ internal sealed class SamlReplayGuard(MetadataDbContext db, TimeProvider time, I
         return groups;
     }
 
-    private static string Key(string kind, string issuer, string id) =>
+    internal static string Key(string kind, string issuer, string id) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{kind}\n{issuer}\n{id}")));
 }

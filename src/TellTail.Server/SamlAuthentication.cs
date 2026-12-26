@@ -161,7 +161,7 @@ public static class SamlAuthentication
     /// <see cref="MaxPendingSignIns"/> or <see cref="MaxPendingStateBytes"/>: unreadable and expired ones first, then
     /// the oldest. So the latest sign-ins (tabs) keep working, and the <c>Cookie</c> header stays bounded.
     /// </summary>
-    private static void DropOldestStates(HttpContext http, SamlServiceProvider saml, int adding)
+    internal static void DropOldestStates(HttpContext http, SamlServiceProvider saml, int adding, string path = BasePath)
     {
         var pending = http.Request.Cookies
             .Where(c => c.Key.StartsWith(SamlServiceProvider.StateCookiePrefix, StringComparison.Ordinal))
@@ -177,14 +177,14 @@ public static class SamlAuthentication
                 break;
             }
 
-            http.Response.Cookies.Delete(key, StateCookie(http));
+            http.Response.Cookies.Delete(key, StateCookie(http, path));
             count--;
             bytes -= size;
         }
     }
 
     /// <summary>What a cookie adds to the <c>Cookie</c> header: <c>name=value; </c>.</summary>
-    private static int CookieBytes(string name, string value) => name.Length + value.Length + 3;
+    internal static int CookieBytes(string name, string value) => name.Length + value.Length + 3;
 
     /// <summary>Where to go after sign-in: a same-app path (<see cref="OidcAuthentication.SafeRedirect"/>) of at most <see cref="MaxRedirectLength"/>.</summary>
     internal static string StateRedirect(string? redirect)
@@ -305,7 +305,7 @@ public static class SamlAuthentication
     }
 
     /// <summary>The posted <c>SAMLResponse</c>, or null when there is none (or one only), or it's larger than allowed.</summary>
-    private static async Task<string?> ReadResponseAsync(HttpContext http, CancellationToken cancellationToken)
+    internal static async Task<string?> ReadResponseAsync(HttpContext http, CancellationToken cancellationToken)
     {
         if (!http.Request.HasFormContentType || http.Request.ContentLength > MaxFormBytes)
         {
@@ -349,12 +349,12 @@ public static class SamlAuthentication
         return TypedResults.Redirect("/login?error=failed");
     }
 
-    private static void NoStore(HttpContext http) => http.Response.Headers.CacheControl = "no-store";
+    internal static void NoStore(HttpContext http) => http.Response.Headers.CacheControl = "no-store";
 
     /// <summary>Options of a sign-in's state cookie, the same when it is set and deleted.</summary>
-    private static CookieOptions StateCookie(HttpContext http) => new()
+    internal static CookieOptions StateCookie(HttpContext http, string path = BasePath) => new()
     {
-        Path = BasePath,
+        Path = path,
         HttpOnly = true,
         Secure = HttpsRequirement.RequiresHttps(http.RequestServices.GetRequiredService<IConfiguration>()) || http.Request.IsHttps,
 
@@ -364,7 +364,7 @@ public static class SamlAuthentication
     };
 
     /// <summary>303: the browser follows a POST's answer with a GET.</summary>
-    private sealed class SeeOther(string location) : IResult
+    internal sealed class SeeOther(string location) : IResult
     {
         public Task ExecuteAsync(HttpContext httpContext)
         {
@@ -375,7 +375,7 @@ public static class SamlAuthentication
     }
 
     /// <summary>At startup, logs the settings that work but are risky.</summary>
-    private sealed class SettingsWarnings(IOptions<SamlOptions> options, ILogger<SettingsWarnings> logger) : IHostedService
+    internal sealed class SettingsWarnings(IOptions<SamlOptions> options, ILogger<SettingsWarnings> logger) : IHostedService
     {
         public Task StartAsync(CancellationToken cancellationToken)
         {
@@ -384,12 +384,12 @@ public static class SamlAuthentication
             {
                 logger.LogWarning(
                     "{Setting} is http://: SAML responses (and the sign-in cookie) cross the network unencrypted. Use https:// beyond local testing",
-                    $"{SamlOptions.SectionName}:BaseUrl");
+                    $"{saml.Section}:BaseUrl");
             }
 
             if (saml.AllowSha1)
             {
-                logger.LogWarning("{Setting} is on: SAML responses signed with SHA-1, which can be forged with enough effort, are accepted", $"{SamlOptions.SectionName}:AllowSha1");
+                logger.LogWarning("{Setting} is on: SAML responses signed with SHA-1, which can be forged with enough effort, are accepted", $"{saml.Section}:AllowSha1");
             }
 
             return Task.CompletedTask;
