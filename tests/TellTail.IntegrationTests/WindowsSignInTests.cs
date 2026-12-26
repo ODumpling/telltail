@@ -567,18 +567,6 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task A_timeout_set_far_longer_than_a_timer_waits_still_looks_policy_names_up()
-    {
-        var server = Server(("AutoProvision", "true"), ("GroupLookupTimeout", "3650.00:00:00"));
-        var admin = server.CreateAuthenticatedClient();
-        _groupLookup.Sids[@"CORP\Contractors"] = EditorsGroup;
-
-        var response = await admin.PostAsJsonAsync("/api/access-policies", new { name = "Contractors", groups = new[] { @"CORP\Contractors" } }, Ct);
-
-        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-    }
-
-    [Fact]
     public async Task A_windows_name_a_sign_in_is_never_matched_by_is_refused_on_save()
     {
         var server = Server(("AutoProvision", "true"));
@@ -1545,6 +1533,8 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     [InlineData("DefaultRole", "Owner", "must be one of")]
     [InlineData("LdapGroups", "true", "set Auth:Ldap:Url too")]
     [InlineData("Realms:0", @"CORP\x", "is neither a Kerberos realm")]
+    [InlineData("GroupLookupTimeout", "00:00:00", "GroupLookupTimeout must be positive and at most 1.00:00:00")]
+    [InlineData("GroupLookupTimeout", "1.00:00:01", "GroupLookupTimeout must be positive and at most 1.00:00:00")]
     public void Startup_refuses_settings_it_cant_apply(string key, string value, string message)
     {
         var error = Assert.Throws<InvalidOperationException>(() => Validate(ldapEnabled: false, (key, value)));

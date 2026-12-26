@@ -387,7 +387,7 @@ internal sealed class WindowsGroupSids(
             {
                 // Joined after its time was up: only an answer already there counts.
                 return left > TimeSpan.Zero || running.Found.IsCompleted
-                    ? await running.Found.WaitAsync(left > TimeSpan.Zero ? Bounded(left) : Timeout.InfiniteTimeSpan, time, cancellationToken)
+                    ? await running.Found.WaitAsync(left > TimeSpan.Zero ? left : Timeout.InfiniteTimeSpan, time, cancellationToken)
                     : throw new TimeoutException();
             }
             catch (TimeoutException)
@@ -431,13 +431,9 @@ internal sealed class WindowsGroupSids(
 
     /// <summary>
     /// How long a policy lookup may wait for a slot: as long as the most names a policy lists take, <see cref="PolicyLookups"/>
-    /// at a time (<see cref="Bounded"/>).
+    /// at a time (at most 25 days: the timeout is at most a day).
     /// </summary>
-    private static TimeSpan SlotWait(TimeSpan timeout) =>
-        Bounded(TimeSpan.FromTicks((long)Math.Min(TimeSpan.MaxValue.Ticks, (double)timeout.Ticks * (Data.Access.AccessPolicy.MaxGroups / PolicyLookups))));
-
-    /// <summary>At most a day: a timeout set far longer (to turn it off, say) would be longer than a timer can wait.</summary>
-    private static TimeSpan Bounded(TimeSpan wait) => wait < TimeSpan.FromDays(1) ? wait : TimeSpan.FromDays(1);
+    private static TimeSpan SlotWait(TimeSpan timeout) => timeout * (Data.Access.AccessPolicy.MaxGroups / PolicyLookups);
 
     /// <summary>One name's policy lookup: when it got a slot, and what it found (done once its thread returned).</summary>
     private sealed class PolicyLookup
