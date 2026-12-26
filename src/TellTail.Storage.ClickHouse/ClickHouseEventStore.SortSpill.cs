@@ -112,11 +112,11 @@ public sealed partial class ClickHouseEventStore
     /// <see cref="CandidateSetOverflowSetting"/> at <c>throw</c>, so a search with more candidates than fit in memory fails
     /// with SET_SIZE_LIMIT_EXCEEDED, refused as too large (a 400), rather than holding a set that grows with the traces in
     /// its range: at 512 MiB, about 6 million candidate traces in memory on ClickHouse 26.11 (where it can't spill them)
-    /// and 10 million on 25.8 (87 and 52 bytes a trace id, in a set of 120,000). It counts the set's memory alone: from
-    /// ClickHouse 26.10 the set spills to disk before it reaches the cap (<see cref="ExternalSetSetting"/>), and a spilled
-    /// set still counts 16 bytes an id against the cap as it merges its parts back (an accounting of ids on disk, not
-    /// memory the query holds), so the cap refuses one of about 5 times as many. A server whose
-    /// profile rejects either gets the query again without both, as for the spill settings.
+    /// and 10 million on 25.8 (87 and 52 bytes a trace id, in a set of 120,000). It counts the set's memory while it is
+    /// in memory: from ClickHouse 26.10 the set spills to disk before it reaches the cap (<see cref="ExternalSetSetting"/>),
+    /// and a spilled set still counts 16 bytes an id against the cap as it merges its parts back (an accounting of ids on
+    /// disk, not memory the query holds), so the cap refuses one of about 5 times as many. A server whose profile rejects
+    /// either gets the query again without both, as for the spill settings.
     /// </summary>
     internal const string CandidateSetSetting = "max_bytes_in_set";
 
