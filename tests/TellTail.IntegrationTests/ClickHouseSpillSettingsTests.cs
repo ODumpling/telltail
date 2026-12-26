@@ -208,6 +208,41 @@ public sealed class ClickHouseSpillSettingsTests
         Assert.Equal([bytes, bytes, null, bytes, bytes], Sent(fake, KeyBytes));
     }
 
+    [Theory]
+    // At the default 512 MiB on servers of 2 and 4 GiB (limits of 1.8 and 3.6 GiB, nine tenths of their memory), the
+    // room is the server's limit over the divisor, no further than twice the limit: a quarter, as measured (#357), leaves
+    // none at 2 GiB; a third or half would have, and failed there (ClickHouseSmallServerTests).
+    [InlineData(4L, 1_932_735_283L, null)]
+    [InlineData(3L, 1_932_735_283L, "644245094")]
+    [InlineData(2L, 1_932_735_283L, "966367641")]
+    [InlineData(4L, 3_865_470_566L, "966367641")]
+    [InlineData(3L, 3_865_470_566L, "1073741824")]
+    [InlineData(2L, 3_865_470_566L, "1073741824")]
+    public async Task Key_batches_end_at_the_server_s_limit_over_its_room_divisor(long divisor, long server, string? bytes)
+    {
+        await using var fake = await FakeClickHouse.StartAsync(_ => null);
+        using var store = fake.Connect(new ManualTime());
+        (store.QueryMemoryLimit, store.ServerMemoryLimit, store.ServerRoomDivisor) = (0, server, divisor);
+
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        // The service map, trace search, trace (which aggregates nothing), services and operations.
+        var keys = bytes is null ? null : "10000";
+        Assert.Equal([keys, keys, null, keys, keys], Sent(fake, Keys));
+        Assert.Equal([bytes, bytes, null, bytes, bytes], Sent(fake, KeyBytes));
+    }
+
+    [Fact]
+    public void The_room_is_a_quarter_of_the_server_s_limit_as_measured()
+    {
+        // The rule (#357): the smallest divisor below 4 whose every cell passed at 1, 2 and 4 GiB on 25.8 and 24.8, else 4.
+        // A third and half failed on 25.8 at 2 GiB where no batches passed (the table is on BatchRoom), so a quarter stays.
+        Assert.Equal(4, ClickHouseEventStore.DefaultServerRoomDivisor);
+    }
+
     [Fact]
     public async Task The_spill_limits_at_or_above_the_query_memory_cap_or_the_server_s_limit_are_named_for_the_startup_log()
     {

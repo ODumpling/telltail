@@ -2,8 +2,11 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using ClickHouse.Driver;
+using ClickHouse.Driver.ADO;
 using Docker.DotNet.Models;
 using DotNet.Testcontainers.Builders;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Testcontainers.ClickHouse;
 using TellTail.Core.Traces;
 using TellTail.Storage.ClickHouse;
@@ -12,18 +15,24 @@ namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// Key batches' room under the server's memory on small servers (#357): ClickHouse in containers of 1, 2 and 4 GiB and 4
-/// CPUs, the heavy reads at the default 512 MiB spill limit. What gates is small: that 24.x capped at 2 GiB has a limit
-/// of at most 2 GiB (its cgroup's memory), and that on a server with 2 GiB the reads that spill hold with the room the
-/// store leaves. The matrix the room was chosen by (<see cref="ClickHouseEventStore.BatchRoom"/>) runs only with
-/// <see cref="MatrixVariable"/> set: about an hour here.
+/// CPUs, the heavy reads at the default 512 MiB spill limit. What gates is small: that 24.3, 24.8 and 25.8 capped at 2 GiB
+/// have a limit of at most 2 GiB (their cgroup's memory), and that on 25.8 with 2 GiB the server warns that key batches
+/// are off and the limit it names turns them on. The matrix the room was chosen by runs only with
+/// <see cref="MatrixVariable"/> set (about an hour here, under other work); the table it made is on
+/// <see cref="ClickHouseEventStore.BatchRoom"/>.
 /// </summary>
 public sealed class ClickHouseSmallServerTests
 {
     /// <summary>Set (to anything) to run <see cref="The_server_s_room_for_key_batches_is_measured"/>.</summary>
     public const string MatrixVariable = "TELLTAIL_SMALL_SERVER_MATRIX";
 
-    // The runs per cell of the matrix: 5 by default.
+    // The runs per cell of the matrix (5 by default), and the releases (tags, comma-separated: 25.8,24.8 by default) and
+    // server sizes (GiB: 4,2,1) to run, for part of it.
     private const string RunsVariable = "TELLTAIL_SMALL_SERVER_RUNS";
+
+    private const string ReleasesVariable = "TELLTAIL_SMALL_SERVER_RELEASES";
+
+    private const string SizesVariable = "TELLTAIL_SMALL_SERVER_SIZES";
 
     private const long GiB = 1L << 30;
 
@@ -59,15 +68,62 @@ public sealed class ClickHouseSmallServerTests
         Assert.Equal(2 * GiB, store.CGroupMemory);
     }
 
+    [Fact]
+    public async Task On_a_server_with_2_GiB_the_server_warns_that_key_batches_are_off_and_the_limit_it_names_turns_them_on()
+    {
+        // At the default 512 MiB, the room a server with 2 GiB leaves (its limit, 1.8 GiB, over the divisor) is no further
+        // than the limit: no batches, as before #321, and a warning at startup naming the limits and the one at or below
+        // which they run until twice it.
+        await using var clickHouse = await StartAsync(Release258, 2 * GiB);
+        var logs = new ListLoggerProvider();
+        var connectionString = clickHouse.ConnectionString("d" + Guid.NewGuid().ToString("N"));
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["Storage:Provider"] = "ClickHouse", ["Storage:ClickHouse:ConnectionString"] = connectionString },
+            services => services.AddSingleton<ILoggerProvider>(logs));
+        var store = server.Services.GetRequiredService<ClickHouseEventStore>();
+
+        const long limit = 1_932_735_283L;
+        var on = limit / (2 * ClickHouseEventStore.DefaultServerRoomDivisor);
+        Assert.Equal((limit, on), (store.ServerMemoryLimit, store.BatchesOnAtOrBelow));
+        var warning = Assert.Single(logs.Messages, m => m.Level == LogLevel.Warning && m.Text.StartsWith("Key batches are off", StringComparison.Ordinal)).Text;
+        Assert.Contains("Storage:ClickHouse:TraceSpillBytes, Storage:ClickHouse:ServicePerformanceSpillBytes, Storage:ClickHouse:ServiceMapSpillBytes", warning, StringComparison.Ordinal);
+        Assert.Contains(string.Create(CultureInfo.InvariantCulture, $"Set them to {on} or less"), warning, StringComparison.Ordinal);
+
+        await store.AppendAsync(
+            [.. Enumerable.Range(1, 100).Select(i => new Span
+            {
+                TraceId = i.ToString("x32", CultureInfo.InvariantCulture),
+                SpanId = "0000000000000001",
+                Name = "GET /",
+                Kind = SpanKinds.Server,
+                Start = T0.AddMilliseconds(i),
+                DurationNs = 1_000_000,
+                Status = SpanStatuses.Unset,
+                IngestedAt = T0,
+                Service = "api",
+            })],
+            Ct);
+        store.TraceSearchWindows = false;
+        using var client = new ClickHouseClient(ClickHouseConnections.Settings(connectionString));
+        foreach (var (spillBytes, batches) in new[] { (SpillBytes, 0L), (on, 2 * on) })
+        {
+            store.TraceSpillBytes = spillBytes;
+            var since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
+            Assert.Equal(100, (await store.ListTracesAsync(new TraceSearch { Limit = 101 }, Ct)).Count);
+            var search = Assert.Single(await ClickHouseQueryLog.SpillsAsync(client, since, spillBytes, expected: 1, Ct, dispose: false));
+            Assert.Equal(batches, search.AggregationKeyBytes);
+        }
+    }
+
     /// <summary>The shapes of the matrix: the reads, over the data each seeds.</summary>
     private sealed record Shape(string Name, string Data, Func<ClickHouseEventStore, Task<object>> Read);
 
-    // The data sets: each the rows one INSERT ... SELECT seeds, in blocks of the rows given (32 MiB or less).
+    // The data sets: each the rows one INSERT ... SELECT seeds, in blocks of the rows given (4 to 32 MiB).
     private static readonly Dictionary<string, (string Sql, int BlockRows)> Data = new()
     {
         // Traces of one span whose root name is 128 KiB long: as many keys as traces, few and wide (council r3 of #321).
-        ["4,500 keys"] = (WideRoots(4_500), 256),
-        ["3,500 keys"] = (WideRoots(3_500), 256),
+        ["4,500 keys"] = (WideRoots(4_500), 32),
+        ["3,500 keys"] = (WideRoots(3_500), 32),
         // A million traces of ten spans: the trace search and service map over 10 million spans.
         ["10M spans"] = (
             """
@@ -134,32 +190,56 @@ public sealed class ClickHouseSmallServerTests
 
         var runs = int.TryParse(Environment.GetEnvironmentVariable(RunsVariable), CultureInfo.InvariantCulture, out var n) && n > 0 ? n : 5;
         long[] divisors = [4, 3, 2];
+        // The releases (tags) and sizes (GiB) to run, for a run of part of the matrix: all by default.
+        var releases = (Environment.GetEnvironmentVariable(ReleasesVariable) ?? "25.8,24.8").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        var sizes = (Environment.GetEnvironmentVariable(SizesVariable) ?? "4,2,1").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Select(s => long.Parse(s, CultureInfo.InvariantCulture) * GiB).ToList();
         var report = Path.Combine(Path.GetTempPath(), "telltail-small-server-matrix.md");
         File.WriteAllText(report, $"| ClickHouse | Server | Limit | Shape | No batches | {string.Join(" | ", divisors.Select(d => $"÷{d}"))} |{Environment.NewLine}| --- | --- | --- | --- | --- |{string.Concat(divisors.Select(_ => " --- |"))}{Environment.NewLine}");
         TestContext.Current.TestOutputHelper?.WriteLine($"Matrix: {report}");
         var failed = new List<string>();
-        foreach (var image in new[] { Release258, Release248 })
+        void Report(string line)
+        {
+            File.AppendAllText(report, line + Environment.NewLine);
+            ClickHouseQueryLog.Note("ClickHouse small servers (#357)", line);
+        }
+
+        foreach (var image in releases.Select(r => $"clickhouse/clickhouse-server:{r}"))
         {
             // A shape's result without batches, by its name: the same data at every size.
             var expected = new Dictionary<string, string>();
-            foreach (var size in new[] { 4 * GiB, 2 * GiB, 1 * GiB })
+            foreach (var size in sizes)
             {
                 await using var server = await StartAsync(image, size);
                 var version = await server.VersionAsync();
-                var stores = new Dictionary<string, Seeded>();
-                try
+                var idle = await server.ScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'");
+                ClickHouseQueryLog.Note($"ClickHouse {version} with {size / GiB} GiB", $"idle at {long.Parse(idle, CultureInfo.InvariantCulture) / MiB} MiB");
+                // One data set at a time, dropped after its shapes: what the others leave in the server's memory (its
+                // caches, the pages jemalloc keeps) is no part of a run.
+                foreach (var data in Shapes.Select(s => s.Data).Distinct())
                 {
-                    foreach (var (name, (sql, blockRows)) in Data)
+                    if (!await server.AliveAsync())
                     {
-                        stores[name] = await SeedAsync(server, sql, blockRows);
+                        Report($"| {version} | {size / GiB} GiB | | {data}: the server stopped (killed or crashed) |");
+                        continue;
                     }
 
-                    var limit = stores.Values.First().Store.ServerMemoryLimit;
-                    var idle = await server.ScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'");
-                    ClickHouseQueryLog.Note($"ClickHouse {version} with {size / GiB} GiB, as the store found it (idle at {long.Parse(idle, CultureInfo.InvariantCulture) / MiB} MiB)", stores.Values.First().Store.ServerSpilling);
-                    foreach (var shape in Shapes)
+                    Seeded seeded;
+                    try
                     {
-                        var (store, connectionString) = stores[shape.Data];
+                        seeded = await SeedAsync(server, Data[data].Sql, Data[data].BlockRows);
+                    }
+                    catch (Exception e) when (e is ClickHouseServerException or HttpRequestException)
+                    {
+                        Report($"| {version} | {size / GiB} GiB | | seeding {data} failed: {e.Message.Split('\n')[0]} |");
+                        continue;
+                    }
+
+                    using var seededStore = seeded.Store;
+                    var limit = seeded.Store.ServerMemoryLimit;
+                    foreach (var shape in Shapes.Where(s => s.Data == data))
+                    {
+                        var (store, connectionString) = seeded;
                         var cells = new List<string>();
                         store.ServerRoomDivisor = Math.Max(1, limit);
                         var free = await RunAsync(connectionString, store, shape);
@@ -202,21 +282,17 @@ public sealed class ClickHouseSmallServerTests
                             }
                         }
 
-                        var line = $"| {version} | {size / GiB} GiB | {limit / MiB} MiB | {shape.Name} | {string.Join(" | ", cells)} |";
-                        File.AppendAllText(report, line + Environment.NewLine);
-                        ClickHouseQueryLog.Note("ClickHouse small servers (#357)", line);
+                        Report($"| {version} | {size / GiB} GiB | {limit / MiB} MiB | {shape.Name} | {string.Join(" | ", cells)} |");
                     }
 
-                    if (size == 2 * GiB)
+                    if (size == 2 * GiB && data == "10M spans" && await server.AliveAsync())
                     {
-                        await ConcurrentSearchesAsync(server, stores["10M spans"], divisors, report);
+                        await ConcurrentSearchesAsync(server, seeded, divisors, report);
                     }
-                }
-                finally
-                {
-                    foreach (var (store, _) in stores.Values)
+
+                    if (await server.AliveAsync())
                     {
-                        store.Dispose();
+                        await server.ExecuteAsync($"DROP DATABASE {new ClickHouseClientSettings(seeded.ConnectionString).Database} SYNC");
                     }
                 }
             }
@@ -238,6 +314,7 @@ public sealed class ClickHouseSmallServerTests
         {
             (store.ServerRoomDivisor, other.ServerRoomDivisor) = (divisor, divisor);
             using var client = new ClickHouseClient(ClickHouseConnections.Settings(connectionString));
+            await SettleAsync(client);
             var since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
             var outcomes = await Task.WhenAll(Outcome(store), Outcome(other));
             var spills = await ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: outcomes.Count(o => o is null), Ct, dispose: false);
@@ -270,9 +347,10 @@ public sealed class ClickHouseSmallServerTests
     private static async Task<Run> RunAsync(string connectionString, ClickHouseEventStore store, Shape shape)
     {
         using var client = new ClickHouseClient(ClickHouseConnections.Settings(connectionString));
-        var since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
         try
         {
+            await SettleAsync(client);
+            var since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
             var result = JsonSerializer.Serialize(await shape.Read(store));
             var spills = await ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: 1, Ct, dispose: false);
             return new(result, Assert.Single(spills), null);
@@ -283,14 +361,45 @@ public sealed class ClickHouseSmallServerTests
         }
     }
 
-    // An exception as the matrix shows it: ClickHouse's error code (241 for MEMORY_LIMIT_EXCEEDED), or its type.
+    // Each run starts from a server at rest: jemalloc keeps the pages a query freed, and ClickHouse sets its total memory
+    // to the process's resident memory every second, so back to back, a run would pay for the one before it (in the first
+    // pass, without this, the run without batches failed at 2 GiB for 3 of 5 shapes, "(total) memory limit exceeded").
+    // Purged (where the release can), then up to 10 s for the total to stop falling.
+    private static async Task SettleAsync(ClickHouseClient client)
+    {
+        try
+        {
+            await client.ExecuteNonQueryAsync("SYSTEM JEMALLOC PURGE", null, null, Ct);
+        }
+        catch (ClickHouseServerException)
+        {
+            // A release or build without it: the wait alone.
+        }
+
+        var last = long.MaxValue;
+        for (var i = 0; i < 10; i++)
+        {
+            await Task.Delay(1000, Ct);
+            var tracked = Convert.ToInt64(await client.ExecuteScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'", null, null, Ct), CultureInfo.InvariantCulture);
+            if (tracked >= last - 8 * MiB)
+            {
+                return;
+            }
+
+            last = tracked;
+        }
+    }
+
+    // An exception as the matrix shows it: ClickHouse's error code (241 for MEMORY_LIMIT_EXCEEDED: "241 total" where the
+    // server's total memory stopped it, rather than the query's own), or its type.
     private static string Failure(Exception e)
     {
         for (var inner = e; inner is not null; inner = inner.InnerException)
         {
             if (inner is ClickHouseServerException server)
             {
-                return server.ErrorCode.ToString(CultureInfo.InvariantCulture);
+                return server.ErrorCode.ToString(CultureInfo.InvariantCulture)
+                    + (server.Message.Contains("(total) memory limit", StringComparison.Ordinal) ? " total" : "");
             }
         }
 
@@ -345,7 +454,7 @@ public sealed class ClickHouseSmallServerTests
             ["min_insert_block_size_rows"] = blockRows,
             ["min_insert_block_size_bytes"] = 0,
             ["max_insert_threads"] = 1,
-            ["max_threads"] = 2,
+            ["max_threads"] = 1,
         };
         await client.ExecuteNonQueryAsync(
             $$"""
@@ -354,7 +463,8 @@ public sealed class ClickHouseSmallServerTests
             FROM ({{sql}})
             """,
             null, new QueryOptions { CustomSettings = settings }, Ct);
-        await client.ExecuteNonQueryAsync("OPTIMIZE TABLE spans FINAL", null, new QueryOptions { CustomSettings = new Dictionary<string, object> { ["max_threads"] = 2 } }, Ct);
+        await client.ExecuteNonQueryAsync("OPTIMIZE TABLE spans FINAL", null, new QueryOptions { CustomSettings = new Dictionary<string, object> { ["max_threads"] = 1 } }, Ct);
+        await SettleAsync(client);
         return new(store, connectionString);
     }
 
@@ -395,6 +505,26 @@ public sealed class ClickHouseSmallServerTests
         }
 
         public Task<string> VersionAsync() => ScalarAsync("SELECT version()");
+
+        public async Task ExecuteAsync(string sql)
+        {
+            using var client = new ClickHouseClient(ClickHouseConnections.Settings(ConnectionString("default")));
+            await client.ExecuteNonQueryAsync(sql, null, null, Ct);
+        }
+
+        // Whether the server still answers: the kernel may kill it past its container's memory.
+        public async Task<bool> AliveAsync()
+        {
+            try
+            {
+                await ScalarAsync("SELECT 1");
+                return true;
+            }
+            catch (HttpRequestException)
+            {
+                return false;
+            }
+        }
 
         public ValueTask DisposeAsync() => container.DisposeAsync();
     }

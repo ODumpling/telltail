@@ -233,14 +233,42 @@ public sealed partial class ClickHouseEventStore
     /// <summary>
     /// How far a query may grow before key batches end, whatever <see cref="AggregationSpillGrowth"/>: half of
     /// <see cref="QueryMemoryLimit"/>, since an aggregation's memory grows in steps of up to as much again as it holds (a
-    /// hash table doubles, an arena adds up to 128 MiB at a time), and a quarter of <see cref="ServerMemoryLimit"/>, shared
-    /// with every other query and cache (from 25.1 the server spills an aggregation itself at half the memory free, which
-    /// batches mustn't pass); 0 for no cap known. Measured on ClickHouse 25.8 (4 cores), aggregating after a sort: 7,000
-    /// keys of 32 KiB at a 96 MiB limit under a 180 MiB <c>max_memory_usage</c> passed with the server's defaults (157 MiB)
-    /// and failed at the cap with batches until twice the limit (council r2); so did 128 MiB under a 256 MiB cap once a
-    /// hash table doubled past it, and 512 MiB under a 300 MB cap (council r3). On a server with 1 GiB (a 966 MB limit),
-    /// 4,500 keys of 128 KiB at 512 MiB passed with the defaults (546 to 564 MiB) and failed with batches until twice the
-    /// limit; until half the server's limit, 1 run of 2 passed, until a quarter, 3 of 3.
+    /// hash table doubles, an arena adds up to 128 MiB at a time), and <see cref="ServerMemoryLimit"/> over
+    /// <see cref="ServerRoomDivisor"/> (a quarter), shared with every other query and cache (from 25.1 the server spills an
+    /// aggregation itself at half the memory free, which batches mustn't pass); 0 for no cap known. Measured on ClickHouse
+    /// 25.8 (4 cores), aggregating after a sort: 7,000 keys of 32 KiB at a 96 MiB limit under a 180 MiB
+    /// <c>max_memory_usage</c> passed with the server's defaults (157 MiB) and failed at the cap with batches until twice
+    /// the limit (council r2); so did 128 MiB under a 256 MiB cap once a hash table doubled past it, and 512 MiB under a
+    /// 300 MB cap (council r3). On a server with 1 GiB (a 966 MB limit), 4,500 keys of 128 KiB at 512 MiB passed with the
+    /// defaults (546 to 564 MiB) and failed with batches until twice the limit; until half the server's limit, 1 run of 2
+    /// passed, until a quarter, 3 of 3.
+    /// <para>
+    /// The divisor (#357), measured at the default 512 MiB in containers of 4 cores (<c>ClickHouseSmallServerTests</c>,
+    /// trace search unless named; 5 runs a cell, each from a server at rest, one data set at a time; a quarter, a third
+    /// and half of the server's limit against no batches). A cell passes when every run finishes, with the result without
+    /// batches, at a peak of at most 75% of the server's limit; "off" sends no batches (the room is under the limit):
+    /// </para>
+    /// <list type="table">
+    /// <listheader><term>25.8</term><description>No batches | ÷4 | ÷3 | ÷2</description></listheader>
+    /// <item><term>4 GiB, 4,500 keys of 128 KiB</term><description>878 MiB | 970 to 973 MiB | 1,853 to 1,857 MiB (÷3 and ÷2: until twice the limit), all passed</description></item>
+    /// <item><term>4 GiB, 3,500 keys of 128 KiB</term><description>1,146 MiB | 1,126 to 1,210 MiB at each, all passed</description></item>
+    /// <item><term>4 GiB, 10M spans</term><description>694 MiB in 8.8 s | 683 to 736 MiB in 3.3 to 4.8 s | 694 to 727 MiB in 3.0 to 3.5 s, all passed</description></item>
+    /// <item><term>4 GiB, operations ranking, 1M operations with 2 KiB names</term><description>704 MiB | 628 to 819 MiB | 625 to 651 MiB, all passed</description></item>
+    /// <item><term>4 GiB, service map, 10M spans</term><description>2,021 MiB in 40 s | 1,380 to 1,501 MiB in 21 to 25 s | 1,426 to 1,475 MiB, all passed</description></item>
+    /// <item><term>2 GiB, 4,500 keys of 128 KiB</term><description>882 MiB, passed | off | 4 of 5 (241, the server's total) | 4 of 5 (241)</description></item>
+    /// <item><term>2 GiB, 3,500 keys of 128 KiB</term><description>1,146 MiB, passed | off | 5 of 5, 1,066 to 1,210 MiB | 1 of 5 (241)</description></item>
+    /// <item><term>2 GiB, 10M spans</term><description>694 MiB in 10.3 s, passed | off | 694 to 731 MiB in 3.0 to 3.1 s, passed | 694 to 847 MiB in 3.0 to 3.4 s, passed</description></item>
+    /// <item><term>2 GiB, operations ranking and service map</term><description>failed (241) without batches and with them</description></item>
+    /// </list>
+    /// <para>
+    /// So a third and half failed on 25.8 at 2 GiB where no batches passed (two earlier passes agreed: 3 of 5 and 2 of 5,
+    /// then 4 of 5 and 5 of 5, for 4,500 keys), and the divisor stays 4. At 1 GiB every divisor measured leaves no room
+    /// (half of 921 MiB is under 512 MiB); there the seeding inserts themselves failed (241). 24.8 stopped answering
+    /// mid-query (the connection closed) in its 4 GiB service map, with or without batches, and in its first 2 GiB search
+    /// (4,500 keys: 1,470 MiB without batches, 80% of its limit), so most of its cells weren't measured; at 4 GiB its
+    /// searches passed at every divisor (10M spans: 2,203 to 2,355 MiB). Two 10M-span searches at once at 2 GiB on 25.8
+    /// (reported, not gating): one of the two failed (241) with no batches, ÷4 and ÷3, both with ÷2.
+    /// </para>
     /// </summary>
     internal long BatchRoom => Lowest(QueryMemoryLimit / 2, ServerRoomDivisor > 0 ? ServerMemoryLimit / ServerRoomDivisor : 0);
 
