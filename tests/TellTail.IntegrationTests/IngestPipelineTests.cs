@@ -68,7 +68,7 @@ public sealed class IngestPipelineTests
         try
         {
             var response = PostJson(client, "acked");
-            await store.AppendStarted.Task.WaitAsync(Ct);
+            await store.AppendStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
             await Task.Delay(100, Ct);
 
             Assert.False(response.IsCompleted);
