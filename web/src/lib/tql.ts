@@ -611,7 +611,11 @@ export function tqlCompletions(
         .map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
       ...(values ? [{ label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' }] : []),
       ...(atAggregate ? aggregates.filter((label) => !havingOnly || (label !== 'first(' && label !== 'last(')).map((label) => ({ label, type: 'function' })) : []),
-      ...((select || stage === 'stats') && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),
+      // time(w) after by: of @Timestamp in a select or a first stats; of the time column of the stats before in a later one,
+      // w a whole number of its buckets (the column itself, when named time(w), is among the fields already).
+      ...(prev?.text.toLowerCase() === 'by' ? (select ? ['time(5m)'] : stage === 'stats' ? piped!.buckets : []) : [])
+        .filter((label) => !piped?.fields.some((field) => field.label === label))
+        .map((label) => ({ label, type: 'function' })),
     ]
     return { from, to, options }
   }
@@ -640,10 +644,10 @@ function leftOperand(tokens: Token[]): Token[] {
 }
 
 /**
- * A piped query's stage at the cursor (undefined right after |), its tokens after its keyword, and what it can name;
- * joined: in a join's query (which has no lookup or join of its own).
+ * A piped query's stage at the cursor (undefined right after |), its tokens after its keyword, what it can name, and the
+ * time(...) keys a stats there can take; joined: in a join's query (which has no lookup or join of its own).
  */
-type PipelineAt = { stage: string | undefined; tokens: Token[]; fields: Completion[]; columnsOnly: boolean; joined?: boolean }
+type PipelineAt = { stage: string | undefined; tokens: Token[]; fields: Completion[]; columnsOnly: boolean; buckets: string[]; joined?: boolean }
 
 /**
  * The stage of a piped query `tokens` (before the cursor) end in; undefined for a query without |. In a join's open
@@ -653,26 +657,30 @@ function pipelineAt(tokens: Token[]): PipelineAt | undefined {
   const open = openJoin(tokens)
   if (open !== undefined) {
     const inner = tokens.slice(open + 1)
-    return { ...(pipelineAt(inner) ?? { stage: 'where', tokens: inner, fields: [], columnsOnly: false }), joined: true }
+    return { ...(pipelineAt(inner) ?? { stage: 'where', tokens: inner, fields: [], columnsOnly: false, buckets: ['time(5m)'] }), joined: true }
   }
   const pipes = pipesOf(tokens)
   const last = pipes.at(-1)
   if (last === undefined) return undefined
   const keyword = tokens[last + 1]
-  if (!keyword) return { stage: undefined, tokens: [], fields: [], columnsOnly: false }
+  if (!keyword) return { stage: undefined, tokens: [], fields: [], columnsOnly: false, buckets: [] }
   // The fields the stages before give (an eval's earlier ones too); a stats stage's rows have only its columns.
   const fields = new Map<string, string>()
   let columnsOnly = false
+  // The time key of the last stats before, if any (null: that stats has none).
+  let time: StatsTime | null | undefined
   pipes.forEach((pipe, k) => {
     const name = stageName(tokens[pipe + 1])
     const current = k === pipes.length - 1
     if (current && name !== 'eval') return
+    const stage = tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length)
     if (name === 'stats') {
       fields.clear()
       columnsOnly = true
+      time = statsTime(stage, time ?? undefined) ?? null
     }
-    const stage = tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length)
     let given = stageFields(name, stage)
+    if (time && name !== 'stats') renameTime(name, stage, time.names)
     // In the eval being written, the field being defined isn't in scope in its own definition (an earlier one of its name is).
     const [defined, equals] = current ? (stageParts(name, stage).at(-1)?.tokens ?? []) : []
     if (defined?.type === 'name' && equals?.text === '=') given = given.slice(0, -1)
@@ -683,6 +691,9 @@ function pipelineAt(tokens: Token[]): PipelineAt | undefined {
     tokens: tokens.slice(last + 2),
     fields: [...fields].map(([label, detail]) => ({ label, type: 'variable', detail })),
     columnsOnly,
+    // A first stats buckets @Timestamp at any width; a later one the time column of the stats before, at a whole number
+    // of its buckets (that width, and the next of 1s, 1m, 1h, 1d or 7d that is one), and needs one (#410).
+    buckets: time === undefined ? ['time(5m)'] : time ? laterBuckets(time.width).map((w) => `time(${formatWidth(w)})`) : [],
   }
 }
 
@@ -830,6 +841,86 @@ function keyName({ tokens: written, name }: StagePart): string[] {
   return name ? [name.text] : part.length > 0 && isNamedKey(part) ? [joined(part)] : []
 }
 
+/**
+ * A stats stage's time key: its buckets' width in seconds, and the names (as columnName gives them) that are its column
+ * as the stages after it go: its as name, fields made of it (eval u = t, fields t as u), none once a field takes it.
+ */
+type StatsTime = { width: number; names: Set<string> }
+
+/** A field's or column's name as the server compares them: by its keys (`` `a.b` `` is one, a.b two). */
+const columnName = (text: string) => JSON.stringify(pathKeys(text))
+
+/** The name of a time(w) column without as, which only time(w) as a value names (never a written name: those start with [). */
+const bucketColumn = (width: number) => `time(${formatWidth(width)})`
+
+/** Whether a value's tokens are one of `names` (in parentheses or not): a name, or after stats time(w) for its column. */
+const namesOne = (value: Token[], names: Set<string>) => {
+  const part = unwrapped(value)
+  const bucket = bucketWidth(part)
+  if (bucket !== undefined) return names.has(bucketColumn(bucket))
+  return part.length === 1 && part[0].type === 'name' && names.has(columnName(part[0].text))
+}
+
+/**
+ * The time key of a stats stage, from its tokens after its keyword, as the server's parser finds it: a time(w) key, or (in a
+ * later stats) a key that is the time column of the stats `before`, whose buckets it keeps.
+ */
+function statsTime(tokens: Token[], before: StatsTime | undefined): StatsTime | undefined {
+  for (const { tokens: written, name, keys } of stageParts('stats', tokens)) {
+    if (!keys) continue
+    const part = unwrapped(written)
+    const bucket = bucketWidth(part)
+    const kept = !!before && namesOne(part, before.names)
+    const width = bucket ?? (kept ? before!.width : undefined)
+    if (width === undefined) continue
+    // Named by its as name, else by its text: a kept column's name; a time(w) key's, time(1h), which no name can be
+    // written as (`time(1h)` is a field of that name), and a later stage's time(1h) value names (eval u = time(1h)).
+    const column = name ? columnName(name.text) : bucket === undefined ? columnName(part[0].text) : bucketColumn(bucket)
+    return { width, names: new Set([column]) }
+  }
+  return undefined
+}
+
+/**
+ * The names that are the time column after a stage that isn't stats: a field of its own takes a name, unless it is the
+ * time column again (eval u = t, fields t as u), as the server's Define binds it.
+ */
+function renameTime(stage: string, tokens: Token[], names: Set<string>) {
+  for (const { tokens: written, name } of stageParts(stage, tokens)) {
+    const [field, equals, ...value] = written
+    const defined = stage === 'eval' ? (field?.type === 'name' && equals?.text === '=' ? { name: field, value } : undefined) : stage === 'fields' && name ? { name, value: written } : undefined
+    if (defined) {
+      if (namesOne(defined.value, names)) names.add(columnName(defined.name.text))
+      else names.delete(columnName(defined.name.text))
+    }
+  }
+  // parse's names are fields of their own.
+  if (stage === 'parse') for (const [label] of stageFields(stage, tokens)) names.delete(columnName(label))
+}
+
+const units: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 }
+
+/** The width in seconds of a time(w) key's tokens (a whole number and a unit, 1s to 366d, as the server's lexer reads it). */
+function bucketWidth(part: Token[]): number | undefined {
+  const [time, open, width, close] = part
+  if (part.length !== 4 || time.type !== 'name' || time.text.toLowerCase() !== 'time' || open.text !== '(' || close.text !== ')') return undefined
+  const match = width.type === 'number' ? /^(\d+)([smhd])$/.exec(width.text) : null
+  const seconds = match ? Number(match[1]) * units[match[2]] : 0
+  return seconds >= 1 && seconds <= 366 * 86400 ? seconds : undefined
+}
+
+/** A bucket width as the server writes it: in the largest of d, h, m and s it is a whole number of. */
+function formatWidth(seconds: number): string {
+  const [unit, size] = Object.entries(units).reverse().find(([, size]) => seconds % size === 0)!
+  return `${seconds / size}${unit}`
+}
+
+/** The widths a later stats's time(w) can be offered at: the width before, then the next round one that is a whole number of it. */
+function laterBuckets(width: number): number[] {
+  const next = [1, 60, 3600, 86400, 7 * 86400].find((w) => w > width && w % width === 0)
+  return next === undefined ? [width] : [width, next]
+}
+
 /** A stage's keyword, lower case ('' for anything else: a quoted name is never one). */
 const stageName = (token: Token | undefined) => (token?.type === 'name' && stageNames.has(token.text.toLowerCase()) ? token.text.toLowerCase() : '')
 
@@ -843,8 +934,8 @@ function stageParts(stage: string, tokens: Token[]): StagePart[] {
   tokens.forEach((t, i) => {
     const part = parts.at(-1)!
     const word = t.type === 'name' ? t.text.toLowerCase() : ''
-    // A contextual word after a value (not as the name after as).
-    const afterValue = i > 0 && isOperand(tokens[i - 1].type) && !(part.as && part.name === undefined)
+    // A contextual word after a value of its part (not as the name after as, nor a field called as right after by or a comma).
+    const afterValue = i > 0 && isOperand(tokens[i - 1].type) && !(part.as && part.name === undefined) && (part.tokens.length > 0 || part.as)
     const close = t.type === 'close' && depth > 0
     if (depth > 0 || t.type === 'open') {
       depth += t.type === 'open' ? 1 : close ? -1 : 0
@@ -885,8 +976,12 @@ function stageFields(stage: string, tokens: Token[]): [label: string, detail: st
       return stageParts(stage, tokens).flatMap(({ tokens: written, name, keys }) => {
         // A key in parentheses is named without them: by (Http.Status) gives Http.Status.
         const part = keys ? unwrapped(written) : written
+        // A time(w) key is named with its width as the server writes it (time(60m) is time(1h)).
+        const bucket = keys && !name ? bucketWidth(part) : undefined
         return name
           ? [[name.text, 'column']]
+          : bucket !== undefined
+            ? [[`time(${formatWidth(bucket)})`, 'column'] as [string, string]]
           : part.length > 0 && (!keys || isNamedKey(part))
             ? [[joined(part), 'column'] as [string, string]]
             : []
