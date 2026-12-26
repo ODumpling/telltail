@@ -394,6 +394,7 @@ internal sealed partial class TenantSupervisor(
             catch
             {
                 TenantStorage.ReleaseFiles(stores);
+                redisUsers.Forget(slot.Tenant);
                 throw;
             }
 

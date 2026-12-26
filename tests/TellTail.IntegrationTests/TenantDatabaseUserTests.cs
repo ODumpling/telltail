@@ -83,6 +83,24 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
         Assert.StartsWith("NOPERM", elsewhere.Message, StringComparison.Ordinal);
         Assert.Contains(name, await RedisUsersAsync());
 
+        // A start that fails after its Redis user is made leaves it to the other nodes: this one doesn't make it again.
+        var redisUsers = node.Services.GetRequiredService<TenantRedisUsers>();
+        Assert.True(redisUsers.Sweeps(acme.Tenant.Id));
+        Assert.Equal(HttpStatusCode.OK, (await root.PostAsJsonAsync("/api/tenants/acme/disable", new { }, Ct)).StatusCode);
+        Assert.False(redisUsers.Sweeps(acme.Tenant.Id));
+        var apps = node.Services.GetRequiredService<TenantApps>();
+        apps.ConfigureServices = (_, slug) =>
+        {
+            if (slug == "acme")
+            {
+                throw new InvalidOperationException("acme can't start");
+            }
+        };
+        Assert.Equal("failed", (await (await root.PostAsync("/api/tenants/acme/enable", null, Ct)).JsonAsync()).GetProperty("status").GetString());
+        Assert.False(redisUsers.Sweeps(acme.Tenant.Id));
+        Assert.True(redisUsers.Sweeps(globex.Tenant.Id));
+        apps.ConfigureServices = null;
+
         // Deleted with its users.
         Assert.Equal(HttpStatusCode.OK, (await root.PostAsJsonAsync("/api/tenants/acme/disable", new { }, Ct)).StatusCode);
         clock.Advance(TenantSupervisor.StoppedAfter);

@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using StackExchange.Redis;
@@ -15,9 +14,11 @@ namespace TellTail.Server;
 /// dropped with the tenant.
 /// <para>
 /// Found out, not configured: a Redis that has no ACLs (older than 6.2, which has channel rules), has the command taken away
-/// (managed services) or doesn't let the server's user run it (<c>NOPERM</c>) is told apart from a failure, said once in the
-/// log, and tenants there sign in with the server's credentials as before. Anything else (Redis can't be reached, another
-/// error) is a failure: the tenant doesn't start, and is tried again, as when its database users can't be made.
+/// (managed services) or doesn't let the server's user run it (<c>NOPERM</c>), and one reached through Sentinel, are told apart
+/// from a failure, said once in the log, and tenants there sign in with the server's credentials as before. Another error is
+/// a failure: the tenant doesn't start, and is tried again, as when its database users can't be made. A Redis that can't be
+/// reached isn't one: live tail between nodes is down anyway, so the tenant starts as its own user, made (or, should Redis
+/// turn out not to have users, said in the log) once Redis answers.
 /// </para>
 /// </summary>
 internal sealed partial class TenantRedisUsers(
@@ -31,13 +32,16 @@ internal sealed partial class TenantRedisUsers(
     private const int Unsupported = 2;
 
     // What a tenant's user may run: publish and subscribe, and what the client sends as it connects (its name and library,
-    // which it asks for its id with, a ping, and the server's role, by which it finds the primary among several nodes). The
-    // channel rules keep that to the tenant's channel: no keys, no other channel, no pattern but the channel itself.
+    // which it asks for its id with, a ping, the server's role, by which it finds the primary among several nodes, and a Redis
+    // Cluster's slots). The channel rules keep that to the tenant's channel: no keys, no other channel, no pattern but the
+    // channel itself.
     private static readonly string[] Commands =
     [
         "+subscribe", "+unsubscribe", "+publish", "+ping", "+echo", "+hello", "+role", "+client|setname", "+client|setinfo", "+client|id",
+        "+cluster|nodes", "+cluster|slots",
     ];
 
+    // The tenants running on this node as their own users: what the sweep makes again. No passwords.
     private readonly ConcurrentDictionary<Guid, RedisUser> _running = new();
 
     // Sweeps and drops one at a time: a sweep never makes again what a drop just took away.
@@ -49,47 +53,40 @@ internal sealed partial class TenantRedisUsers(
 
     private ClusterOptions? Cluster => services.GetService<ClusterOptions>();
 
+    /// <summary>Tests: whether the tenant's user is swept on this node.</summary>
+    internal bool Sweeps(Guid tenant) => _running.ContainsKey(tenant);
+
     /// <summary>
     /// Makes the tenant's Redis user, or brings it to how it must be, on every Redis node the server reaches; done before each
     /// start. Returns the connection string the tenant's container signs in with, or null for the server's: outside scaled
-    /// mode, with <c>Tenants:DatabaseUsers</c> off, or where Redis doesn't support it.
+    /// mode, with <c>Tenants:DatabaseUsers</c> (or its <c>Redis</c>) off, or where Redis doesn't support it.
     /// </summary>
-    /// <exception cref="TenantStorageException">Redis can't be reached, or refused for another reason.</exception>
+    /// <exception cref="TenantStorageException">Redis refused for another reason.</exception>
     public async Task<string?> EnsureAsync(Tenant tenant, CancellationToken cancellationToken)
     {
-        if (!storage.DatabaseUsers || Redis is not { } redis || Cluster is not { } cluster || Volatile.Read(ref _state) == Unsupported)
+        if (!storage.RedisUsers || Redis is not { } redis || Cluster is not { } cluster || Volatile.Read(ref _state) == Unsupported)
         {
             return null;
         }
 
-        var user = UserOf(tenant, cluster);
-        var servers = Servers(redis);
-        if (servers.Count == 0)
+        // The tenant's client would sign in to the Sentinels too, where its user isn't made (they keep users of their own).
+        if (!string.IsNullOrEmpty(ConfigurationOptions.Parse(cluster.Redis!).ServiceName))
         {
-            // Known to work: the tenant starts as its own user, and the sweep makes it once Redis is back.
-            if (Volatile.Read(ref _state) == Supported)
-            {
-                _running[tenant.Id] = user;
-                return ConnectionString(cluster, user);
-            }
-
-            throw new TenantStorageException(
-                $"Redis (Cluster:Redis) can't be reached to make the tenant's own Redis user {user.Name} (Tenants:DatabaseUsers:Enabled). The tenant starts once it can be.");
+            MarkUnsupported("Sentinel", null, "Cluster:Redis goes through Sentinel, where tenants' users aren't made");
+            return null;
         }
 
-        foreach (var server in servers)
+        var user = UserOf(tenant, cluster);
+        var made = false;
+        foreach (var server in Servers(redis, connected: true))
         {
             try
             {
                 await SetAsync(server, user).WaitAsync(cancellationToken);
+                made = true;
             }
-            catch (Exception ex) when (NotSupported(ex) is { } reason)
+            catch (Exception ex) when (NotSupported(ex) is { } reason && MarkUnsupported(Name(server), ex, reason))
             {
-                if (Interlocked.Exchange(ref _state, Unsupported) != Unsupported)
-                {
-                    LogUnsupported(ex, server.EndPoint.ToString() ?? "", reason);
-                }
-
                 return null;
             }
             catch (Exception ex) when (ex is RedisException or TimeoutException)
@@ -100,17 +97,23 @@ internal sealed partial class TenantRedisUsers(
             }
         }
 
-        Interlocked.CompareExchange(ref _state, Supported, Unknown);
+        if (made)
+        {
+            Interlocked.CompareExchange(ref _state, Supported, Unknown);
+        }
+
+        // With no Redis node reached, it is made by the sweep once one is.
         _running[tenant.Id] = user;
-        return ConnectionString(cluster, user);
+        return ConnectionString(cluster, user, storage.RedisPasswordOf(tenant));
     }
 
-    /// <summary>The tenant stopped on this node: its user isn't swept here any more (it stays, for the other nodes).</summary>
+    /// <summary>The tenant stopped on this node, or didn't start: its user isn't swept here any more (it stays, for the other nodes).</summary>
     public void Forget(Tenant tenant) => _running.TryRemove(tenant.Id, out _);
 
     /// <summary>
     /// Drops the tenant's Redis user, whatever the setting is now, from every Redis node the server reaches. Best effort: a
-    /// node that can't be reached is skipped (a Redis that restarted has lost it anyway), and nothing is done where Redis has no ACLs.
+    /// node that can't be reached is said in the log (a Redis that restarted has lost it anyway), and nothing is done where
+    /// Redis has no ACLs.
     /// </summary>
     public async Task DropAsync(Tenant tenant, CancellationToken cancellationToken)
     {
@@ -123,19 +126,29 @@ internal sealed partial class TenantRedisUsers(
         await _gate.WaitAsync(cancellationToken);
         try
         {
-            foreach (var server in Servers(redis))
+            foreach (var server in Servers(redis, connected: false))
             {
+                if (!server.IsConnected)
+                {
+                    if (Volatile.Read(ref _state) != Unsupported)
+                    {
+                        LogDropFailed(null, tenant.DatabaseName, Name(server));
+                    }
+
+                    continue;
+                }
+
                 try
                 {
                     await server.ExecuteAsync("ACL", "DELUSER", tenant.DatabaseName).WaitAsync(cancellationToken);
                 }
                 catch (Exception ex) when (NotSupported(ex) is not null)
                 {
-                    return;
+                    // No users there: none to drop.
                 }
                 catch (Exception ex) when (ex is RedisException or TimeoutException)
                 {
-                    LogDropFailed(ex, tenant.DatabaseName, server.EndPoint.ToString() ?? "");
+                    LogDropFailed(ex, tenant.DatabaseName, Name(server));
                 }
             }
         }
@@ -160,10 +173,13 @@ internal sealed partial class TenantRedisUsers(
         }
     }
 
-    /// <summary>Makes the running tenants' users on every Redis node that lacks them: one that restarted, a new one, a replica that was down.</summary>
+    /// <summary>
+    /// Makes the running tenants' users on every Redis node that lacks them: one that restarted, a new one, a replica that was
+    /// down, or all of them for tenants started while Redis couldn't be reached.
+    /// </summary>
     internal async Task SweepAsync(CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _state) != Supported || _running.IsEmpty || Redis is not { } redis)
+        if (Volatile.Read(ref _state) == Unsupported || _running.IsEmpty || Redis is not { } redis)
         {
             return;
         }
@@ -171,7 +187,7 @@ internal sealed partial class TenantRedisUsers(
         await _gate.WaitAsync(cancellationToken);
         try
         {
-            foreach (var server in Servers(redis))
+            foreach (var server in Servers(redis, connected: true))
             {
                 try
                 {
@@ -179,12 +195,17 @@ internal sealed partial class TenantRedisUsers(
                     foreach (var user in _running.Values.Where(u => !users.Contains(u.Name)))
                     {
                         await SetAsync(server, user).WaitAsync(cancellationToken);
-                        LogMadeAgain(user.Name, server.EndPoint.ToString() ?? "");
+                        Interlocked.CompareExchange(ref _state, Supported, Unknown);
+                        LogMadeAgain(user.Name, Name(server));
                     }
+                }
+                catch (Exception ex) when (NotSupported(ex) is { } reason && MarkUnsupported(Name(server), ex, reason))
+                {
+                    return;
                 }
                 catch (Exception ex) when (ex is RedisException or TimeoutException)
                 {
-                    LogSweepFailed(ex, server.EndPoint.ToString() ?? "");
+                    LogSweepFailed(ex, Name(server));
                 }
             }
         }
@@ -194,9 +215,34 @@ internal sealed partial class TenantRedisUsers(
         }
     }
 
-    /// <summary>The Redis nodes the server's connection reaches now; not Sentinels, which only say where the others are.</summary>
-    private static List<IServer> Servers(IConnectionMultiplexer redis) =>
-        redis.GetServers().Where(s => s.IsConnected && s.ServerType != ServerType.Sentinel).ToList();
+    /// <summary>
+    /// Takes Redis for one without tenants' users, unless users were made on it already (a node answering otherwise then is a
+    /// failure on that node). Said once; tenants started meanwhile as their own users (Redis couldn't be reached) are named,
+    /// as they can't sign in until they start again.
+    /// </summary>
+    /// <returns>Whether Redis is taken for one without users.</returns>
+    private bool MarkUnsupported(string endPoint, Exception? exception, string reason)
+    {
+        var was = Interlocked.CompareExchange(ref _state, Unsupported, Unknown);
+        if (was == Unknown)
+        {
+            LogUnsupported(exception, endPoint, reason);
+            var stranded = _running.Values.Select(u => u.Name).Order(StringComparer.Ordinal).ToList();
+            _running.Clear();
+            if (stranded.Count > 0)
+            {
+                LogStranded(string.Join(", ", stranded));
+            }
+        }
+
+        return was != Supported;
+    }
+
+    /// <summary>The Redis nodes the server's connection knows (with <paramref name="connected"/>, those it reaches now); not Sentinels.</summary>
+    private static List<IServer> Servers(IConnectionMultiplexer redis, bool connected) =>
+        redis.GetServers().Where(s => (s.IsConnected || !connected) && s.ServerType != ServerType.Sentinel).ToList();
+
+    private static string Name(IServer server) => server.EndPoint.ToString() ?? "";
 
     /// <summary>
     /// One command, the whole user: <c>reset</c> first, so whatever was set by hand goes. The password goes as its SHA-256
@@ -219,31 +265,27 @@ internal sealed partial class TenantRedisUsers(
         _ => null,
     };
 
-    /// <summary>The tenant's user: named as its databases, its password derived as theirs are, with its channel only.</summary>
-    private RedisUser UserOf(Tenant tenant, ClusterOptions cluster)
-    {
-        var password = storage.RedisPasswordOf(tenant);
-        return new(tenant.DatabaseName, password, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(password))), cluster.TenantChannel(tenant.Id));
-    }
+    /// <summary>The tenant's user: named as its databases, its password derived as theirs are (kept as its hash), with its channel only.</summary>
+    private RedisUser UserOf(Tenant tenant, ClusterOptions cluster) => new(
+        tenant.DatabaseName,
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(storage.RedisPasswordOf(tenant)))),
+        cluster.TenantChannel(tenant.Id));
 
     /// <summary>
     /// <c>Cluster:Redis</c> as the tenant's user. Without the client's tie-breaker key and configuration channel, which it
     /// may not reach: it doesn't announce changes of primaries.
     /// </summary>
-    private static string ConnectionString(ClusterOptions cluster, RedisUser user)
+    private static string ConnectionString(ClusterOptions cluster, RedisUser user, string password)
     {
         var options = ConfigurationOptions.Parse(cluster.Redis!);
         options.User = user.Name;
-        options.Password = user.Password;
+        options.Password = password;
         options.TieBreaker = "";
         options.ConfigurationChannel = "";
         return options.ToString(includePassword: true);
     }
 
-    private sealed record RedisUser(string Name, string Password, string PasswordHash, string Channel)
-    {
-        public override string ToString() => Name;
-    }
+    private sealed record RedisUser(string Name, string PasswordHash, string Channel);
 
     public override void Dispose()
     {
@@ -253,13 +295,18 @@ internal sealed partial class TenantRedisUsers(
 
     [LoggerMessage(LogLevel.Warning,
         "Tenants' own Redis users (Tenants:DatabaseUsers) can't be made on {EndPoint}: {Reason}. Tenants' live tail between nodes signs in with the server's credentials (Cluster:Redis). "
-        + "They need Redis 6.2 or later, and the server's Redis user allowed ACL SETUSER, DELUSER and USERS")]
-    private partial void LogUnsupported(Exception exception, string endPoint, string reason);
+        + "They need Redis 6.2 or later, not through Sentinel, and the server's Redis user allowed ACL SETUSER, DELUSER and USERS; or set Tenants:DatabaseUsers:Redis to false")]
+    private partial void LogUnsupported(Exception? exception, string endPoint, string reason);
 
-    [LoggerMessage(LogLevel.Warning, "The Redis user {User} of a deleted tenant couldn't be dropped on {EndPoint}: drop it there with ACL DELUSER")]
-    private partial void LogDropFailed(Exception exception, string user, string endPoint);
+    [LoggerMessage(LogLevel.Warning,
+        "Tenants started while Redis couldn't be reached sign in to it as their own users, which it doesn't have: their live tail between nodes is off until they start again "
+        + "(restart this node, or disable and enable them): {Users}")]
+    private partial void LogStranded(string users);
 
-    [LoggerMessage(LogLevel.Information, "Made the tenant's Redis user {User} again on {EndPoint}, which didn't have it")]
+    [LoggerMessage(LogLevel.Warning, "The Redis user {User} of a deleted tenant may be left on {EndPoint}, which couldn't be reached or refused: drop it there with ACL DELUSER")]
+    private partial void LogDropFailed(Exception? exception, string user, string endPoint);
+
+    [LoggerMessage(LogLevel.Information, "Made the tenant's Redis user {User} on {EndPoint}, which didn't have it")]
     private partial void LogMadeAgain(string user, string endPoint);
 
     [LoggerMessage(LogLevel.Warning, "Couldn't check tenants' Redis users on {EndPoint}")]

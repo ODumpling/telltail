@@ -97,6 +97,9 @@ internal sealed partial class TenantStorage
     /// <summary>Whether tenants open their databases as their own users (<see cref="TenantDatabaseUserOptions.Enabled"/>).</summary>
     public bool DatabaseUsers => _users.Enabled;
 
+    /// <summary>Whether tenants sign in to Redis as their own users too, where it has them (<see cref="TenantDatabaseUserOptions.Redis"/>).</summary>
+    public bool RedisUsers => _users.Enabled && _users.Redis;
+
     /// <summary>The default tenant's Postgres database, which the registry is in too; null with SQLite.</summary>
     public string? Postgres => _postgres;
 
