@@ -31,13 +31,13 @@ internal sealed partial class TenantRedisUsers(
     private const int Supported = 1;
     private const int Unsupported = 2;
 
-    // What a tenant's user may run: publish and subscribe, and what the client sends as it connects (its name and library,
-    // which it asks for its id with, a ping, the server's role, by which it finds the primary among several nodes, and a Redis
-    // Cluster's slots). The channel rules keep that to the tenant's channel: no keys, no other channel, no pattern but the
-    // channel itself.
+    // What a tenant's user may run: publish and subscribe, and what the client sends as it connects (its name, its id, a ping,
+    // the server's role, by which it finds the primary among several nodes, and a Redis Cluster's slots). The channel rules
+    // keep that to the tenant's channel: no keys, no other channel, no pattern but the channel itself. Nothing a Redis from
+    // 6.2 on doesn't know: it refuses the whole rule then.
     private static readonly string[] Commands =
     [
-        "+subscribe", "+unsubscribe", "+publish", "+ping", "+echo", "+hello", "+role", "+client|setname", "+client|setinfo", "+client|id",
+        "+subscribe", "+unsubscribe", "+publish", "+ping", "+echo", "+hello", "+role", "+client|setname", "+client|id",
         "+cluster|nodes", "+cluster|slots",
     ];
 
@@ -85,6 +85,11 @@ internal sealed partial class TenantRedisUsers(
                 await SetAsync(server, user).WaitAsync(cancellationToken);
                 made = true;
             }
+            catch (Exception ex) when (ex is RedisConnectionException or TimeoutException)
+            {
+                // Lost since it was listed: as for one that wasn't reached, the sweep makes it there.
+                LogSkipped(ex, user.Name, Name(server));
+            }
             catch (Exception ex) when (NotSupported(ex) is { } reason && MarkUnsupported(Name(server), ex, reason))
             {
                 return null;
@@ -104,7 +109,15 @@ internal sealed partial class TenantRedisUsers(
 
         // With no Redis node reached, it is made by the sweep once one is.
         _running[tenant.Id] = user;
-        return ConnectionString(cluster, user, storage.RedisPasswordOf(tenant));
+
+        // Found meanwhile (by the sweep, or another start) to have no users: those running already were named, and this one isn't one.
+        if (Volatile.Read(ref _state) == Unsupported)
+        {
+            _running.TryRemove(tenant.Id, out _);
+            return null;
+        }
+
+        return ConnectionString(cluster.Redis!, user.Name, storage.RedisPasswordOf(tenant));
     }
 
     /// <summary>The tenant stopped on this node, or didn't start: its user isn't swept here any more (it stays, for the other nodes).</summary>
@@ -272,17 +285,18 @@ internal sealed partial class TenantRedisUsers(
         cluster.TenantChannel(tenant.Id));
 
     /// <summary>
-    /// <c>Cluster:Redis</c> as the tenant's user. Without the client's tie-breaker key and configuration channel, which it
-    /// may not reach: it doesn't announce changes of primaries.
+    /// <c>Cluster:Redis</c> as the tenant's user, without what of the client's it may not run, so it doesn't fill Redis's ACL log
+    /// with refusals: its tie-breaker key and configuration channel (it doesn't announce changes of primaries), its library
+    /// (<c>CLIENT SETINFO</c>, which Redis 7.0 doesn't have, so it can't be granted there) and <c>CONFIG</c>. Not <c>INFO</c>:
+    /// the client tells the primary from replicas only when it may ask it (refused, it goes by <c>HELLO</c> and <c>ROLE</c>), so
+    /// that refusal is in the log, once for each user. Appended as text: the client's own string leaves empty values out.
     /// </summary>
-    private static string ConnectionString(ClusterOptions cluster, RedisUser user, string password)
+    internal static string ConnectionString(string redis, string user, string password)
     {
-        var options = ConfigurationOptions.Parse(cluster.Redis!);
-        options.User = user.Name;
+        var options = ConfigurationOptions.Parse(redis);
+        options.User = user;
         options.Password = password;
-        options.TieBreaker = "";
-        options.ConfigurationChannel = "";
-        return options.ToString(includePassword: true);
+        return options.ToString(includePassword: true) + ",tiebreaker=,configChannel=,setlib=false,$CONFIG=";
     }
 
     private sealed record RedisUser(string Name, string PasswordHash, string Channel);
@@ -305,6 +319,9 @@ internal sealed partial class TenantRedisUsers(
 
     [LoggerMessage(LogLevel.Warning, "The Redis user {User} of a deleted tenant may be left on {EndPoint}, which couldn't be reached or refused: drop it there with ACL DELUSER")]
     private partial void LogDropFailed(Exception? exception, string user, string endPoint);
+
+    [LoggerMessage(LogLevel.Warning, "The tenant's Redis user {User} couldn't be made on {EndPoint}, which was lost meanwhile: it is made there once it answers")]
+    private partial void LogSkipped(Exception exception, string user, string endPoint);
 
     [LoggerMessage(LogLevel.Information, "Made the tenant's Redis user {User} on {EndPoint}, which didn't have it")]
     private partial void LogMadeAgain(string user, string endPoint);

@@ -23,6 +23,8 @@ public sealed class RedisAclFixture : IAsyncLifetime
     private IContainer? _replica;
     private IContainer? _withoutAcl;
     private IContainer? _old;
+    private IContainer? _v62;
+    private IContainer? _v70;
 
     public async ValueTask InitializeAsync()
     {
@@ -34,7 +36,9 @@ public sealed class RedisAclFixture : IAsyncLifetime
             _replica = Redis("redis:7-alpine", "--replicaof", "primary", Port.ToString(System.Globalization.CultureInfo.InvariantCulture)).WithNetwork(_network).Build();
             _withoutAcl = Redis("redis:7-alpine", "--rename-command", "ACL", "").Build();
             _old = Redis("redis:6.0-alpine").Build();
-            await Task.WhenAll(_primary.StartAsync(), _replica.StartAsync(), _withoutAcl.StartAsync(), _old.StartAsync());
+            _v62 = Redis("redis:6.2-alpine").Build();
+            _v70 = Redis("redis:7.0-alpine").Build();
+            await Task.WhenAll(_primary.StartAsync(), _replica.StartAsync(), _withoutAcl.StartAsync(), _old.StartAsync(), _v62.StartAsync(), _v70.StartAsync());
         }
         catch (DockerUnavailableException)
         {
@@ -73,6 +77,14 @@ public sealed class RedisAclFixture : IAsyncLifetime
 
     public string Old => Endpoint(_old);
 
+    /// <summary>A Redis of the version given: 6.2, 7.0 (without CLIENT SETINFO), or the newest.</summary>
+    public string Version(string version) => version switch
+    {
+        "6.2" => Endpoint(_v62),
+        "7.0" => Endpoint(_v70),
+        _ => Endpoint(_primary),
+    };
+
     private static string Endpoint(IContainer? container)
     {
         if (container is null)
@@ -85,7 +97,7 @@ public sealed class RedisAclFixture : IAsyncLifetime
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var container in new[] { _primary, _replica, _withoutAcl, _old })
+        foreach (var container in new[] { _primary, _replica, _withoutAcl, _old, _v62, _v70 })
         {
             if (container is not null)
             {
@@ -137,7 +149,9 @@ public sealed class TenantRedisUserTests(RedisAclFixture redis) : IClassFixture<
         await AssertRefusedAsync(() => subscriber.PublishAsync(others, "hello"));
         await AssertRefusedAsync(() => subscriber.SubscribeAsync(RedisChannel.Pattern("telltail:*")));
         // A client that sends admin commands too: Redis is what refuses them.
-        await using var admin = await ConnectionMultiplexer.ConnectAsync(connection + ",allowAdmin=true");
+        var unmapped = ConfigurationOptions.Parse(connection + ",allowAdmin=true");
+        unmapped.CommandMap = CommandMap.Default;
+        await using var admin = await ConnectionMultiplexer.ConnectAsync(unmapped);
         var database = admin.GetDatabase();
         await AssertRefusedAsync(() => database.StringSetAsync("key", "value"));
         await AssertRefusedAsync(() => database.StringGetAsync("key"));
@@ -291,6 +305,66 @@ public sealed class TenantRedisUserTests(RedisAclFixture redis) : IClassFixture<
             Assert.False(server.Users.Sweeps(acme.Id));
             Assert.Null(await server.Users.EnsureAsync(acme, Ct));
         }
+    }
+
+    [Theory]
+    [InlineData("6.2")]
+    [InlineData("7.0")]
+    [InlineData("newest")]
+    public async Task A_tenants_user_works_from_Redis_6_2_on_and_its_client_runs_nothing_it_may_not(string version)
+    {
+        var endpoint = redis.Version(version);
+        await using var server = await RedisProcess.ConnectAsync(endpoint);
+        var acme = NewTenant("acme");
+        var connection = await server.Users.EnsureAsync(acme, Ct);
+        Assert.NotNull(connection);
+        await AdminAsync(endpoint, "ACL", "LOG", "RESET");
+
+        await using (var tenant = await ConnectionMultiplexer.ConnectAsync(connection))
+        {
+            var own = RedisChannel.Literal(server.Cluster.TenantChannel(acme.Id));
+            var subscriber = tenant.GetSubscriber();
+            var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await subscriber.SubscribeAsync(own, (_, message) => received.TrySetResult(message!));
+            Assert.Equal(1, await subscriber.PublishAsync(own, "hello"));
+            Assert.Equal("hello", await received.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        }
+
+        // Redis logs every refusal: of the tenant's own client, only INFO, which it asks to tell primaries from replicas (refused,
+        // it goes by HELLO and ROLE), so the log shows what a tenant did that it may not.
+        var refused = ((RedisResult[])(await AdminAsync(endpoint, "ACL", "LOG"))!)
+            .Select(e => ((RedisResult[])e!).Select(x => x.ToString()).ToList())
+            .Select(e => e[e.IndexOf("object") + 1])
+            .ToList();
+        Assert.All(refused, o => Assert.Equal("info", o));
+    }
+
+    [Fact]
+    public async Task Once_users_were_made_a_node_that_refuses_them_fails_the_start()
+    {
+        var name = "limited_" + Guid.NewGuid().ToString("N")[..8];
+        await AdminAsync(redis.Primary, "ACL", "SETUSER", name, "on", ">limited", "~*", "&*", "+@all");
+        await using var server = await RedisProcess.ConnectAsync($"{redis.Primary},user={name},password=limited");
+        Assert.NotNull(await server.Users.EnsureAsync(NewTenant("acme"), Ct));
+
+        // Its right taken away now: not taken for a Redis without users, but a failure, as on any other error.
+        await AdminAsync(redis.Primary, "ACL", "SETUSER", name, "-acl");
+        var ex = await Assert.ThrowsAsync<TenantStorageException>(() => server.Users.EnsureAsync(NewTenant("globex"), Ct));
+        Assert.Contains("NOPERM", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(server.Log.Messages, m => m.Level == LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task Deleting_names_the_Redis_nodes_it_couldnt_reach()
+    {
+        await using var server = await RedisProcess.ConnectAsync($"{redis.Primary},127.0.0.1:1,connectTimeout=500");
+        var acme = NewTenant("acme");
+        Assert.NotNull(await server.Users.EnsureAsync(acme, Ct));
+        await server.Users.DropAsync(acme, Ct);
+        Assert.DoesNotContain(acme.DatabaseName, await AclUsersAsync(redis.Primary));
+        var warning = Assert.Single(server.Log.Messages, m => m.Level == LogLevel.Warning).Text;
+        Assert.Contains("127.0.0.1:1", warning, StringComparison.Ordinal);
+        Assert.Contains(acme.DatabaseName, warning, StringComparison.Ordinal);
     }
 
     [Fact]
