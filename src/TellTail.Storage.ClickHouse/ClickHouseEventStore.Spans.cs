@@ -40,7 +40,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// <summary>
     /// Tests: the query memory past which a trace search's candidate ids spill to disk (<see cref="ExternalSetSetting"/>,
     /// from ClickHouse 26.10; 0 sends none) in place of <see cref="ExternalSetThreshold"/> of their cap, so a few thousand
-    /// candidates spill uncapped.
+    /// candidates spill (uncapped with <see cref="CandidateSetBytes"/> at 0).
     /// </summary>
     internal long? ExternalSetBytes { get; set; }
 
