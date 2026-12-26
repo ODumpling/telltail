@@ -131,7 +131,7 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         var appCode = await setUp.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code = "123456" }, Ct);
         Assert.Equal(HttpStatusCode.Unauthorized, appCode.StatusCode);
         Assert.Contains("recovery codes", (await appCode.JsonAsync()).GetProperty("detail").GetString(), StringComparison.Ordinal);
-        Assert.Equal(0, (await registry.FindSuperAdminAsync(moved.Id, Ct))!.FailedSignIns);
+        Assert.Equal(0, (await registry.FindSuperAdminAsync(moved.Id, Ct))!.FailedCodes);
         var kept = await setUp.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code = "kept-kept-kept-kept" }, Ct);
         Assert.Equal(HttpStatusCode.OK, kept.StatusCode);
         Assert.True((await kept.JsonAsync()).GetProperty("twoFactorSetupRequired").GetBoolean());

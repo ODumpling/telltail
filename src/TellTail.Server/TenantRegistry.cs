@@ -378,7 +378,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await db.SuperAdmins.Where(a => a.Id == id && a.ExternalSubject == null).ExecuteUpdateAsync(
             s => s.SetProperty(a => a.PasswordHash, hash).SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null)
-                .SetProperty(a => a.TwoFactorLockouts, 0),
+                .SetProperty(a => a.FailedCodes, 0).SetProperty(a => a.TwoFactorLockouts, 0),
             cancellationToken) != 1)
         {
             return (null, await db.SuperAdmins.AnyAsync(a => a.Id == id, cancellationToken), false);
@@ -443,38 +443,29 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
         if (valid)
         {
-            // With two-factor sign-in (or one to set up again with a recovery code), the count goes on until the code is
-            // right too: else a known password would let anyone try codes without end, a few at a time.
-            if (!ConsoleTwoFactor.AsksForCode(admin!))
-            {
-                await ResetFailedSignInsAsync(admin!.Id, cancellationToken);
-            }
-
+            // Ends the count of wrong passwords; of wrong codes (counted apart) only a right code does: else a known password
+            // would let anyone try codes without end, a few at a time.
+            await (ConsoleTwoFactor.AsksForCode(admin!) ? ResetFailedPasswordsAsync(admin!.Id, cancellationToken) : ResetFailedSignInsAsync(admin!.Id, cancellationToken));
             return (SuperAdminSignIn.Succeeded, admin);
         }
 
-        await CountFailedSignInAsync(admin!, cancellationToken);
+        await CountFailedSignInAsync(admin!.Id, cancellationToken);
         return (SuperAdminSignIn.Failed, admin);
     }
 
     /// <summary>
-    /// Counts a wrong password of a super-admin; enough in a row (wrong codes too) lock them out for <see cref="LockoutTime"/>.
-    /// For one who gives a code after the password, the lockout is a code lockout (<see cref="CodeLockoutTime"/>), one more
-    /// in their run: a wrong password on purpose, after wrong codes, doesn't start the run again.
+    /// Counts a wrong password of a super-admin; enough in a row lock them out for <see cref="LockoutTime"/>, always as long:
+    /// anyone who knows the name can make them. Wrong codes are counted apart (<see cref="AdmitCodeAsync"/>).
     /// </summary>
-    private async Task CountFailedSignInAsync(SuperAdmin admin, CancellationToken cancellationToken)
+    private async Task CountFailedSignInAsync(int id, CancellationToken cancellationToken)
     {
-        var codes = ConsoleTwoFactor.AsksForCode(admin);
-        DateTimeOffset? until = time.GetUtcNow() + (codes ? CodeLockoutTime(admin.TwoFactorLockouts) : LockoutTime);
-        var run = codes ? 1 : 0;
-
         // Counted in the database: attempts at once on several nodes all count.
         await using var db = Open();
-        var rows = db.SuperAdmins.Where(a => a.Id == admin.Id);
+        var rows = db.SuperAdmins.Where(a => a.Id == id);
         await rows.ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, a => a.FailedSignIns + 1), cancellationToken);
-        await rows.Where(a => a.FailedSignIns >= MaxFailedSignIns).ExecuteUpdateAsync(
-            s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, until).SetProperty(a => a.TwoFactorLockouts, a => a.TwoFactorLockouts + run),
-            cancellationToken);
+        DateTimeOffset? until = time.GetUtcNow() + LockoutTime;
+        await rows.Where(a => a.FailedSignIns >= MaxFailedSignIns)
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, until), cancellationToken);
     }
 
     /// <summary>Longest a run of two-factor lockouts (<see cref="SuperAdmin.TwoFactorLockouts"/>) grows to.</summary>
@@ -488,10 +479,11 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         lockouts >= 16 ? MaxCodeLockoutTime : TimeSpan.FromTicks(Math.Min(LockoutTime.Ticks << lockouts, MaxCodeLockoutTime.Ticks));
 
     /// <summary>
-    /// Lets a two-factor code of a super-admin be checked, counting it as wrong until <see cref="ResetFailedSignInsAsync"/>
-    /// says it was right; false while they are locked out. Counted before it is checked, in one update: attempts at once,
-    /// on any node, all wait their turn, and the one that makes <see cref="MaxFailedSignIns"/> locks the account for the rest,
-    /// for <see cref="CodeLockoutTime"/> after the <paramref name="lockouts"/> before it (as read with the code).
+    /// Lets a two-factor code of a super-admin be checked, counting it as wrong (<see cref="SuperAdmin.FailedCodes"/>, apart
+    /// from wrong passwords) until <see cref="ResetFailedSignInsAsync"/> says it was right; false while they are locked out.
+    /// Counted before it is checked, in one update: attempts at once, on any node, all wait their turn, and the one that
+    /// makes <see cref="MaxFailedSignIns"/> locks the account for the rest, for <see cref="CodeLockoutTime"/> after the
+    /// <paramref name="lockouts"/> before it (as read with the code).
     /// </summary>
     public async Task<bool> AdmitCodeAsync(int id, int lockouts, CancellationToken cancellationToken)
     {
@@ -501,19 +493,27 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
         // Each SET reads the row as it was.
         return await db.SuperAdmins.Where(a => a.Id == id && (a.LockedUntil == null || a.LockedUntil <= now)).ExecuteUpdateAsync(
-            s => s.SetProperty(a => a.LockedUntil, a => a.FailedSignIns + 1 >= MaxFailedSignIns ? until : a.LockedUntil)
-                .SetProperty(a => a.TwoFactorLockouts, a => a.FailedSignIns + 1 >= MaxFailedSignIns ? a.TwoFactorLockouts + 1 : a.TwoFactorLockouts)
-                .SetProperty(a => a.FailedSignIns, a => a.FailedSignIns + 1 >= MaxFailedSignIns ? 0 : a.FailedSignIns + 1),
+            s => s.SetProperty(a => a.LockedUntil, a => a.FailedCodes + 1 >= MaxFailedSignIns ? until : a.LockedUntil)
+                .SetProperty(a => a.TwoFactorLockouts, a => a.FailedCodes + 1 >= MaxFailedSignIns ? a.TwoFactorLockouts + 1 : a.TwoFactorLockouts)
+                .SetProperty(a => a.FailedCodes, a => a.FailedCodes + 1 >= MaxFailedSignIns ? 0 : a.FailedCodes + 1),
             cancellationToken) == 1;
     }
 
-    /// <summary>Ends the count of wrong attempts, a lockout, and a run of them, after a sign-in got through.</summary>
+    /// <summary>Ends the counts of wrong passwords and codes, a lockout, and a run of them, after a sign-in got through.</summary>
     public async Task ResetFailedSignInsAsync(int id, CancellationToken cancellationToken)
     {
         await using var db = Open();
         await db.SuperAdmins.Where(a => a.Id == id).ExecuteUpdateAsync(
-            s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null).SetProperty(a => a.TwoFactorLockouts, 0),
+            s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.FailedCodes, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null)
+                .SetProperty(a => a.TwoFactorLockouts, 0),
             cancellationToken);
+    }
+
+    /// <summary>Ends the count of wrong passwords (not of codes) after a right one.</summary>
+    private async Task ResetFailedPasswordsAsync(int id, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        await db.SuperAdmins.Where(a => a.Id == id).ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0), cancellationToken);
     }
 
     public async Task<SuperAdmin?> FindSuperAdminAsync(int id, CancellationToken cancellationToken)
@@ -640,7 +640,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         if (await db.SuperAdmins.Where(a => a.Id == id && (a.TwoFactorSecret != null || (current == null && a.MustSetUpTwoFactor)) && (current == null || a.TwoFactorSecret == current)).ExecuteUpdateAsync(
             s => s.SetProperty(a => a.TwoFactorSecret, (string?)null).SetProperty(a => a.TwoFactorLastStep, 0).SetProperty(a => a.TwoFactorEnabledAt, (DateTimeOffset?)null)
                 .SetProperty(a => a.MustSetUpTwoFactor, false)
-                .SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null).SetProperty(a => a.TwoFactorLockouts, 0),
+                .SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null).SetProperty(a => a.FailedCodes, 0).SetProperty(a => a.TwoFactorLockouts, 0),
             cancellationToken) != 1)
         {
             return false;

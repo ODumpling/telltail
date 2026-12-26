@@ -37,8 +37,14 @@ public sealed class SuperAdmin
 
     public DateTimeOffset CreatedAt { get; set; }
 
-    /// <summary>Wrong passwords and two-factor codes since the last sign-in.</summary>
+    /// <summary>Wrong passwords since the last right one.</summary>
     public int FailedSignIns { get; set; }
+
+    /// <summary>
+    /// Wrong two-factor codes since the last right one: counted apart from wrong passwords, which anyone who knows the name
+    /// can make, so that only codes, given after the right password, make lockouts grow (<see cref="TwoFactorLockouts"/>).
+    /// </summary>
+    public int FailedCodes { get; set; }
 
     /// <summary>No sign-in until then, after too many wrong passwords or two-factor codes.</summary>
     public DateTimeOffset? LockedUntil { get; set; }
@@ -59,8 +65,9 @@ public sealed class SuperAdmin
     public long TwoFactorUses { get; set; }
 
     /// <summary>
-    /// Lockouts in a row that wrong two-factor codes caused: each lasts twice as long as the one before, up to a day, so a
-    /// stolen password can't try codes at a steady pace for months. A right code, a new password or a reset ends the run.
+    /// Lockouts in a row that wrong two-factor codes (<see cref="FailedCodes"/>) caused: each lasts twice as long as the one
+    /// before, up to a day, so a stolen password can't try codes at a steady pace for months. Wrong passwords don't add to
+    /// it. A right code, a new password or a reset ends the run.
     /// </summary>
     public int TwoFactorLockouts { get; set; }
 

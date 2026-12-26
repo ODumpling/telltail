@@ -125,27 +125,43 @@ public sealed class ConsoleTwoFactorTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task A_wrong_password_after_wrong_codes_goes_on_with_the_run_of_lockouts()
+    public async Task Wrong_passwords_neither_end_nor_grow_the_run_of_code_lockouts()
     {
         var root = await _server.SuperAdminAsync();
         await SetUpAsync(root);
         var registry = _server.Services.GetRequiredService<TenantRegistry>();
         var browser = _server.At(Tenancy.ConsoleHost);
+        var wrongPassword = new { userName = Tenancy.SuperAdmin, password = "not the password" };
         for (var run = 1; run <= 3; run++)
         {
+            // A wrong password among wrong codes doesn't end their count (nor lock, by itself): the fifth code does.
             for (var i = 1; i < TenantRegistry.MaxFailedSignIns; i++)
             {
                 Assert.Equal(HttpStatusCode.Unauthorized, (await CodeAsync(browser, await ChallengeAsync(browser), "000000")).StatusCode);
             }
 
-            // The fifth failure a wrong password: the lockout is still one of the run, and as long.
-            var wrong = await browser.PostAsJsonAsync("/api/console/session", new { userName = Tenancy.SuperAdmin, password = "not the password" }, Ct);
-            Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await browser.PostAsJsonAsync("/api/console/session", wrongPassword, Ct)).StatusCode);
+            Assert.False((await registry.FindSuperAdminAsync(1, Ct))!.LockedUntil > _clock.GetUtcNow());
+            Assert.Equal(HttpStatusCode.Unauthorized, (await CodeAsync(browser, await ChallengeAsync(browser), "000000")).StatusCode);
             var admin = (await registry.FindSuperAdminAsync(1, Ct))!;
             Assert.Equal(run, admin.TwoFactorLockouts);
             var lockout = TenantRegistry.CodeLockoutTime(run - 1);
             Assert.InRange(admin.LockedUntil!.Value, _clock.GetUtcNow() + lockout - TimeSpan.FromSeconds(30), _clock.GetUtcNow() + lockout);
-            _clock.Advance(TenantRegistry.CodeLockoutTime(run - 1));
+            _clock.Advance(lockout);
+        }
+
+        // Wrong passwords, which anyone who knows the name can make, lock for as long every time, and don't add to the run.
+        for (var i = 0; i < 3; i++)
+        {
+            for (var j = 0; j < TenantRegistry.MaxFailedSignIns; j++)
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, (await browser.PostAsJsonAsync("/api/console/session", wrongPassword, Ct)).StatusCode);
+            }
+
+            var admin = (await registry.FindSuperAdminAsync(1, Ct))!;
+            Assert.Equal(3, admin.TwoFactorLockouts);
+            Assert.InRange(admin.LockedUntil!.Value, _clock.GetUtcNow() + TenantRegistry.LockoutTime - TimeSpan.FromSeconds(30), _clock.GetUtcNow() + TenantRegistry.LockoutTime);
+            _clock.Advance(TenantRegistry.LockoutTime);
         }
     }
 

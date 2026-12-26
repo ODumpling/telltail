@@ -128,6 +128,9 @@ namespace TellTail.Data.Migrations.PostgresTenants
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
 
+                    b.Property<int>("FailedCodes")
+                        .HasColumnType("integer");
+
                     b.Property<int>("FailedSignIns")
                         .HasColumnType("integer");
 
