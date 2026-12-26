@@ -132,9 +132,10 @@ public sealed partial class ClickHouseEventStore
     /// blocks (<see cref="ExternalSetCacheSetting"/>) a spilled set keeps in memory: at the default 512 MiB, those two at
     /// ClickHouse's own 128 MiB. A spilled set is slower to look up: over a day of 10 million spans (a million candidate
     /// traces of ten, of 20 million spans read) on 26.11, 0.8 to 1.1 s against 0.3 to 0.45 s in memory, at 215 to 275 MiB
-    /// against 385 to 411. A spilled set still counts 16 bytes an id against the cap (a 128-bit key; below 8 MiB, a block of distinct ids may pass it before the set spills): on 26.11,
-    /// at a 64 MiB cap, 4 million trace ids passed and 5 million were refused (under a million in memory); at 8 MiB,
-    /// 500,000 and 700,000 (60,000 and 70,000); at 1 MiB, 50,000 and 80,000 (8,000 and 9,000). The budgets are limits,
+    /// against 385 to 411. A spilled set still counts 16 bytes an id against the cap (a 128-bit key; below 8 MiB, a
+    /// block of distinct ids may pass it before the set spills): on 26.11, at a 64 MiB cap, 4 million trace ids passed
+    /// and 5 million were refused (under a million in memory); at 8 MiB, 500,000 and 700,000 (60,000 and 70,000); at
+    /// 1 MiB, 50,000 and 80,000 (8,000 and 9,000). The budgets are limits,
     /// not allocations: 2 GiB each peaked as 8 MiB did. ClickHouse 25.8 and 26.9 don't know the settings
     /// (UNKNOWN_SETTING, naming the first), and a settings profile may forbid them: such a server gets the query again
     /// without all three, as for the spill settings, and the cap refuses a search whose set passes it.

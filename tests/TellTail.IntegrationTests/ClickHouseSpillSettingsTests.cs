@@ -580,6 +580,7 @@ public sealed class ClickHouseSpillSettingsTests
         await Reads["trace search"](store);
         Assert.Equal([null], Sent(server, ClickHouseEventStore.CandidateSetSetting, skip: Reads.Count + 1));
         Assert.Equal([null], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: Reads.Count + 1));
+        Assert.Equal([null], Sent(server, ClickHouseEventStore.ExternalSetBloomFilterSetting, skip: Reads.Count + 1));
         Assert.Equal([null], Sent(server, ClickHouseEventStore.ExternalSetCacheSetting, skip: Reads.Count + 1));
 
         // SET_SIZE_LIMIT_EXCEEDED, as 25.8 and 26.11 say it: refused as too large (a 400).

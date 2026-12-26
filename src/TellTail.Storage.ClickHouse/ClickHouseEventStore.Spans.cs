@@ -303,9 +303,10 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// <see cref="TraceSpillBytes"/>; on a server whose aggregations don't measure their own size, the aggregation spills
     /// by its keys (<see cref="SpillAggregationsByKeys"/>), on one thread. What still grows with the data: the candidate
     /// ids (a set of every candidate trace's id: newest first, a light search reads the newest of them first,
-    /// <see cref="TraceSearchWindowSteps"/>; from ClickHouse 26.10 the set spills to disk once the query holds half of
-    /// <see cref="TraceSpillBytes"/>, <see cref="ExternalSetSetting"/>, and before, past <see cref="TraceSpillBytes"/> the
-    /// search is refused, <see cref="CandidateSetSetting"/>) and, merging a spilled sort, a block and a read buffer per file (the
+    /// <see cref="TraceSearchWindowSteps"/>; past <see cref="TraceSpillBytes"/> in memory the search is refused,
+    /// <see cref="CandidateSetSetting"/>, but from ClickHouse 26.10 the set spills to disk once the query holds half of
+    /// it, <see cref="ExternalSetSetting"/>, and is refused only at about 5 times as many ids, 16 bytes an id) and,
+    /// merging a spilled sort, a block and a read buffer per file (the
     /// sorted spans over the limit's share of a thread). (A GROUP BY with argMin, as the service map keeps its copies,
     /// measured four to ten times slower, and four times the memory without spilling.) The filter
     /// is written twice, for the candidates and for each first copy; a heavy one (<see cref="TraceFilterWeight"/>)
@@ -434,9 +435,9 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         catch (ClickHouseServerException e) when (ServerErrorCode(e) == SetSizeLimitExceeded)
         {
             // The candidate trace ids passed CandidateSetSetting (TraceSpillBytes): in memory, on a server that doesn't
-            // spill them (before 26.10, or a profile that forbids ExternalSetSetting), or spilled, at about 5 times as many
-            // (16 bytes an id counted): a bounded refusal, a 400, rather than a
-            // set that grows with the traces in range.
+            // spill them (before 26.10, or a profile that forbids ExternalSetSetting), or spilled, at about 5 times as
+            // many (16 bytes an id counted): a bounded refusal, a 400, rather than a set that grows with the traces in
+            // range.
             throw new QueryTooLargeException(TooManyTraces);
         }
         finally
