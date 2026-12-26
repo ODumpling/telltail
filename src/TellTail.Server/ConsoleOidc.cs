@@ -198,8 +198,7 @@ internal static class ConsoleOidc
                 return false;
             }
 
-            await audit.RecordAsync(TenantAuditActions.SignIn, details: "Single sign-on", actor: ActorOf(admin), cancellationToken: cancellationToken);
-            http.Response.Cookies.Append(SuperAdminAuthentication.CookieName, secret, TenantConsole.SessionCookie(http, auth.Value, TenantRegistry.SessionLifetime));
+            await ConsoleSignIn.StartSessionAsync(http, admin, secret, "Single sign-on", auth.Value, audit, cancellationToken);
             return true;
         }
 

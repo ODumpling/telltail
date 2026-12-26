@@ -15,7 +15,7 @@ namespace TellTail.Server;
 /// are involved.
 /// </summary>
 internal sealed class SuperAdminAuthentication(
-    IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder, TenantRegistry registry)
+    IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder, TenantRegistry registry, TenantOptions tenants)
     : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
 {
     public const string SchemeName = "SuperAdmin";
@@ -29,6 +29,17 @@ internal sealed class SuperAdminAuthentication(
 
     /// <summary>Claim present when the super-admin was made by single sign-on.</summary>
     private const string ExternalClaim = "telltail:super_admin_external";
+
+    /// <summary>Claim present when the super-admin signs in with two factors.</summary>
+    private const string TwoFactorClaim = "telltail:super_admin_two_factor";
+
+    /// <summary>
+    /// Claim present on a session that must set two factors up before anything else (<see cref="ConsoleOptions.RequireTwoFactor"/>,
+    /// or <see cref="SuperAdmin.MustSetUpTwoFactor"/>):
+    /// decided on every request, so a session from before the setting was turned on owes it too. On an access token too,
+    /// which can't set anything up: one made with the password alone (before it was required) waits for its super-admin.
+    /// </summary>
+    private const string SetupRequiredClaim = "telltail:super_admin_two_factor_setup";
 
     protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
     {
@@ -51,6 +62,12 @@ internal sealed class SuperAdminAuthentication(
             return AuthenticateResult.Fail("Invalid, expired or revoked sign-in.");
         }
 
+        // A session of one with two-factor sign-in proved it, whichever node (and version) made it.
+        if (kind == SuperAdminTokenKind.Session && admin.TwoFactor && !token.SecondFactor)
+        {
+            return AuthenticateResult.Fail("A session without the second factor.");
+        }
+
         var identity = new ClaimsIdentity(
             [
                 new Claim(ClaimTypes.NameIdentifier, admin.Id.ToString(CultureInfo.InvariantCulture)),
@@ -66,6 +83,15 @@ internal sealed class SuperAdminAuthentication(
         if (admin.External)
         {
             identity.AddClaim(new Claim(ExternalClaim, "true"));
+        }
+
+        if (admin.TwoFactor)
+        {
+            identity.AddClaim(new Claim(TwoFactorClaim, "true"));
+        }
+        else if (!admin.External && (tenants.Console.RequireTwoFactor || admin.MustSetUpTwoFactor))
+        {
+            identity.AddClaim(new Claim(SetupRequiredClaim, "true"));
         }
 
         return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name));
@@ -96,6 +122,12 @@ internal sealed class SuperAdminAuthentication(
 
     /// <summary>Whether the super-admin signs in with single sign-on (and so has no password).</summary>
     public static bool IsExternal(ClaimsPrincipal user) => user.HasClaim(c => c.Type == ExternalClaim);
+
+    /// <summary>Whether the super-admin signs in with a code of an authenticator app too.</summary>
+    public static bool HasTwoFactor(ClaimsPrincipal user) => user.HasClaim(c => c.Type == TwoFactorClaim);
+
+    /// <summary>Whether the session can only set two factors up (or sign out) until they have.</summary>
+    public static bool MustSetUpTwoFactor(ClaimsPrincipal user) => user.HasClaim(c => c.Type == SetupRequiredClaim);
 
     /// <summary>The access token's name; null with a session.</summary>
     public static string? TokenNameOf(ClaimsPrincipal user) => user.FindFirstValue(TokenNameClaim);

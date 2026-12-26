@@ -56,12 +56,32 @@ public static class MetadataMigrator
     /// Copies the tenant registry (SQLite) into PostgreSQL as <see cref="CopyToPostgresAsync"/> copies metadata: tenants,
     /// super-admins, their access tokens and the audit log, but not their browser sessions (they sign in again) nor the
     /// console's single sign-on keys (<see cref="ConsoleProtectionKey"/>: maybe bound to this machine, and made again as the
-    /// server starts, in turn on every node; they only protect cookies of a sign-in under way). Refuses
-    /// (<see cref="TargetNotEmptyException"/>) a target that lists tenants unless <paramref name="overwrite"/>.
+    /// server starts, in turn on every node; they only protect cookies of a sign-in under way). Without those keys, the key
+    /// of each super-admin's authenticator app (encrypted with them) can't come along either; their recovery codes (hashes)
+    /// do, and one of them lets them set it up again, before anything else. Refuses (<see cref="TargetNotEmptyException"/>) a target that lists tenants unless <paramref name="overwrite"/>.
     /// </summary>
     public static Task<IReadOnlyList<TableCopy>> CopyRegistryToPostgresAsync(
         SqliteTenantRegistryDbContext source, PostgresTenantRegistryDbContext target, bool overwrite, CancellationToken cancellationToken = default) =>
-        CopyAsync(source, target, overwrite ? null : TenantsListedAsync, static row => row is not (SuperAdminToken { Kind: SuperAdminTokenKind.Session } or ConsoleProtectionKey), cancellationToken);
+        CopyAsync(source, target, overwrite ? null : TenantsListedAsync, static row => row switch
+        {
+            SuperAdminToken { Kind: SuperAdminTokenKind.Session } or ConsoleProtectionKey => false,
+            SuperAdmin admin => WithoutTwoFactor(admin),
+            _ => true,
+        }, cancellationToken);
+
+    /// <summary>
+    /// Copies a super-admin without the key of their app (a row read for the copy alone), but one who had it must set it up
+    /// again before anything else (<see cref="SuperAdmin.MustSetUpTwoFactor"/>), after the password and one of the recovery
+    /// codes they kept: neither the password alone nor whoever has it gets in where they didn't.
+    /// </summary>
+    private static bool WithoutTwoFactor(SuperAdmin admin)
+    {
+        admin.MustSetUpTwoFactor |= admin.TwoFactor;
+        admin.TwoFactorSecret = null;
+        admin.TwoFactorLastStep = 0;
+        admin.TwoFactorEnabledAt = null;
+        return true;
+    }
 
     private static async Task<IReadOnlyList<string>> TenantsListedAsync(DbContext target, CancellationToken cancellationToken) =>
         await ((TenantRegistryDbContext)target).Tenants.AnyAsync(cancellationToken) ? ["Tenants"] : [];

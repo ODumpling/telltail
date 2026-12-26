@@ -5,6 +5,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.Tenants;
 using TellTail.Migration.Events;
@@ -87,6 +88,15 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
     public async Task A_tenant_moves_to_clickhouse_and_postgres_while_the_server_runs_and_starts_without_a_restart()
     {
         await MakeAsync("acme");
+
+        // The key of an authenticator app can't come along (it is encrypted with the console's key ring, which stays behind);
+        // the recovery codes, which are hashes, do.
+        await using (var before = TellTailFactory.WithDataPath(_data, Before()))
+        {
+            await before.ConsoleAsync();
+            Assert.True((await before.Services.GetRequiredService<TenantRegistry>().EnableTwoFactorAsync(1, null, "not a key", 5, [ApiKeyTokens.Hash("keptkeptkeptkept")], null, Ct)).Enabled);
+        }
+
         var after = After();
 
         // Not before the registry: the server on Postgres wouldn't know the tenant.
@@ -96,13 +106,37 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         var (exitCode, output) = await Migrate(after, "registry", "--to", "postgres");
         Assert.True(exitCode == 0, output);
         Assert.Contains("Tenants: 1 rows", output, StringComparison.Ordinal);
+        Assert.Contains("RecoveryCodes: 1 rows", output, StringComparison.Ordinal);
+        Assert.Contains("Two-factor sign-in must be set up again by root", output, StringComparison.Ordinal);
         Assert.False(File.Exists(Path.Combine(_data, "tenants", "registry.db")));
         Assert.True(File.Exists(Path.Combine(_data, "tenants", "registry.db.migrated")));
         Assert.Equal(1, (await Migrate(after, "registry", "--to", "postgres")).ExitCode);
 
         // The super-admin came along.
         await using var server = TellTailFactory.WithDataPath(_data, after);
-        Assert.Single(await server.Services.GetRequiredService<TenantRegistry>().ListSuperAdminsAsync(Ct));
+        // Without their app, but neither the password alone nor a code gets in: the password and a recovery code they kept
+        // open a session that can only set it up again, until they do or are reset.
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        var moved = Assert.Single(await registry.ListSuperAdminsAsync(Ct));
+        Assert.False(moved.TwoFactor);
+        Assert.True(moved.MustSetUpTwoFactor);
+        await server.ConsoleAsync();
+        var setUp = server.At(Tenancy.ConsoleHost);
+        var signIn = await setUp.PostAsJsonAsync("/api/console/session", new { userName = Tenancy.SuperAdmin, password = Tenancy.SuperAdminPassword }, Ct);
+        var asked = await signIn.JsonAsync();
+        Assert.True(asked.GetProperty("recoveryCodeOnly").GetBoolean());
+        var challenge = asked.GetProperty("challenge").GetString();
+
+        // A code of the app left behind says what to do instead, and isn't counted.
+        var appCode = await setUp.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code = "123456" }, Ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, appCode.StatusCode);
+        Assert.Contains("recovery codes", (await appCode.JsonAsync()).GetProperty("detail").GetString(), StringComparison.Ordinal);
+        Assert.Equal(0, (await registry.FindSuperAdminAsync(moved.Id, Ct))!.FailedCodes);
+        var kept = await setUp.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code = "kept-kept-kept-kept" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, kept.StatusCode);
+        Assert.True((await kept.JsonAsync()).GetProperty("twoFactorSetupRequired").GetBoolean());
+        Assert.Equal(HttpStatusCode.Forbidden, (await setUp.GetAsync("/api/tenants", Ct)).StatusCode);
+        Assert.True((await registry.RemoveTwoFactorAsync(moved.Id, Ct)).Had);
         var root = await server.SuperAdminAsync();
 
         // The console says what to run.

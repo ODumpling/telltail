@@ -8,6 +8,7 @@ import {
   AuthError,
   authStateQuery,
   consoleLogin,
+  consoleTwoFactorLogin,
   consoleSsoHref,
   login,
   oidcLoginHref,
@@ -16,9 +17,11 @@ import {
   windowsLoginHref,
   type AuthUser,
   type ConsoleState,
+  type ConsoleChallenge,
+  type ConsoleUser,
   type Credentials,
 } from '@/lib/api'
-import { browser, consoleHome, isConsolePath, signedOut } from '@/lib/auth'
+import { browser, consoleHome, consoleTwoFactorPath, isConsolePath, signedOut } from '@/lib/auth'
 import { useMounted } from '@/lib/use-mounted'
 
 const minPasswordLength = 12
@@ -62,22 +65,72 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
   const { redirect, error: ssoError } = useSearch({ from: '/login' })
   const queryClient = useQueryClient()
   const navigate = useNavigate()
+  const mounted = useMounted()
   const target = redirect && isConsolePath(redirect) ? redirect : consoleHome
+  // After the right password of one with two-factor sign-in: what goes back with their code.
+  const [challenge, setChallenge] = useState<ConsoleChallenge | null>(null)
+  const [ranOut, setRanOut] = useState<string | null>(null)
+  const signedIn = (user: ConsoleUser) => {
+    queryClient.clear()
+    queryClient.setQueryData(authStateQuery.queryKey, {
+      enabled: true,
+      setupRequired: false,
+      user: null,
+      console: { ...console, user, noSuperAdmins: false },
+    })
+    // Where it is required and not set up yet, that comes first: nothing else works until then.
+    void navigate({ href: user.twoFactorSetupRequired ? consoleTwoFactorPath : target, replace: true })
+  }
   const mutation = useMutation({
     mutationFn: consoleLogin,
-    onSuccess: ({ userName }) => {
-      queryClient.clear()
-      queryClient.setQueryData(authStateQuery.queryKey, {
-        enabled: true,
-        setupRequired: false,
-        user: null,
-        console: { ...console, user: { userName, external: false }, noSuperAdmins: false },
-      })
-      void navigate({ href: target, replace: true })
+    onSuccess: (result) => {
+      if (!('challenge' in result)) return signedIn(result)
+      if (!mounted()) return
+      // The new code step starts clean: not with the error that ended the last one.
+      code.reset()
+      setRanOut(null)
+      setChallenge(result)
+    },
+  })
+  const code = useMutation({
+    mutationFn: consoleTwoFactorLogin,
+    onSuccess: signedIn,
+    onError: (error) => {
+      // Ran out, or the password changed meanwhile: the password again.
+      if (!(error instanceof AuthError) || !error.errors.challenge || !mounted()) return
+      setChallenge(null)
+      setRanOut(error.errors.challenge.join(' '))
     },
   })
   const formError =
     mutation.error instanceof AuthError ? mutation.error.message : mutation.error ? 'Could not reach the server.' : null
+  if (challenge) {
+    const codeError =
+      code.error instanceof AuthError ? code.error.message : code.error ? 'Could not reach the server.' : null
+    return (
+      <AuthCard
+        title="Two-factor sign-in"
+        description={
+          challenge.recoveryCodeOnly
+            ? 'Your authenticator app was reset when the console’s registry moved. Enter one of your recovery codes, then set the app up again.'
+            : 'Enter the code your authenticator app shows for TellTail.'
+        }
+      >
+        <CodeForm
+          recoveryCodeOnly={challenge.recoveryCodeOnly === true}
+          pending={code.isPending}
+          error={codeError}
+          onSubmit={(typed) => code.mutate({ challenge: challenge.challenge, code: typed })}
+          onBack={() => {
+            code.reset()
+            mutation.reset()
+            setChallenge(null)
+          }}
+        />
+      </AuthCard>
+    )
+  }
+
   return (
     <AuthCard title="Super-admin sign in" description={`Manage the tenants of ${console.baseDomain}.`}>
       {console.noSuperAdmins && (
@@ -103,7 +156,7 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
         submitLabel="Sign in"
         autoFocus={!console.sso}
         pending={mutation.isPending}
-        error={formError ?? (ssoError ? consoleSsoErrors[ssoError] : null)}
+        error={formError ?? ranOut ?? (ssoError ? consoleSsoErrors[ssoError] : null)}
         onSubmit={(credentials) => mutation.mutate(credentials)}
       />
     </AuthCard>
@@ -322,6 +375,64 @@ function CredentialsForm({
       )}
       <Button type="submit" disabled={pending || !userName.trim() || !password}>
         {pending ? 'Please wait…' : submitLabel}
+      </Button>
+    </form>
+  )
+}
+
+/** The second step of a sign-in with two factors: a code of the authenticator app, or a recovery code. */
+function CodeForm({
+  recoveryCodeOnly,
+  pending,
+  error,
+  onSubmit,
+  onBack,
+}: {
+  recoveryCodeOnly: boolean
+  pending: boolean
+  error: string | null
+  onSubmit: (code: string) => void
+  onBack: () => void
+}) {
+  const id = useId()
+  const [code, setCode] = useState('')
+  return (
+    <form
+      aria-label="Two-factor code"
+      className="flex flex-col gap-4"
+      noValidate
+      onSubmit={(event: FormEvent) => {
+        event.preventDefault()
+        onSubmit(code.trim())
+      }}
+    >
+      <div className="flex flex-col gap-2">
+        <Label htmlFor={`${id}-code`}>{recoveryCodeOnly ? 'Recovery code' : 'Code'}</Label>
+        <Input
+          id={`${id}-code`}
+          autoComplete="one-time-code"
+          autoCapitalize="off"
+          spellCheck={false}
+          autoFocus
+          required
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          aria-describedby={`${id}-hint`}
+        />
+        <p id={`${id}-hint`} className="text-xs text-muted-foreground">
+          {recoveryCodeOnly ? 'As it was shown: xxxx-xxxx-xxxx-xxxx.' : '6 digits. Lost your phone? Enter one of your recovery codes instead.'}
+        </p>
+      </div>
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+      <Button type="submit" disabled={pending || !code.trim()}>
+        {pending ? 'Please wait…' : 'Verify'}
+      </Button>
+      <Button type="button" variant="ghost" disabled={pending} onClick={onBack}>
+        Back
       </Button>
     </form>
   )

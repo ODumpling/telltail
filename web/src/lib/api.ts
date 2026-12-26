@@ -99,16 +99,24 @@ export type AuthState = {
 }
 
 /**
- * The console's sign-in: `user`, the super-admin signed in (`external`: with single sign-on, so without a password or
- * access tokens); `baseDomain`, which tenants' host names end with; `noSuperAdmins`, nobody can sign in yet (the first
- * one is added on the server); `sso`, the console's own single sign-on, when it is set up.
+ * The console's sign-in: `user`, the super-admin signed in; `baseDomain`, which tenants' host names end with;
+ * `noSuperAdmins`, nobody can sign in yet (the first one is added on the server); `sso`, the console's own single sign-on,
+ * when it is set up; `requireTwoFactor`, super-admins with a password must sign in with two factors.
  */
 export type ConsoleState = {
-  user: { userName: string; external?: boolean } | null
+  user: ConsoleUser | null
   baseDomain: string
   noSuperAdmins: boolean
   sso?: { displayName: string; loginUrl: string } | null
+  requireTwoFactor?: boolean
 }
+
+/**
+ * A signed-in super-admin. `external`: with single sign-on, so without a password, access tokens or the console's
+ * two-factor sign-in. `twoFactor`: signs in with a code of an authenticator app too. `twoFactorSetupRequired`: must set
+ * that up before anything else (`Tenants:Console:RequireTwoFactor`).
+ */
+export type ConsoleUser = { userName: string; external?: boolean; twoFactor?: boolean; twoFactorSetupRequired?: boolean }
 
 /** Starts the console's single sign-on (a full-page navigation); comes back to `returnUrl`, one of its pages. */
 export function consoleSsoHref(sso: { loginUrl: string }, returnUrl: string): string {
@@ -150,11 +158,11 @@ export class AuthError extends Error {
   }
 }
 
-async function postAuth<T = AuthUser>(path: string, credentials: Credentials): Promise<T> {
+async function postAuth<T = AuthUser>(path: string, body: object): Promise<T> {
   const response = await fetch(path, {
     method: 'POST',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
-    body: JSON.stringify(credentials),
+    body: JSON.stringify(body),
   })
   if (response.ok) return (await response.json()) as T
   const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
@@ -3739,15 +3747,65 @@ export async function deleteTenant(slug: string): Promise<void> {
   await send('DELETE', `${tenantPath(slug)}?confirm=${encodeURIComponent(slug)}`)
 }
 
-/** Signs a super-admin in to the console. */
-export const consoleLogin = (credentials: Credentials) => postAuth<{ userName: string }>('/api/console/session', credentials)
+/** After the right password of one with two-factor sign-in: send `challenge` back with their code, within `expiresInSeconds`. */
+/** `recoveryCodeOnly`: their app was left behind by a moved registry; only a recovery code signs them in. */
+export type ConsoleChallenge = { challenge: string; expiresInSeconds: number; recoveryCodeOnly?: boolean }
+
+/** Signs a super-admin in to the console with their password; with two-factor sign-in, asks for the code next. */
+export const consoleLogin = (credentials: Credentials) => postAuth<ConsoleUser | ConsoleChallenge>('/api/console/session', credentials)
+
+/**
+ * The code (of the authenticator app, or a recovery code) after the password. Fails with `AuthError` 401 for a wrong one, or
+ * 400 with `errors.challenge` once the challenge ran out: then the password again.
+ */
+export const consoleTwoFactorLogin = (request: { challenge: string; code: string }) =>
+  postAuth<ConsoleUser>('/api/console/session/two-factor', request)
 
 export async function consoleLogout(): Promise<void> {
   await send('DELETE', '/api/console/session')
 }
 
-/** `external`: made by single sign-on, which signs them in; they have no password. */
-export type SuperAdmin = { id: number; userName: string; createdAt: string; external?: boolean }
+/** A new key for an authenticator app: `qrCode` is an SVG image of `uri`; `key` is typed in instead. Saved by {@link enableTwoFactor}. */
+export type TwoFactorSetup = { setupToken: string; key: string; uri: string; qrCode: string }
+
+export async function startTwoFactorSetup(): Promise<TwoFactorSetup> {
+  return getJson<TwoFactorSetup>('/api/console/two-factor/setup')
+}
+
+/** Recovery codes, shown once: each signs in once in place of a code. */
+export type RecoveryCodes = { recoveryCodes: string[] }
+
+/** Turns two-factor sign-in on, or replaces the app (then `currentCode`, of the old one or a recovery code, is needed). */
+export async function enableTwoFactor(request: { setupToken: string; code: string; currentCode?: string }): Promise<RecoveryCodes> {
+  return (await (await send('PUT', '/api/console/two-factor', request)).json()) as RecoveryCodes
+}
+
+export async function newRecoveryCodes(code: string): Promise<RecoveryCodes> {
+  return (await (await send('POST', '/api/console/two-factor/recovery-codes', { code })).json()) as RecoveryCodes
+}
+
+export async function disableTwoFactor(code: string): Promise<void> {
+  await send('POST', '/api/console/two-factor/disable', { code })
+}
+
+/** Another super-admin's: they sign in with the password alone again. */
+export async function resetSuperAdminTwoFactor(id: number): Promise<void> {
+  await send('DELETE', `/api/console/super-admins/${id}/two-factor`)
+}
+
+/**
+ * `external`: made by single sign-on, which signs them in; they have no password. `twoFactor`: signs in with a code of an
+ * authenticator app too. `mustSetUpTwoFactor`: theirs was left behind by a moved registry, and they set it up again with a
+ * recovery code (or are reset).
+ */
+export type SuperAdmin = {
+  id: number
+  userName: string
+  createdAt: string
+  external?: boolean
+  twoFactor?: boolean
+  mustSetUpTwoFactor?: boolean
+}
 
 export const superAdminsQuery = queryOptions({
   queryKey: ['console', 'super-admins'],

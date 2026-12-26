@@ -48,7 +48,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     private ClickHouseEventStore(string connectionString, Action<HttpRequestMessage>? sending = null, TimeSpan? timeout = null)
     {
-        var settings = new ClickHouseClientSettings(connectionString);
+        var settings = ClickHouseConnections.Settings(connectionString);
         if (timeout is { } limit)
         {
             settings = new ClickHouseClientSettings(settings) { Timeout = limit };

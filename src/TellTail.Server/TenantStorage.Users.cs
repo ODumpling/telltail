@@ -8,6 +8,7 @@ using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using Npgsql;
 using TellTail.Data.Tenants;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.Server;
 
@@ -253,7 +254,7 @@ internal sealed partial class TenantStorage
         {
             try
             {
-                using var client = new ClickHouseClient(new ClickHouseClientSettings(stores.ClickHouse!) { Timeout = TimeSpan.FromMinutes(2) });
+                using var client = new ClickHouseClient(new ClickHouseClientSettings(ClickHouseConnections.Settings(stores.ClickHouse!)) { Timeout = TimeSpan.FromMinutes(2) });
                 await client.ExecuteScalarAsync("SELECT 1", null, null, cancellationToken);
                 return;
             }
