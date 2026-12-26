@@ -370,7 +370,8 @@ public sealed class ForwardingTests
         var admin = factory.CreateAuthenticatedClient();
         var output = await CreateAsync(admin, new { name = "Paused", kind = "clef", url = "http://paused.example", enabled = false });
 
-        await IngestAsync(factory, new { message = "before" });
+        // Handed to the forwarder (acked before that) while the output is off, so it is never queued.
+        await factory.IngestJsonAsync(factory.CreateClient(), new[] { new { message = "before" } }, AsWritten);
         Assert.Equal(0, (await ListAsync(admin)).Outputs.Single().Status!.QueueEvents);
 
         var enabled = await admin.PutAsJsonAsync($"/api/forwarding/outputs/{output.Id}", new { name = "Paused", kind = "clef", url = output.Url, enabled = true }, Ct);

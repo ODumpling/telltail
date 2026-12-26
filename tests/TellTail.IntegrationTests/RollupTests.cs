@@ -56,7 +56,7 @@ public sealed class RollupTests : IAsyncDisposable
     }
 
     // Events every 5 minutes over the last hours (from now), services a and b.
-    private static async Task IngestAsync(HttpClient client, DateTimeOffset from, DateTimeOffset to)
+    private static async Task IngestAsync(TellTailFactory server, HttpClient client, DateTimeOffset from, DateTimeOffset to)
     {
         var events = new List<object>();
         var i = 0;
@@ -65,7 +65,7 @@ public sealed class RollupTests : IAsyncDisposable
             events.Add(new { timestamp = t.ToString("O", CultureInfo.InvariantCulture), service = i % 2 == 0 ? "a" : "b", message = "m", Bytes = i });
         }
 
-        (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(client, events);
     }
 
     private static async Task<JsonElement> QueryAsync(HttpClient client, object body)
@@ -95,7 +95,7 @@ public sealed class RollupTests : IAsyncDisposable
         var editor = server.CreateAuthenticatedClient(Role.Editor);
         var now = DateTimeOffset.UtcNow;
         var (from, to) = (now.AddDays(-4), now);
-        await IngestAsync(admin, now.AddDays(-3), now.AddHours(-1));
+        await IngestAsync(server, admin, now.AddDays(-3), now.AddHours(-1));
         await CreateAsync(admin, new { name = "all", query = "select count(*)", interval = "1h" });
         await CreateAsync(admin, new { name = "services", query = "select count(*), sum(bytes) group by @Service", interval = "1h" });
         Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
@@ -139,7 +139,7 @@ public sealed class RollupTests : IAsyncDisposable
         var now = DateTimeOffset.UtcNow;
         var due = RollupPlanner.AlignDown(now, hour);
         var late = due.AddHours(-11);
-        await IngestAsync(admin, now.AddDays(-8), now.AddHours(-12));
+        await IngestAsync(server, admin, now.AddDays(-8), now.AddHours(-12));
         await CreateAsync(admin, new { name = "week", query = "select count(*)", interval = "1h", retainDays = 7 });
         var runner = server.Services.GetRequiredService<RollupRunner>();
 
@@ -255,7 +255,7 @@ public sealed class RollupTests : IAsyncDisposable
             s => s.AddSingleton<ILeaderElection>(election));
         var client = server.CreateAuthenticatedClient();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddHours(-3), now.AddMinutes(-2));
+        await IngestAsync(server, client, now.AddHours(-3), now.AddMinutes(-2));
         await CreateAsync(client, new { name = "services", query = "select count(*), sum(Bytes) group by @Service", interval = "5m" });
         var store = server.Services.GetRequiredService<IRollupStore>();
 
@@ -281,9 +281,9 @@ public sealed class RollupTests : IAsyncDisposable
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-3), now.AddMinutes(-10));
+        await IngestAsync(server, client, now.AddDays(-3), now.AddMinutes(-10));
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
-        await IngestAsync(client, now.AddHours(-5).AddSeconds(30), now.AddMinutes(-10));
+        await IngestAsync(server, client, now.AddHours(-5).AddSeconds(30), now.AddMinutes(-10));
         var rollup = await CreateAsync(client, new { name = "services", query = "select count(*), sum(Bytes) group by @Service", interval = "10m" });
 
         // A pass stopped part-way: started, and its first day written.
@@ -319,7 +319,7 @@ public sealed class RollupTests : IAsyncDisposable
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddHours(-6), now.AddMinutes(-10));
+        await IngestAsync(server, client, now.AddHours(-6), now.AddMinutes(-10));
         var store = server.Services.GetRequiredService<IRollupStore>();
         var runner = server.Services.GetRequiredService<RollupRunner>();
         var rollup = await CreateAsync(client, new { name = "services", query = "select count(*) group by @Service", interval = "5m" });
@@ -366,9 +366,9 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var now = DateTimeOffset.UtcNow;
         var duck = server.Services.GetRequiredService<DuckDbEventStore>();
-        await IngestAsync(client, now.AddDays(-6), now.AddDays(-4));
+        await IngestAsync(server, client, now.AddDays(-6), now.AddDays(-4));
         await duck.SealAsync(Ct);
-        await IngestAsync(client, now.AddDays(-1), now.AddMinutes(-10));
+        await IngestAsync(server, client, now.AddDays(-1), now.AddMinutes(-10));
         await duck.SealAsync(Ct);
         await CreateAsync(client, new { name = "kept", query = "select count(*) group by @Service", interval = "1h" });
         await CreateAsync(client, new { name = "short", query = "select count(*), sum(Bytes)", interval = "1h", retainDays = 2 });
@@ -459,14 +459,14 @@ public sealed class RollupTests : IAsyncDisposable
         var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
         async Task<List<(long, long)>> NotesAsync() => [.. (await db.RollupLateHours.AsNoTracking().ToListAsync(Ct)).Select(n => (n.Hour, n.FromTicks)).Order()];
 
-        await IngestAsync(client, hour.AddMinutes(30), hour.AddMinutes(40));
+        await IngestAsync(server, client, hour.AddMinutes(30), hour.AddMinutes(40));
         await late.FlushAsync(Ct);
         Assert.Equal([(RollupLateEvents.HourOf(hour), TimeSpan.FromMinutes(30).Ticks)], await NotesAsync());
 
-        await IngestAsync(client, hour.AddMinutes(50), hour.AddMinutes(55));
+        await IngestAsync(server, client, hour.AddMinutes(50), hour.AddMinutes(55));
         await late.FlushAsync(Ct);
-        await IngestAsync(client, hour.AddMinutes(10), hour.AddMinutes(15));
-        await IngestAsync(client, hour.AddHours(1), hour.AddHours(1).AddMinutes(5));
+        await IngestAsync(server, client, hour.AddMinutes(10), hour.AddMinutes(15));
+        await IngestAsync(server, client, hour.AddHours(1), hour.AddHours(1).AddMinutes(5));
         await late.FlushAsync(Ct);
         Assert.Equal([(RollupLateEvents.HourOf(hour), TimeSpan.FromMinutes(10).Ticks), (RollupLateEvents.HourOf(hour) + 1, 0)], await NotesAsync());
     }
@@ -482,14 +482,14 @@ public sealed class RollupTests : IAsyncDisposable
         var runner = server.Services.GetRequiredService<RollupRunner>();
         var late = server.Services.GetRequiredService<RollupLateEvents>();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddHours(-2), now.AddMinutes(-10));
+        await IngestAsync(server, client, now.AddHours(-2), now.AddMinutes(-10));
         var rollup = await CreateAsync(client, new { name = "minutes", query = "select count(*)", interval = "1m" });
         await late.FlushAsync(Ct);
         Assert.Null((await runner.RunAsync(now, Ct)).Error);
         var watermark = Assert.Single(await store.ListRollupsAsync(Ct)).Value.Watermark;
 
         // Three minutes late, at a rollup built to five minutes ago.
-        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = now.AddMinutes(-3), service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(client, new[] { new { timestamp = now.AddMinutes(-3), service = "a", message = "late" } });
         await late.FlushAsync(Ct);
         var pass = await runner.RunAsync(now, Ct);
         Assert.Equal((0, 1), (pass.Written, pass.LateHours));
@@ -497,7 +497,7 @@ public sealed class RollupTests : IAsyncDisposable
         // Twenty minutes late: from its bucket to the watermark.
         var written = store.Written.Count;
         var at = watermark.AddMinutes(-15).AddSeconds(10);
-        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = at, service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(client, new[] { new { timestamp = at, service = "a", message = "late" } });
         await late.FlushAsync(Ct);
         pass = await runner.RunAsync(now, Ct);
         Assert.Equal((1, 1), (pass.Written, pass.LateHours));
@@ -607,7 +607,7 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal(0, (await runner.RunAsync(cancellationToken: Ct)).LateHours);
         Assert.Equal(0, await db.RollupLateHours.CountAsync(Ct));
 
-        await IngestAsync(client, DateTimeOffset.UtcNow.AddDays(-6), DateTimeOffset.UtcNow.AddDays(-1));
+        await IngestAsync(server, client, DateTimeOffset.UtcNow.AddDays(-6), DateTimeOffset.UtcNow.AddDays(-1));
         await CreateAsync(client, new { name = "hours", query = "select count(*)", interval = "1h" });
         Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
         await NoteAsync(100);
@@ -638,7 +638,7 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         var runner = server.Services.GetRequiredService<RollupRunner>();
-        await IngestAsync(client, DateTimeOffset.UtcNow.AddDays(-6), DateTimeOffset.UtcNow.AddDays(-1));
+        await IngestAsync(server, client, DateTimeOffset.UtcNow.AddDays(-6), DateTimeOffset.UtcNow.AddDays(-1));
         await CreateAsync(client, new { name = "hours", query = "select count(*)", interval = "1h" });
         Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
 
@@ -694,7 +694,7 @@ public sealed class RollupTests : IAsyncDisposable
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         var runner = server.Services.GetRequiredService<RollupRunner>();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-3), now.AddMinutes(-10));
+        await IngestAsync(server, client, now.AddDays(-3), now.AddMinutes(-10));
         await CreateAsync(client, new { name = "good", query = "select count(*) group by @Service", interval = "1h" });
         var bad = await CreateAsync(client, new { name = "bad", query = "select count(*), sum(Bytes)", interval = "1h" });
         Assert.Null((await runner.RunAsync(now, Ct)).Error);
@@ -763,7 +763,7 @@ public sealed class RollupTests : IAsyncDisposable
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-6), now.AddDays(-4));
+        await IngestAsync(server, client, now.AddDays(-6), now.AddDays(-4));
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         await CreateAsync(client, new { name = "count", query = "select count(*)", interval = "1h" });
         var runner = server.Services.GetRequiredService<RollupRunner>();
@@ -786,7 +786,7 @@ public sealed class RollupTests : IAsyncDisposable
 
         // A late event five days back, in an hour retention emptied: noted, and left out.
         var late = now.AddDays(-5);
-        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = late, service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(client, new[] { new { timestamp = late, service = "a", message = "late" } });
         var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
         db.RollupLateHours.Add(new TellTail.Data.Rollups.RollupLateHour { Hour = RollupLateEvents.HourOf(late) });
         await db.SaveChangesAsync(Ct);
@@ -804,7 +804,7 @@ public sealed class RollupTests : IAsyncDisposable
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-6), now.AddDays(-1));
+        await IngestAsync(server, client, now.AddDays(-6), now.AddDays(-1));
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         var retentionRunner = server.Services.GetRequiredService<RetentionRunner>();
         (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 2 }, Ct)).EnsureSuccessStatusCode();
@@ -833,7 +833,7 @@ public sealed class RollupTests : IAsyncDisposable
 
         // A late event five days back, before the boundary: built in.
         var late = now.AddDays(-5);
-        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = late, service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(client, new[] { new { timestamp = late, service = "a", message = "late" } });
         db.RollupLateHours.Add(new TellTail.Data.Rollups.RollupLateHour { Hour = RollupLateEvents.HourOf(late) });
         await db.SaveChangesAsync(Ct);
         var pass = await runner.RunAsync(now, Ct);
@@ -851,7 +851,7 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var now = DateTimeOffset.UtcNow;
         var hour = TimeSpan.FromHours(1);
-        await IngestAsync(client, now.AddDays(-5), now.AddHours(-1));
+        await IngestAsync(server, client, now.AddDays(-5), now.AddHours(-1));
         await CreateAsync(client, new { name = "kept", query = "select count(*)", interval = "1h", retainDays = 2 });
         await CreateAsync(client, new { name = "all", query = "select count(*)", interval = "1h" });
         Dictionary<string, Guid> keys;
@@ -893,10 +893,9 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var hour = TimeSpan.FromHours(1);
         var start = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(-6), hour);
-        (await client.PostAsJsonAsync(
-            "/api/ingest/json",
-            new[] { new { timestamp = start.AddMinutes(10), service = "a", message = "m" }, new { timestamp = start.AddMinutes(70), service = "a", message = "m" } },
-            Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(
+            client,
+            new[] { new { timestamp = start.AddMinutes(10), service = "a", message = "m" }, new { timestamp = start.AddMinutes(70), service = "a", message = "m" } });
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         await CreateAsync(client, new { name = "earlier", query = "select count(*)", interval = "1h" });
         await CreateAsync(client, new { name = "later", query = "select count(*)", interval = "1h" });
@@ -935,8 +934,7 @@ public sealed class RollupTests : IAsyncDisposable
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         var start = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(-6), TimeSpan.FromHours(1));
-        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = start.AddMinutes(15), service = "a", message = "m" } }, Ct))
-            .EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(client, new[] { new { timestamp = start.AddMinutes(15), service = "a", message = "m" } });
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h" });
         await CreateAsync(client, new { name = "halves", query = "select count(*)", interval = "30m" });
@@ -981,7 +979,7 @@ public sealed class RollupTests : IAsyncDisposable
         var now = DateTimeOffset.UtcNow;
         async Task IngestAtAsync(DateTimeOffset time)
         {
-            (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = time, service = "a", message = "m" } }, Ct)).EnsureSuccessStatusCode();
+            await server.IngestJsonAsync(client, new[] { new { timestamp = time, service = "a", message = "m" } });
             await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
             await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
         }
@@ -1026,7 +1024,7 @@ public sealed class RollupTests : IAsyncDisposable
             events.Add(new { timestamp = day.AddDays(-3), service = "b", message = "m" });
         }
 
-        (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(client, events);
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         var runner = server.Services.GetRequiredService<RollupRunner>();
         await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h" });
@@ -1051,10 +1049,9 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var hour = TimeSpan.FromHours(1);
         var start = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(-8), hour);
-        (await client.PostAsJsonAsync(
-            "/api/ingest/json",
-            new[] { new { timestamp = start.AddMinutes(10), service = "a", message = "m" }, new { timestamp = start.AddDays(3), service = "a", message = "m" } },
-            Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(
+            client,
+            new[] { new { timestamp = start.AddMinutes(10), service = "a", message = "m" }, new { timestamp = start.AddDays(3), service = "a", message = "m" } });
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         await CreateAsync(client, new { name = "behind", query = "select count(*)", interval = "1h" });
         await CreateAsync(client, new { name = "built", query = "select count(*)", interval = "1h" });
@@ -1093,10 +1090,9 @@ public sealed class RollupTests : IAsyncDisposable
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         var day = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(-6), TimeSpan.FromDays(1));
-        (await client.PostAsJsonAsync(
-            "/api/ingest/json",
-            new[] { day.AddDays(older ? -2 : 1.25), day.AddHours(1) }.Append(day.AddHours(30)).Distinct().Select(t => new { timestamp = t, service = "a", message = "m" }),
-            Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(
+            client,
+            new[] { day.AddDays(older ? -2 : 1.25), day.AddHours(1) }.Append(day.AddHours(30)).Distinct().Select(t => new { timestamp = t, service = "a", message = "m" }));
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         var runner = server.Services.GetRequiredService<RollupRunner>();
         foreach (var (name, interval) in new[] { ("daily", "1d"), ("hourly", "1h") })
@@ -1127,7 +1123,7 @@ public sealed class RollupTests : IAsyncDisposable
         var now = DateTimeOffset.UtcNow;
         async Task IngestAtAsync(DateTimeOffset time, string service)
         {
-            (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = time, service, message = "m" } }, Ct)).EnsureSuccessStatusCode();
+            await server.IngestJsonAsync(client, new[] { new { timestamp = time, service, message = "m" } });
             await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
             await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
         }
@@ -1172,7 +1168,7 @@ public sealed class RollupTests : IAsyncDisposable
         var day = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(-7), TimeSpan.FromDays(1));
         async Task IngestAtAsync(string service, params DateTimeOffset[] times)
         {
-            (await client.PostAsJsonAsync("/api/ingest/json", times.Select(t => new { timestamp = t, service, message = "m" }), Ct)).EnsureSuccessStatusCode();
+            await server.IngestJsonAsync(client, times.Select(t => new { timestamp = t, service, message = "m" }));
             await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
             await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
         }
@@ -1210,7 +1206,7 @@ public sealed class RollupTests : IAsyncDisposable
         var now = DateTimeOffset.UtcNow;
         foreach (var age in new[] { 25, 20, 15, 0.5 })
         {
-            (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = now.AddDays(-age), service = "a", message = "m" } }, Ct)).EnsureSuccessStatusCode();
+            await server.IngestJsonAsync(client, new[] { new { timestamp = now.AddDays(-age), service = "a", message = "m" } });
             await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         }
 
@@ -1267,7 +1263,7 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-30), now.AddHours(-1));
+        await IngestAsync(server, client, now.AddDays(-30), now.AddHours(-1));
         await CreateAsync(client, new { name = "widest", query = "select count(*) group by @Service", interval = "1h" });
         await CreateAsync(client, new { name = "other", query = "select count(*) group by @Service", interval = "5m" });
         await CreateAsync(client, new { name = "less", query = "select count(*) group by @Service", interval, retainDays = 10 });
@@ -1402,7 +1398,7 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-3), now.AddHours(-1));
+        await IngestAsync(server, client, now.AddDays(-3), now.AddHours(-1));
         await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h" });
         Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
 
@@ -1426,7 +1422,7 @@ public sealed class RollupTests : IAsyncDisposable
         var now = DateTimeOffset.UtcNow;
         foreach (var age in new[] { 25, 20, 15, 0.5 })
         {
-            (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = now.AddDays(-age), service = "a", message = "m" } }, Ct)).EnsureSuccessStatusCode();
+            await server.IngestJsonAsync(client, new[] { new { timestamp = now.AddDays(-age), service = "a", message = "m" } });
             await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         }
 
@@ -1460,7 +1456,7 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-5), now.AddHours(-1));
+        await IngestAsync(server, client, now.AddDays(-5), now.AddHours(-1));
         await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h" });
         await CreateAsync(client, new { name = "minutes", query = "select count(*)", interval = "5m", retainDays = keptForLess ? 1 : (int?)null });
         Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
@@ -1490,7 +1486,7 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-5), now.AddHours(-1));
+        await IngestAsync(server, client, now.AddDays(-5), now.AddHours(-1));
         await CreateAsync(client, new { name = quick, query = quickQuery, interval = quickInterval });
         await CreateAsync(client, new { name = slow, query = slowQuery, interval = slowInterval });
         Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
@@ -1516,7 +1512,7 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var day = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(-10), TimeSpan.FromDays(1));
         var events = Enumerable.Range(0, 9).Select(i => new { timestamp = day.AddHours(i < 3 ? 3 : 7).AddMinutes(i), service = i < 3 ? "a" : "b", message = "m" });
-        (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(client, events);
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         foreach (var (name, interval) in new[] { ("daily", "1d"), ("hourly", "1h") })
         {
@@ -1567,11 +1563,11 @@ public sealed class RollupTests : IAsyncDisposable
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         var runner = server.Services.GetRequiredService<RollupRunner>();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-30), now.AddHours(-1));
+        await IngestAsync(server, client, now.AddDays(-30), now.AddHours(-1));
         await CreateAsync(client, new { name = "daily", query = "select count(*)", interval = "1d" });
         Assert.Null((await runner.RunAsync(now, Ct)).Error);
         Assert.Null((await runner.RunAsync(now, Ct)).Error);
-        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = now.AddDays(-3), service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(client, new[] { new { timestamp = now.AddDays(-3), service = "a", message = "late" } });
         await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h", retainDays = 7 });
         Assert.Null((await runner.RunAsync(now, Ct)).Error);
 
@@ -1590,7 +1586,7 @@ public sealed class RollupTests : IAsyncDisposable
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         var runner = server.Services.GetRequiredService<RollupRunner>();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-30), now.AddHours(-1));
+        await IngestAsync(server, client, now.AddDays(-30), now.AddHours(-1));
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         await CreateAsync(client, new { name = "daily", query = "select count(*)", interval = "1d" });
         await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h", retainDays = 7 });
@@ -1624,7 +1620,7 @@ public sealed class RollupTests : IAsyncDisposable
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         var runner = server.Services.GetRequiredService<RollupRunner>();
         var now = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddHours(-12), TimeSpan.FromDays(1)).AddHours(12);
-        await IngestAsync(client, now.AddDays(-6), now);
+        await IngestAsync(server, client, now.AddDays(-6), now);
 
         await CreateAsync(client, new { name = "daily", query = "select count(*)", interval = "1d", retainDays = 1 });
         var pass = await runner.RunAsync(now, Ct);
@@ -1657,7 +1653,7 @@ public sealed class RollupTests : IAsyncDisposable
         var runner = server.Services.GetRequiredService<RollupRunner>();
         var now = DateTimeOffset.UtcNow;
         (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 30 }, Ct)).EnsureSuccessStatusCode();
-        await IngestAsync(client, now.AddDays(-6), now.AddDays(-4));
+        await IngestAsync(server, client, now.AddDays(-6), now.AddDays(-4));
         await CreateAsync(client, new { name = "first", query = "select count(*)", interval = "1h" });
         await CreateAsync(client, new { name = "second", query = "select count(*) group by @Service", interval = "1h" });
         Assert.Null((await runner.RunAsync(now, Ct)).Error);
@@ -1701,7 +1697,7 @@ public sealed class RollupTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddHours(-5), now.AddMinutes(-10));
+        await IngestAsync(server, client, now.AddHours(-5), now.AddMinutes(-10));
         await CreateAsync(client, new { name = "count", query = "select count(*)", interval = "10m" });
         Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
 
@@ -1726,7 +1722,7 @@ public sealed class RollupTests : IAsyncDisposable
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddDays(-10), now.AddMinutes(-10));
+        await IngestAsync(server, client, now.AddDays(-10), now.AddMinutes(-10));
         var rollup = await CreateAsync(client, new { name = "recent", query = "select count(*) group by @Service", interval = "1h", retainDays = 2 });
         var runner = server.Services.GetRequiredService<RollupRunner>();
         Assert.Null((await runner.RunAsync(now, Ct)).Error);
@@ -1750,7 +1746,7 @@ public sealed class RollupTests : IAsyncDisposable
         var server = Server(new Dictionary<string, string> { ["Query:Timeout"] = "00:10:00" });
         var client = server.CreateAuthenticatedClient();
         var now = DateTimeOffset.UtcNow;
-        await IngestAsync(client, now.AddHours(-3), now.AddMinutes(-10));
+        await IngestAsync(server, client, now.AddHours(-3), now.AddMinutes(-10));
         await CreateAsync(client, new { name = "sevens", query = "select count(*)", interval = "7m" });
         var runner = server.Services.GetRequiredService<RollupRunner>();
         Assert.Null((await runner.RunAsync(now, Ct)).Error);

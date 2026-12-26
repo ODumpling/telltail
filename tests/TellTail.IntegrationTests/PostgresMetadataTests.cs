@@ -270,8 +270,8 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             _dataPath, PostgresSettings(connection), services: services => services.ConfigureDbContext<PostgresMetadataDbContext>(o => o.AddInterceptors(race)));
         var admin = server.CreateAuthenticatedClient();
         var hour = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddHours(-5), TimeSpan.FromHours(1));
-        async Task IngestAsync(int minute) =>
-            (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = hour.AddMinutes(minute), message = "m" } }, Ct)).EnsureSuccessStatusCode();
+        Task IngestAsync(int minute) =>
+            server.IngestJsonAsync(admin, new[] { new { timestamp = hour.AddMinutes(minute), message = "m" } });
         (await admin.PostAsJsonAsync("/api/rollups", new { name = "count", query = "select count(*)", interval = "1h" }, Ct)).EnsureSuccessStatusCode();
         var runner = server.Services.GetRequiredService<RollupRunner>();
         var late = server.Services.GetRequiredService<RollupLateEvents>();
