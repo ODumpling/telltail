@@ -43,7 +43,7 @@ public sealed class DrilldownTests
     [InlineData("select count(*) group by @EventType, @Pattern, @ErrorGroup", new[] { "@EventType", "@Pattern", "@ErrorGroup", null })]
     [InlineData("select count(*) group by Elapsed - Elapsed % 100", new[] { "Elapsed - Elapsed % 100", null })]
     [InlineData("select count(*) group by -Elapsed", new[] { "-Elapsed", null })]
-    [InlineData("select count(*) group by if @Level = 'Error' then 'bad' else 'ok'", new[] { "(if @Level = 'Error' then 'bad' else 'ok')", null })]
+    [InlineData("select count(*) group by if @Level = 'Error' then 'bad' else 'ok'", new[] { "if @Level = 'Error' then 'bad' else 'ok'", null })]
     [InlineData("select count(*) group by lower(@Service), length(Name), substring(Name, 1, 2), typeof(x), extract(@Message, 'id=(\\d+)')", new[] { "lower(@Service)", "length(Name)", "substring(Name, 1, 2)", "typeof(x)", "extract(@Message, 'id=(\\d+)')", null })]
     [InlineData("select count(*) group by hour_of_day(@Timestamp), day_of_week(@Timestamp)", new[] { "hour_of_day(@Timestamp)", "day_of_week(@Timestamp)", null })]
     [InlineData("select count(*) group by $kb, $route", new[] { "$kb", "$route", null })]
@@ -147,7 +147,7 @@ public sealed class DrilldownTests
         var variables = QueryVariables.Of(new Dictionary<string, IReadOnlyList<string>?> { ["v"] = null });
         var query = TqlParser.ParseAggregate("select count(*) group by if @Service = {{v}} and @Level = 'Error' then 'a' else 'b'", variables: variables);
 
-        Assert.Equal(["(if @Level = 'Error' then 'a' else 'b')", null], Drilldown.Of(query)!.Keys);
+        Assert.Equal(["if @Level = 'Error' then 'a' else 'b'", null], Drilldown.Of(query)!.Keys);
     }
 
     // A long run in an if's condition, every other comparison on All (Opus r3: the now() checks walked both sides of
@@ -166,8 +166,8 @@ public sealed class DrilldownTests
 
         Assert.InRange(clock.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(10));
         Assert.NotNull(where);
-        Assert.StartsWith("@Timestamp > '2026-12-03T09:00:00.0000000Z' and (if @Level = 'Error' and Status != 1000 and ", where.Where, StringComparison.Ordinal);
-        Assert.StartsWith("(if @Level = 'Error' and Status != 1000 and ", key!.Keys[0], StringComparison.Ordinal);
+        Assert.StartsWith("@Timestamp > '2026-12-03T09:00:00.0000000Z' and if @Level = 'Error' and Status != 1000 and ", where.Where, StringComparison.Ordinal);
+        Assert.StartsWith("if @Level = 'Error' and Status != 1000 and ", key!.Keys[0], StringComparison.Ordinal);
     }
 
     // A number expression's group of no value holds its NaN and ±infinity (results hold neither), which "= null" alone
@@ -182,7 +182,7 @@ public sealed class DrilldownTests
         const string max = "1.7976931348623157E+308";
         string Overflow(string key) => $"({key} = null or {key} > {max} or {key} < -{max})";
         Assert.Equal(
-            [null, Overflow("N * 10"), Overflow("-(N * 10)"), null, Overflow("$kb"), null, Overflow("(if x = 1 then N * 2 else 0)"), null, null],
+            [null, Overflow("N * 10"), Overflow("-(N * 10)"), null, Overflow("$kb"), null, Overflow("if x = 1 then N * 2 else 0"), null, null],
             drilldown.Nulls);
         foreach (var filter in drilldown.Nulls!.OfType<string>())
         {
@@ -223,7 +223,7 @@ public sealed class DrilldownTests
         var drilldown = Drilldown.Of(query, now: now)!;
 
         Assert.Equal(
-            ["(if @Timestamp > '2026-12-03T09:00:00.0000000Z' then 'new' else 'old')", "(if @Timestamp > '2026-12-03T10:00:00.0000000Z' then N * 2 else 0)", "@Service", null],
+            ["if @Timestamp > '2026-12-03T09:00:00.0000000Z' then 'new' else 'old'", "if @Timestamp > '2026-12-03T10:00:00.0000000Z' then N * 2 else 0", "@Service", null],
             drilldown.Keys);
         Assert.DoesNotContain(drilldown.Keys.Concat(drilldown.Nulls!), k => k is not null && k.Contains("now()", StringComparison.Ordinal));
         Assert.Contains("'2026-12-03T10:00:00.0000000Z'", drilldown.Nulls![1], StringComparison.Ordinal);
@@ -232,7 +232,7 @@ public sealed class DrilldownTests
 
         // Without the instant, now() stays (and Now is left out).
         var unpinned = Drilldown.Of(query)!;
-        Assert.Equal("(if @Timestamp > now() - 1h then 'new' else 'old')", unpinned.Keys[0]);
+        Assert.Equal("if @Timestamp > now() - 1h then 'new' else 'old'", unpinned.Keys[0]);
         Assert.Null(unpinned.Now);
     }
 

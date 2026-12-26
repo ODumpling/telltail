@@ -1,11 +1,14 @@
+using System.Text.RegularExpressions;
+
 namespace TellTail.Query;
 
 /// <summary>
 /// Printing a node to parse again (<see cref="OperandExtensions.ToQueryText(TqlNode)"/>): with only the parentheses the
 /// parser's precedence and associativity need, so the text nests no deeper than the query it was parsed from (and
-/// parses again within <see cref="TqlParser.MaxDepth"/>). A node prints in a slot its parent gives it (<see cref="In"/>):
-/// the loosest binding that can stand there without parentheses. A node given none (printed by a parent that doesn't
-/// give its children slots) takes parentheses wherever it would need them anywhere.
+/// parses again within <see cref="TqlParser.MaxDepth"/>), but for a dashboard variable's values (a balanced run of or,
+/// which what names a column prints as it is: a level more for each doubling of them). A node prints in a slot its
+/// parent gives it (<see cref="In"/>): the loosest binding that can stand there without parentheses. A node given none
+/// (printed by a parent that doesn't give its children slots) takes parentheses wherever it would need them anywhere.
 /// </summary>
 /// <remarks>
 /// A filter (a <c>where</c>, <see cref="Filter"/>) prints each run of <c>and</c> (or of <c>or</c>) flat, one level however
@@ -14,11 +17,11 @@ namespace TellTail.Query;
 /// keys, and its <c>having</c> and <c>order by</c>, which name them; a piped query's <c>stats</c> and <c>fields</c>
 /// columns, and its uses of them, even within a filter: <see cref="Exactly"/>), so it is the same name.
 /// </remarks>
-internal static class QueryText
+internal static partial class QueryText
 {
     // Binding strengths, loosest first, as the parser's precedences. A node stands in a slot without parentheses where
-    // its strength is at least the slot's. An if (Conditional) has the loosest (it runs to the end of what holds it), so
-    // it stands only where something ends it: a function's argument, a clause, a column.
+    // its strength is at least the slot's. An if (Conditional) stands anywhere but before arithmetic (its else takes the
+    // arithmetic after it: Followed).
     internal const int Anywhere = 0;
     internal const int Or = 1;
     internal const int And = 2;
@@ -48,31 +51,68 @@ internal static class QueryText
     [ThreadStatic]
     private static int _slot;
 
+    // Whether arithmetic follows the node being printed (in its slot) in the text.
+    [ThreadStatic]
+    private static bool _followed;
+
     // While printing a piped query: the columns it names with as, because printed they would be named otherwise.
     [ThreadStatic]
     internal static PipelineAliases? Aliases;
 
-    /// <summary>The node printed where nodes binding at least as tightly as <paramref name="slot"/> need no parentheses.</summary>
-    internal static string In(TqlNode node, int slot)
+    /// <summary>
+    /// The node printed where nodes binding at least as tightly as <paramref name="slot"/> need no parentheses;
+    /// <paramref name="followed"/>: with arithmetic after it.
+    /// </summary>
+    internal static string In(TqlNode node, int slot, bool followed = false)
     {
-        var (outerNode, outerSlot) = (_node, _slot);
-        (_node, _slot) = (node, slot);
+        var outer = (_node, _slot, _followed);
+        (_node, _slot, _followed) = (node, slot, followed);
         try
         {
             return node.ToString()!;
         }
         finally
         {
-            (_node, _slot) = (outerNode, outerSlot);
+            (_node, _slot, _followed) = outer;
         }
     }
 
+    /// <summary>Whether a node of this strength takes parentheses in its slot.</summary>
+    internal static bool Wraps(TqlNode node, int strength) => strength < (ReferenceEquals(_node, node) ? _slot : Atom);
+
     /// <summary>The text of a node of this strength, in parentheses where its slot needs them.</summary>
-    internal static string Wrap(TqlNode node, int strength, string text) =>
-        strength < (ReferenceEquals(_node, node) ? _slot : Atom) ? "(" + text + ")" : text;
+    internal static string Wrap(TqlNode node, int strength, string text) => Wraps(node, strength) ? "(" + text + ")" : text;
+
+    /// <summary>
+    /// Whether arithmetic follows the end of a node of this strength (and so its last part, an if's else, would take it):
+    /// arithmetic follows the node, which isn't in parentheses.
+    /// </summary>
+    internal static bool Trails(TqlNode node, int strength) => !Wraps(node, strength) && ReferenceEquals(_node, node) && _followed;
 
     /// <summary>A node printed in the slot its parent gave this one (a node that prints as another, which takes its place).</summary>
-    internal static string AsItself(TqlNode node, TqlNode inner) => In(inner, ReferenceEquals(_node, node) ? _slot : Atom);
+    internal static string AsItself(TqlNode node, TqlNode inner) =>
+        ReferenceEquals(_node, node) ? In(inner, _slot, _followed) : In(inner, Atom, followed: true);
+
+    /// <summary>
+    /// An if: in parentheses only before arithmetic (which its else would take) or given no slot; its condition with a
+    /// first word the parser would read as other than one (if then = 1, if not in = 1: an attribute named if) quoted.
+    /// </summary>
+    internal static string If(Conditional node)
+    {
+        var condition = In(node.Condition, Anywhere);
+        if (Ambiguous().Match(condition) is { Success: true } match && (match.Groups[1].Length == 0 || match.Groups[2].Value.Equals("in", StringComparison.OrdinalIgnoreCase)))
+        {
+            condition = match.Groups[1].Value + "`" + match.Groups[2].Value + "`" + condition[match.Length..];
+        }
+
+        var text = $"if {condition} then {In(node.Then, Anywhere)} else {In(node.Else, Anywhere)}";
+        return ReferenceEquals(_node, node) && !_followed ? text : "(" + text + ")";
+    }
+
+    // A first word after if that doesn't start its condition (TqlParser.StartsCondition): a bare name of one segment that
+    // is then, else, in or a text operator, or in after not.
+    [GeneratedRegex(@"^(not )?(then|else|in|like|ci_contains|matches|search)(?![\w.`])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex Ambiguous();
 
     /// <summary>
     /// The node printed to parse again in the slot given, as <see cref="OperandExtensions.ToQueryText(TqlNode)"/> does: a

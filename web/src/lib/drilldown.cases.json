@@ -126,10 +126,10 @@
     {
       "query": "select count(*) group by if @Level = 'Error' then 'bad' else 'ok'",
       "columns": [{ "name": "if (@Level = 'Error') then 'bad' else 'ok'", "type": "string", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
-      "drilldown": { "where": null, "keys": ["(if @Level = 'Error' then 'bad' else 'ok')", null], "bucket": null },
+      "drilldown": { "where": null, "keys": ["if @Level = 'Error' then 'bad' else 'ok'", null], "bucket": null },
       "rows": [
-        { "values": ["ok", 7], "filter": "(if @Level = 'Error' then 'bad' else 'ok') = 'ok'", "events": ["c", "d", "f", "g", "h", "i", "j"] },
-        { "values": ["bad", 3], "filter": "(if @Level = 'Error' then 'bad' else 'ok') = 'bad'", "events": ["a", "b", "e"] }
+        { "values": ["ok", 7], "filter": "if @Level = 'Error' then 'bad' else 'ok' = 'ok'", "events": ["c", "d", "f", "g", "h", "i", "j"] },
+        { "values": ["bad", 3], "filter": "if @Level = 'Error' then 'bad' else 'ok' = 'bad'", "events": ["a", "b", "e"] }
       ]
     },
     {

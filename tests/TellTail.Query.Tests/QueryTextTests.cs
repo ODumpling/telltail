@@ -43,11 +43,14 @@ public sealed partial class QueryTextTests
     [InlineData("select count(*) where a = 1 or b = 2 and not c = 3", "select count(*) where a = 1 or b = 2 and not c = 3")]
     [InlineData("select count(*) where (a = 1 or b = 2) and not (c = 3 or d = 4)", "select count(*) where (a = 1 or b = 2) and not (c = 3 or d = 4)")]
     [InlineData("select count(*) where not not a = 1", "select count(*) where not not a = 1")]
-    [InlineData("select sum(a - (b - c) * -d / (e % 2)), sum(-(a + b)), sum(- -a)", "select sum(a - (b - c) * -d / (e % 2)), sum(-(a + b)), sum(--a)")]
+    [InlineData("select sum(a - (b - c) * -d / (e % 2)), sum(-(a + b)), sum(- -a)", "select sum(a - (b - c) * -d / (e % 2)), sum(-(a + b)), sum(- -a)")]
     [InlineData("select sum((a + b) + (c + d)), sum((a * b) * (c * d))", "select sum(a + b + (c + d)), sum(a * b * (c * d))")]
     [InlineData("select sum(if a = 1 then if b = 1 then 1 else 2 else if c = 1 then 3 else 4)", "select sum(if a = 1 then if b = 1 then 1 else 2 else if c = 1 then 3 else 4)")]
     [InlineData("select sum((if a = 1 then 1 else 2) + 1), sum(1 + (if a = 1 then 1 else 2) - 3)", "select sum((if a = 1 then 1 else 2) + 1), sum(1 + (if a = 1 then 1 else 2) - 3)")]
-    [InlineData("select count(*) where (if a = 1 then 1 else 0) > 0 and @Timestamp > now() - 1h", "select count(*) where (if a = 1 then 1 else 0) > 0 and @Timestamp > now() - 1h")]
+    [InlineData("select sum(1 + (if a = 1 then 1 else 2)), sum(-(if a = 1 then 1 else 2)), sum(-(if a = 1 then 1 else 2) * 2)", "select sum(1 + if a = 1 then 1 else 2), sum(-if a = 1 then 1 else 2), sum(-(if a = 1 then 1 else 2) * 2)")]
+    [InlineData("select sum((1 + (if a = 1 then 1 else 2)) * 2), sum(1 + (2 + (if a = 1 then 1 else 2)))", "select sum((1 + if a = 1 then 1 else 2) * 2), sum(1 + (2 + if a = 1 then 1 else 2))")]
+    [InlineData("select count(*) where (if a = 1 then 1 else 0) > 0 and @Timestamp > now() - 1h", "select count(*) where if a = 1 then 1 else 0 > 0 and @Timestamp > now() - 1h")]
+    [InlineData("select sum(if (then = 1) then 1 else 0), sum(if (`else`.x = 1) then 1 else 0), sum(if (not `in` = 1) then 1 else 0), sum(if (Like = 'a') then 1 else 0)", "select sum(if `then` = 1 then 1 else 0), sum(if else.x = 1 then 1 else 0), sum(if not `in` = 1 then 1 else 0), sum(if `Like` = 'a' then 1 else 0)")]
     [InlineData("select count(*) group by lower(if a = 1 then @Service else @Environment), Bytes / 1024", "select count(*) group by lower(if a = 1 then @Service else @Environment), Bytes / 1024")]
     [InlineData("select count(*) where Tags[?] = 'a' or not Items[*].Qty > 0", "select count(*) where Tags[?] = 'a' or not Items[*].Qty > 0")]
     public void Prints_only_the_parentheses_it_needs(string tql, string printed)
@@ -72,6 +75,10 @@ public sealed partial class QueryTextTests
     [InlineData("select sum({0})", "if a = {0} then 1 else {1}", "0")]
     [InlineData("select sum({0})", "if a = {0} then {1} else 0", "0")]
     [InlineData("select sum({0})", "(if a = {0} then 1 else 0) + ({1})", "0")]
+    [InlineData("select sum({0})", "-{1}", "if a = 1 then 1 else 0")]
+    [InlineData("select sum({0})", "if {1} > {0} then 1 else 0", "a")]
+    [InlineData("select sum({0})", "a{0} * 2 + if a = {0} then 1 else {1}", "0")]
+    [InlineData("select count(*) where {0}", "not {1}", "if a = 1 then 1 else 0 = 1")]
     [InlineData("| stats count(*) as n by @Service | stats sum(if {0} then 1 else 0)", "n = {0} and ({1})", "n = 99")]
     [InlineData("| stats count(*) as n by @Service | fields if {0} then 1 else 0", "n = {0} and ({1})", "n = 99")]
     public void The_deepest_query_of_a_shape_prints_to_parse_again(string query, string level, string innermost)
@@ -112,6 +119,9 @@ public sealed partial class QueryTextTests
     [InlineData(
         "| eval column_1 = 1 | stats sum(if Bytes > {{v}} and Bytes > 1 then 1 else 0), sum(column_1)",
         "| eval column_1 = 1 | stats sum(if Bytes > 1 then 1 else 0) as column_2, sum(column_1)")]
+    [InlineData(
+        "| eval x = 1 | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | fields if a > {{v}} and a > 0 then x else x | fields 1",
+        null)]
     public void Columns_renamed_by_all_variables_print_with_a_name_of_their_own(string tql, string? printed)
     {
         var query = TqlParser.ParseAggregate(tql, variables: All(tql));

@@ -496,16 +496,21 @@ public sealed record Arithmetic(Operand Left, ArithmeticOperator Operator, Opera
         }
 
         var strength = Operator is ArithmeticOperator.Add or ArithmeticOperator.Subtract ? QueryText.Additive : QueryText.Multiplicative;
-        return QueryText.Wrap(this, strength, $"{QueryText.In(Left, strength)} {Operator.Symbol()} {QueryText.In(Right, strength + 1)}");
+        var right = QueryText.In(Right, strength + 1, followed: QueryText.Trails(this, strength));
+        return QueryText.Wrap(this, strength, $"{QueryText.In(Left, strength, followed: true)} {Operator.Symbol()} {right}");
     }
 }
 
 /// <summary><c>-operand</c> on a number (null when the operand is not one). <c>-5</c> is a <see cref="NumberLiteral"/>.</summary>
 public sealed record Negation(Operand Operand, TextSpan Span) : Operand(Span)
 {
-    public override string ToString() => QueryText.Active
-        ? QueryText.Wrap(this, QueryText.Prefix, "-" + QueryText.In(Operand, QueryText.Prefix))
-        : $"(-{Operand})";
+    public override string ToString() => QueryText.Active ? QueryText.Wrap(this, QueryText.Prefix, Negated()) : $"(-{Operand})";
+
+    // Two minus signs apart (- -a), never read as one token.
+    private string Negated() =>
+        QueryText.In(Operand, QueryText.Prefix, followed: QueryText.Trails(this, QueryText.Prefix)) is var operand && operand.StartsWith('-')
+            ? "- " + operand
+            : "-" + operand;
 }
 
 /// <summary>
@@ -518,12 +523,7 @@ public sealed record Negation(Operand Operand, TextSpan Span) : Operand(Span)
 public sealed record Conditional(Predicate Condition, Operand Then, Operand Else, TextSpan Span) : Operand(Span)
 {
     // Printed to parse again, its parts end at then, else and whatever ends the if.
-    public override string ToString() => QueryText.Active
-        ? QueryText.Wrap(
-            this,
-            QueryText.Anywhere,
-            $"if {QueryText.In(Condition, QueryText.Anywhere)} then {QueryText.In(Then, QueryText.Anywhere)} else {QueryText.In(Else, QueryText.Anywhere)}")
-        : $"(if {Condition} then {Then} else {Else})";
+    public override string ToString() => QueryText.Active ? QueryText.If(this) : $"(if {Condition} then {Then} else {Else})";
 }
 
 /// <summary>
@@ -782,7 +782,9 @@ public static class OperandExtensions
 
     /// <summary>
     /// The node (a query, a condition) printed to be parsed again: with only the parentheses precedence and
-    /// associativity need, so it nests no deeper than the query it was parsed from (within <see cref="TqlParser.MaxDepth"/>).
+    /// associativity need, so it nests no deeper than the query it was parsed from (within <see cref="TqlParser.MaxDepth"/>),
+    /// but for a dashboard variable's values: written in as a balanced run of or, which what names a column prints as it
+    /// is (a level more for each doubling of the values).
     /// A filter (a <c>where</c>) prints each run of and (or of or) flat, <c>a and b and c</c>, one level however it
     /// associates (or however ad-hoc filters were joined to it); what names a result column (and the clauses that name
     /// one) prints as the parser reads it, so it parses back to the same tree, and the same name. An

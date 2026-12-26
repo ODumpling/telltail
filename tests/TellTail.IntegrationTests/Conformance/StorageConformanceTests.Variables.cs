@@ -131,7 +131,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("[[2]]", bound.GetProperty("rows").GetRawText());
 
         var text = bound.GetProperty("query").GetString()!;
-        Assert.StartsWith("select count(*) where (if @Level = 'Error' and Status != 1000 and Status != 1001 and ", text, StringComparison.Ordinal);
+        Assert.StartsWith("select count(*) where if @Level = 'Error' and Status != 1000 and Status != 1001 and ", text, StringComparison.Ordinal);
         Assert.Equal("[[2]]", (await VariableQueryAsync(new { query = text })).GetProperty("rows").GetRawText());
     }
 
