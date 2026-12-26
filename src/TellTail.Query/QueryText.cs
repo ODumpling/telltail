@@ -180,21 +180,29 @@ internal static partial class QueryText
     }
 
     /// <summary>
-    /// A query in a query (a <c>join</c> stage's): printed as a query of its own, its columns renamed with as names of its
-    /// own (its stats columns are numbered from 0 too). Not printing to parse again: as <see cref="object.ToString"/>.
+    /// A <c>join</c> stage: its query printed as a query of its own, its columns renamed with as names of its own (its stats
+    /// columns are numbered from 0 too), and each key in <c>on</c> named as that query prints its column. A key written by
+    /// its name alone (<c>on @Service</c>) stays so while that name prints as written, as it then names the same in both
+    /// queries; else it is written out (<c>on column_1 = to_text(Bytes)</c>), the same match.
     /// </summary>
-    internal static string Nested(AggregateQuery query)
+    internal static string Join(JoinStage stage)
     {
         var outer = Aliases;
-        Aliases = null;
+        string query;
+        List<string> names;
+        Aliases = stage.Query.Pipeline is { } pipeline ? PipelineAliases.Of(pipeline) : null;
         try
         {
-            return query.ToString();
+            query = stage.Query.ToString();
+            names = stage.Keys.Select(k => k.Reference is { } reference ? Exactly(reference) : k.Name).ToList();
         }
         finally
         {
             Aliases = outer;
         }
+
+        var keys = stage.Keys.Select((k, i) => k.Short && names[i] == k.Name ? names[i] : $"{names[i]} = {k.Value.ToColumnText()}");
+        return $"join {(stage.Inner ? "inner " : "")}({query})" + (stage.Keys.Count == 0 ? "" : " on " + string.Join(", ", keys));
     }
 
     /// <summary>

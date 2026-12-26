@@ -82,6 +82,7 @@ public sealed partial class QueryTextTests
     [InlineData("select count(*) where {0}", "not {1}", "if a = 1 then 1 else 0 = 1")]
     [InlineData("| stats count(*) as n by @Service | stats sum(if {0} then 1 else 0)", "n = {0} and ({1})", "n = 99")]
     [InlineData("| stats count(*) as n by @Service | fields if {0} then 1 else 0", "n = {0} and ({1})", "n = 99")]
+    [InlineData("| join (| stats sum(if {0} then 1 else 0) by @Service | stats count(*) as m by sum(if {0} then 1 else 0)) on sum(if {0} then 1 else 0) = Bytes", "a = {0} and ({1})", "a = 99")]
     public void The_deepest_query_of_a_shape_prints_to_parse_again(string query, string level, string innermost)
     {
         string Nest(int levels)
@@ -126,6 +127,13 @@ public sealed partial class QueryTextTests
     [InlineData(
         "| stats sum(if a > {{v}} and a > 0 then 1 else 0), count(*) by @Service | join (| stats sum(if b > {{v}} and b > 0 then 1 else 0), count(*) as n by @Service, @Level | stats sum(n) as total by @Service) on @Service",
         "| stats sum(if a > 0 then 1 else 0) as column_1, count(*) by @Service | join (| stats sum(if b > 0 then 1 else 0) as column_1, count(*) as n by @Service, @Level | stats sum(n) as total by @Service) on @Service")]
+    [InlineData(
+        "| join (| stats sum(if b > {{v}} and b > 0 then 1 else 0) by @Service | stats count(*) as m by sum(if b > {{v}} and b > 0 then 1 else 0)) on sum(if b > {{v}} and b > 0 then 1 else 0) = Bytes",
+        "| join (| stats sum(if b > 0 then 1 else 0) as column_1 by @Service | stats count(*) as m by column_1) on column_1 = to_text(Bytes)")]
+    [InlineData("| stats sum(if b > {{v}} and b > 0 then 1 else 0) by @Service | join (| stats sum(if b > {{v}} and b > 0 then 1 else 0) by @Service | stats count(*) as m by sum(if b > {{v}} and b > 0 then 1 else 0)) on sum(if b > {{v}} and b > 0 then 1 else 0)", null)]
+    [InlineData("| stats sum(if c > {{v}} and c > 0 then 1 else 0), sum(if b > {{v}} and b > 0 then 1 else 0) by @Service | join (| stats sum(if b > {{v}} and b > 0 then 1 else 0) by @Service | stats count(*) as m by sum(if b > {{v}} and b > 0 then 1 else 0)) on sum(if b > {{v}} and b > 0 then 1 else 0)", null)]
+    [InlineData("| join (| stats sum(if b > {{v}} and b > 0 then 1 else 0) by @Service | stats count(*) as m by sum(if b > {{v}} and b > 0 then 1 else 0) | fields sum(if b > {{v}} and b > 0 then 1 else 0) as k, sum(if b > {{v}} and b > 0 then 1 else 0), m) on k = Bytes", "| join (| stats sum(if b > 0 then 1 else 0) as column_1 by @Service | stats count(*) as m by column_1 | fields column_1 as k, column_1, m) on k = to_text(Bytes)")]
+    [InlineData("| eval column_1 = 5 | join (| stats sum(if b > {{v}} and b > 0 then 1 else 0) by @Service | stats count(*) as m by sum(if b > {{v}} and b > 0 then 1 else 0) | fields sum(if b > {{v}} and b > 0 then 1 else 0) as k, sum(if b > {{v}} and b > 0 then 1 else 0), m) on k = Bytes", null)]
     public void Columns_renamed_by_all_variables_print_with_a_name_of_their_own(string tql, string? printed)
     {
         var query = TqlParser.ParseAggregate(tql, variables: All(tql));

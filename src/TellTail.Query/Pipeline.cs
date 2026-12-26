@@ -196,9 +196,11 @@ public sealed record JoinStage(
     bool Inner, AggregateQuery Query, IReadOnlyList<JoinKey> Keys, IReadOnlyList<ComputedProperty> Fields, IReadOnlyList<Operand> Values, int Join,
     TextSpan Span) : PipeStage(Span)
 {
-    // The joined query in a scope of its own: printed to parse again, with the as names of its own renamed columns.
-    public override string ToString() =>
-        $"join {(Inner ? "inner " : "")}({QueryText.Nested(Query)})" + (Keys.Count == 0 ? "" : " on " + string.Join(", ", Keys));
+    // The joined query in a scope of its own: printed to parse again, with the as names of its own renamed columns, which
+    // its keys are named by in on too (QueryText.Join).
+    public override string ToString() => QueryText.Active
+        ? QueryText.Join(this)
+        : $"join {(Inner ? "inner " : "")}({Query})" + (Keys.Count == 0 ? "" : " on " + string.Join(", ", Keys));
 }
 
 /// <summary>
@@ -210,6 +212,12 @@ public sealed record JoinStage(
 /// <param name="Short">Written <c>on name</c>: the value is the rows' own of that name.</param>
 public sealed record JoinKey(string Name, Operand Inner, Operand Value, bool Short, TextSpan Span) : TqlNode(Span)
 {
+    /// <summary>
+    /// The key's column as <c>on</c> names it, read in the joined query's scope: printed to parse again, it names the column
+    /// as the joined query prints it (its as name, or its text as that prints).
+    /// </summary>
+    public ComputedProperty? Reference { get; init; }
+
     public override string ToString() => Short ? Name : $"{Name} = {Value.ToColumnText()}";
 }
 
