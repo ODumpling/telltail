@@ -129,8 +129,8 @@ internal static class ExternalSignIn
         IReadOnlyCollection<string> listed = [.. mapped];
         if (sent.Count > TellTailUser.MaxGroups)
         {
-            var policyGroups = await db.AccessPolicies.AsNoTracking().Select(p => p.Groups).ToListAsync(cancellationToken);
-            listed = [.. listed, .. policyGroups.SelectMany(g => g)];
+            var policies = await db.AccessPolicies.AsNoTracking().Select(p => new AccessPolicy { Name = p.Name, Groups = p.Groups, GroupNames = p.GroupNames }).ToListAsync(cancellationToken);
+            listed = [.. listed, .. policies.SelectMany(p => p.MatchedGroups())];
         }
 
         var kept = PolicyGroups.Cap(sent, listed, out var dropped);

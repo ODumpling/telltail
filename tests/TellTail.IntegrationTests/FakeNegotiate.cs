@@ -181,6 +181,9 @@ internal sealed class FakeWindowsGroupLookup : IWindowsGroupLookup
 
     public int Calls;
 
+    /// <summary>False: as off Windows, where nothing can be looked up.</summary>
+    public bool Available { get; set; } = true;
+
     /// <summary>When set, each lookup waits for it first, as one asking a slow domain controller would.</summary>
     public ManualResetEventSlim? Gate { get; set; }
 
@@ -195,6 +198,11 @@ internal sealed class FakeWindowsGroupLookup : IWindowsGroupLookup
 
         return Sids.TryGetValue(name, out var sid) ? sid : null;
     }
+
+    /// <summary>Names of accounts that aren't groups (users, computers).</summary>
+    public ConcurrentDictionary<string, bool> NotGroups { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public WindowsAccountSid? FindAccount(string name) => FindSid(name) is { } sid ? new WindowsAccountSid(sid, !NotGroups.ContainsKey(name)) : null;
 }
 
 /// <summary>The system clock, moved on by <see cref="Advance"/> (its timers still run in real time).</summary>
