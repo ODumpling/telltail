@@ -425,4 +425,24 @@ public interface ISqlDialect
     /// value that reads the event only where it doesn't count (<c>if 1 = 1 then 'api' else @Service</c>) can't join on it.
     /// </summary>
     string LookupKey(string value, string timestamp);
+
+    /// <summary>
+    /// SQL expression: <paramref name="value"/>, a column of a <c>join</c>'s rows, as one a left join leaves NULL where no
+    /// row matches (a store that fills such a column with its type's default makes it nullable).
+    /// </summary>
+    string Nullable(string value);
+
+    /// <summary>
+    /// SQL condition: <paramref name="otherwise"/> while <paramref name="condition"/> isn't true; where it is, the statement
+    /// fails with an error whose message holds <paramref name="marker"/> (letters and underscores, written as it is), which
+    /// the store turns into the error it stands for (see <c>SqlTranslator.JoinRowsMarker</c>). The condition is read on
+    /// every row, whatever <paramref name="otherwise"/> is (so a filter on another column can't skip it).
+    /// </summary>
+    string Fail(string condition, string marker, string otherwise);
+
+    /// <summary>
+    /// A common table expression of a <c>WITH</c> clause: <paramref name="name"/> for the rows of <paramref name="select"/>,
+    /// read where each use reads it (its conditions applied to the source there), not held whole.
+    /// </summary>
+    string CommonRelation(string name, string select);
 }

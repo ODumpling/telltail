@@ -188,6 +188,10 @@ describe('Aggregate queries', () => {
     ["a = 'it''s | x'", false],
     ["a = 'unterminated | stats count(*)", false],
     ['a # b | x', true],
+    // A joined query's | are its own; the join's is the query's.
+    ['(| stats count(*))', false],
+    ['| join (| stats count(*) as n)', true],
+    ["a = ')' | x", true],
   ])('isAggregateQuery(%j) is %s', (text, expected) => {
     expect(isAggregateQuery(text)).toBe(expected)
   })

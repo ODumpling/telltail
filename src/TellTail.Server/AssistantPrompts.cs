@@ -95,12 +95,17 @@ public static partial class AssistantPrompts
         parse <text> '<regex>' as <name>, ... (one field per capturing group, as extract() picks it out);
         lookup <table> on <key column> = <value> [ci] (an uploaded lookup table's other columns become fields; a value that
         isn't text is looked up by its to_text; ci ignores case);
+        join [left|inner] (<piped query>) [on <key> [= <value>], ...] (another piped query over the same events and range, with
+        stats; each row gets the stats row whose keys match: on lists every key of its last stats once, `on k` meaning `k = k`,
+        matched by to_text, null never matching; its other columns become fields, named with as; left keeps unmatched rows
+        with nulls, inner drops them; no keys: its one row joins every row; it can't name the query's fields, nor have a lookup
+        or join; up to 2 per query, at most 100000 rows);
         stats <aggregate> [as <name>], ... [by <key> [as <name>], ...] (keys and aggregates as in select; up to 4 per query, each later
         one grouping the rows of the one before: its aggregates of their columns, not first/last, its keys columns or time(w) re-bucketing
         the time column before);
         sort <value> [asc|desc], ...; limit <n>; fields <value> [as <name>], ... (the result's columns).
         Fields are named in later stages. After stats only its columns can be named (`count(*)` or its as name).
-        The first stats can't follow sort or limit; where and sort can't follow limit (until the next stats); lookup goes before
+        The first stats can't follow sort or limit; where, sort and join can't follow limit (until the next stats); lookup goes before
         stats. A limit before a later stats keeps the first rows in that part's sort order.
 
         ## Examples

@@ -788,7 +788,7 @@ public static class OperandExtensions
         DurationLiteral => ValueTypes.None,
         FunctionCall f => f.Function.Result(),
         UuidLiteral => ValueTypes.Uuid,
-        StatsColumn s => s.Type switch
+        TableColumn s => s.Type switch
         {
             ColumnType.Number => ValueTypes.Number,
             ColumnType.String => ValueTypes.String,
@@ -821,7 +821,7 @@ public static class OperandExtensions
     public static ColumnType KeyType(this Operand operand) => operand switch
     {
         ComputedProperty c => c.Value.KeyType(),
-        StatsColumn s => s.Type,
+        TableColumn s => s.Type,
         BuiltInProperty { Field: BuiltIn.EventType or BuiltIn.Duration } => ColumnType.Number,
         BuiltInProperty or ResourceProperty => ColumnType.String,
         Property => ColumnType.Json,
@@ -1050,6 +1050,37 @@ public sealed record AggregateQuery(
     /// </summary>
     public Predicate? EventCondition => (Pipeline?.EventConditions ?? []).Aggregate(
         Where, (filter, condition) => filter is null ? condition : new AndPredicate(filter, condition, TextSpan.Between(filter.Span, condition.Span)));
+
+    /// <summary>
+    /// The query with <paramref name="filter"/> applied to each filter on the events it reads: its <see cref="Where"/>
+    /// and each joined query's (<see cref="JoinStage.Query"/>), so what narrows the events it reads (an access policy, a
+    /// signal, an ad-hoc filter) narrows those a join reads too.
+    /// </summary>
+    public AggregateQuery WithEventFilter(Func<Predicate?, Predicate?> filter)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
+        var query = this with { Where = filter(Where) };
+        if (Pipeline is not { } pipeline || !pipeline.Joins.Any())
+        {
+            return query;
+        }
+
+        // A joined query has no join of its own (TqlParser), so this goes one level down.
+        return query with
+        {
+            Pipeline = pipeline with
+            {
+                Stages = [.. pipeline.Stages.Select(s => s is JoinStage join ? join with { Query = join.Query.WithEventFilter(filter) } : s)],
+            },
+        };
+    }
+
+    /// <summary>
+    /// <see cref="WithEventFilter"/> with <paramref name="filter"/> ANDed after each filter on the events (before it,
+    /// <paramref name="first"/>), or as it where there's none.
+    /// </summary>
+    public AggregateQuery AndEvents(Predicate? filter, bool first = false) => filter is null ? this : WithEventFilter(where =>
+        where is null ? filter : first ? new AndPredicate(filter, where, where.Span) : new AndPredicate(where, filter, where.Span));
 
     /// <summary>
     /// The result columns: group keys then aggregates, named by their TQL text; a piped query's

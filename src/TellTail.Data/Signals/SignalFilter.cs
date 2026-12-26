@@ -110,7 +110,7 @@ public static class SignalFilter
             return (result, null, false);
         }
 
-        TqlNode measured = query is null ? result! : query with { Where = And(result, query.Where) };
+        TqlNode measured = query is null ? result! : query.WithEventFilter(where => And(result, where));
         return TooLarge(measured, combined, query is null ? "filter" : "query") is { } tooLarge ? (null, tooLarge, true) : (result, null, false);
     }
 
@@ -144,7 +144,7 @@ public static class SignalFilter
     }
 
     /// <summary>
-    /// <paramref name="query"/> narrowed by the signals' combined filter (ANDed before its <c>where</c>), as
+    /// <paramref name="query"/> narrowed by the signals' combined filter (ANDed before its <c>where</c> and each joined query's), as
     /// <see cref="Combine"/> measures and refuses it.
     /// </summary>
     public static (AggregateQuery? Query, string? Error, bool TooLarge) Narrow(
@@ -153,7 +153,7 @@ public static class SignalFilter
         var (filter, error, tooLarge) = Combine(signals, null, computed, query);
         return error is not null ? (null, error, tooLarge)
             : filter is null ? (query, null, false)
-            : (query with { Where = query.Where is null ? filter : new AndPredicate(filter, query.Where, query.Where.Span) }, null, false);
+            : (query.AndEvents(filter, first: true), null, false);
     }
 
     /// <summary>

@@ -47,7 +47,7 @@ Every read goes through the caller's policies on the server, on both stores:
 | Read | With a row filter | With hidden attributes |
 | --- | --- | --- |
 | Events: search (by time and by relevance), one event and its context, exports, patterns, rate changes | Only the rows it allows; counts and orders are of those rows | Removed from each event; a filter reading one is refused |
-| Queries (`/api/query`, dashboard panels, `telltail query`): aggregate and piped queries, ad-hoc filters, signals | Counted, grouped and sorted over the allowed rows only, also when a [rollup](/features/rollups#which-queries-read-a-rollup) answers | Refused when the query, a filter, a signal or a computed field it uses reads one (in any stage: `where`, `eval`, `parse`, `stats`, `sort`, `fields`, ...) |
+| Queries (`/api/query`, dashboard panels, `telltail query`): aggregate and piped queries, ad-hoc filters, signals | Counted, grouped and sorted over the allowed rows only, also when a [rollup](/features/rollups#which-queries-read-a-rollup) answers | Refused when the query, a filter, a signal or a computed field it uses reads one (in any stage: `where`, `eval`, `parse`, `stats`, `sort`, `fields`, ..., and a `join`'s query, which reads only allowed rows too) |
 | Autocomplete (`/api/properties`) | Sampled from the allowed rows | Not listed |
 | Traces: search, one trace (waterfall) | Only the allowed spans: a trace's summary counts only them, a trace without any isn't found | Removed from spans, their events and links |
 | [Service performance](/features/service-performance) | Counts only the allowed requests (of a request stored more than once, its first allowed copy) | Shows no attributes, so nothing to remove |
