@@ -36,6 +36,17 @@ public static partial class SqlTranslator
     public const string AttributesColumn = "attributes";
     public const string ResourceColumn = "resource";
 
+    /// <summary>
+    /// What the error of a statement whose <c>join</c> stage's query gave more than <see cref="TqlParser.MaxJoinRows"/>
+    /// rows holds (see <see cref="ISqlDialect.Fail"/>): a store that reads it in an error refuses the query as too large,
+    /// with <see cref="JoinRowsMessage"/>.
+    /// </summary>
+    public const string JoinRowsMarker = "TELLTAIL_JOIN_ROWS_EXCEEDED";
+
+    /// <summary>Why a query whose <c>join</c> stage's query gave too many rows was refused (see <see cref="JoinRowsMarker"/>).</summary>
+    public static readonly string JoinRowsMessage = string.Create(
+        CultureInfo.InvariantCulture, $"The joined query gives more than {TqlParser.MaxJoinRows:N0} rows; filter it or group by fewer keys.");
+
     /// <param name="parameterPrefix">Parameter names are this plus a counter; pick one other parameters of the query don't use.</param>
     /// <param name="target">
     /// The schema the filter runs against (parse it for the same target). <see cref="TqlTarget.Spans"/>: the logical
@@ -346,11 +357,11 @@ public static partial class SqlTranslator
         // distinct by. A non-finite number is NULL, as results hold no infinity.
         private SqlFragment KeyValue(Operand operand)
         {
-            if (operand is StatsColumn column)
+            if (operand is TableColumn column)
             {
                 // A column of the rows of a piped query's stats (grouped or counted by a later one): as it is, a number as
                 // one, finite or NULL, with -0 as 0, as any number key.
-                return column.Type == ColumnType.Number ? $"({StatsValue(column, SqlType.Number)} + 0)" : StatsAlias(column);
+                return column.Type == ColumnType.Number ? $"({StatsValue(column, SqlType.Number)} + 0)" : ColumnAlias(column);
             }
 
             if (operand is Property property)
@@ -374,13 +385,13 @@ public static partial class SqlTranslator
             if (c.Left is NullLiteral || c.Right is NullLiteral)
             {
                 var other = c.Left is NullLiteral ? c.Right : c.Left;
-                if (Unaliased(other) is StatsColumn column)
+                if (Unaliased(other) is TableColumn column)
                 {
                     // A column of a piped query's stats rows: NULL whatever its type; a number also when it isn't finite
                     // (an overflowed sum), as the result shows it.
                     return column.Type == ColumnType.Number
                         ? $"({StatsValue(column, SqlType.Number)} IS NULL)"
-                        : $"({StatsAlias(column)} IS NULL)";
+                        : $"({ColumnAlias(column)} IS NULL)";
                 }
 
                 var value = other.Types() switch
@@ -393,11 +404,11 @@ public static partial class SqlTranslator
                 return value is null ? "true" : (SqlFragment)$"({value} IS NULL)";
             }
 
-            if (c.Operator.IsOrdering() && Unaliased(c.Left) is StatsColumn { Level: true } level && c.Right is StringLiteral name)
+            if (c.Operator.IsOrdering() && Unaliased(c.Left) is TableColumn { Level: true } level && c.Right is StringLiteral name)
             {
                 // A stats column of @Level orders by severity, as @Level does (the parser checked the name).
                 var rank = BuiltInExtensions.Severity(name.Value);
-                return $"coalesce({LevelRank(StatsAlias(level))} {Symbol(c.Operator)} {Bind(rank, SqlType.Number)}, false)";
+                return $"coalesce({LevelRank(ColumnAlias(level))} {Symbol(c.Operator)} {Bind(rank, SqlType.Number)}, false)";
             }
 
             if ((StatsInteger(c.Left, c.Operator, c.Right) ?? StatsInteger(c.Right, c.Operator.Flip(), c.Left)) is { } exact)
@@ -427,14 +438,14 @@ public static partial class SqlTranslator
         // any other number as a double (as the attribute does before stats). Else null.
         private SqlFragment? StatsInteger(Operand column, ComparisonOperator op, Operand value)
         {
-            if (Unaliased(column) is not StatsColumn { Type: ColumnType.Json } stats
+            if (Unaliased(column) is not TableColumn { Type: ColumnType.Json } stats
                 || value is not NumberLiteral { IsBeyondDouble: true, Integer: { } integer })
             {
                 return null;
             }
 
             var text = Bind(integer.ToString(CultureInfo.InvariantCulture), SqlType.String);
-            var exact = $"{dialect.JsonTextInteger(StatsAlias(stats))} {Symbol(op)} {dialect.ExactInteger(text)}";
+            var exact = $"{dialect.JsonTextInteger(ColumnAlias(stats))} {Symbol(op)} {dialect.ExactInteger(text)}";
             return $"coalesce({exact}, {Number(column)} {Symbol(op)} {Number(value)}, false)";
         }
 
@@ -569,7 +580,7 @@ public static partial class SqlTranslator
                 case AggregateValue a when type == SqlType.Number:
                     // A selected aggregate from its column; finite or NULL, as the result holds it.
                     return dialect.NullIfNotFinite(dialect.Double(AggregateAliases.GetValueOrDefault(a.Aggregate.ToString()) ?? Aggregate(a.Aggregate)));
-                case StatsColumn s:
+                case TableColumn s:
                     return StatsValue(s, type);
                 case LookupColumn l when type == SqlType.String:
                     return LookupColumnName(l);
@@ -611,9 +622,9 @@ public static partial class SqlTranslator
                         });
                     }
 
-                case TqlFunction.Length when Unaliased(arguments[0]) is StatsColumn { Type: ColumnType.Json } column:
+                case TqlFunction.Length when Unaliased(arguments[0]) is TableColumn { Type: ColumnType.Json } column:
                     // A piped query's stats column of an attribute: as the attribute's length, text's code points, else an array's elements.
-                    return $"coalesce({dialect.Length(Text(arguments[0]))}, {dialect.JsonTextArrayLength(StatsAlias(column))})";
+                    return $"coalesce({dialect.Length(Text(arguments[0]))}, {dialect.JsonTextArrayLength(ColumnAlias(column))})";
 
                 case TqlFunction.Length:
                     return dialect.Length(Text(arguments[0]));
@@ -632,8 +643,8 @@ public static partial class SqlTranslator
                     return dialect.HourOfDay(Column(BuiltIn.Timestamp).Column);
                 case TqlFunction.DayOfWeek:
                     return dialect.DayOfWeek(Column(BuiltIn.Timestamp).Column);
-                case TqlFunction.TypeOf when Unaliased(arguments[0]) is StatsColumn column:
-                    return dialect.JsonTextTypeName(StatsAlias(column));
+                case TqlFunction.TypeOf when Unaliased(arguments[0]) is TableColumn column:
+                    return dialect.JsonTextTypeName(ColumnAlias(column));
                 case TqlFunction.TypeOf:
                     {
                         var (column, path, _) = Json((Property)Resolve(arguments[0]));
@@ -681,9 +692,9 @@ public static partial class SqlTranslator
                         });
                     }
 
-                case StatsColumn { Type: ColumnType.Json } stats:
+                case TableColumn { Type: ColumnType.Json } stats:
                     {
-                        var text = StatsAlias(stats);
+                        var text = ColumnAlias(stats);
                         return AnyText(
                             dialect.JsonTextValue(text, SqlType.String),
                             dialect.IntegerText(dialect.JsonTextInteger(text)),

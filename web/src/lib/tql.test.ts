@@ -318,7 +318,7 @@ describe('tqlCompletions for spans', () => {
 })
 
 describe('tqlCompletions in piped queries', () => {
-  const stages = ['where', 'eval', 'parse', 'lookup', 'stats', 'sort', 'limit', 'fields']
+  const stages = ['where', 'eval', 'parse', 'lookup', 'join', 'stats', 'sort', 'limit', 'fields']
 
   it('offers the stages after |, when asked or typing', () => {
     expect(piped("@Level = 'Error' | ‸")).toEqual(stages)
@@ -481,6 +481,79 @@ describe('tqlCompletions in piped queries', () => {
     expect(piped('| fields @Level as level, ‸')).toEqual(expect.arrayContaining(['@Message', '@Timestamp']))
     expect(piped('| limit ‸')).toEqual([])
     expect(piped('| nope ‸')).toEqual([])
+  })
+
+  it('completes a join: left or inner, its query as a query of its own, then on, its keys and their values', () => {
+    expect(piped('| join ‸')).toEqual(['left', 'inner'])
+    expect(piped('| join in‸', false)).toEqual(['left', 'inner'])
+    expect(piped('| join inner ‸')).toEqual([])
+    // Inside the parentheses: a filter, then the stages but lookup and join, naming none of the query's fields.
+    expect(piped('| eval kb = Elapsed / 1024 | join (‸')).toEqual(expect.arrayContaining(['@Level', 'Elapsed', 'not']))
+    expect(piped('| eval kb = Elapsed / 1024 | join (‸')).not.toContain('kb')
+    expect(piped("| join (@Level = ‸")).toEqual(expect.arrayContaining(["'Error'"]))
+    expect(piped('| join left (| ‸')).toEqual(stages.filter((s) => s !== 'lookup' && s !== 'join'))
+    expect(piped('| join (@Level = 1 | stats count(*) ‸')).toEqual(['as', 'by'])
+    expect(piped('| join (| stats count(*) as n by @Service | where ‸')).toEqual(expect.arrayContaining(['n', '@Service']))
+    expect(piped('| join (| stats count(*) as n by @Service | where ‸')).not.toContain('@Level')
+    expect(piped('| join (| eval x = length(‸')).toEqual(expect.arrayContaining(['Elapsed']))
+    // After it: on, the keys not yet matched, a value of the query's own.
+    expect(piped('| join (| stats count(*) as n by @Service, time(1h)) ‸')).toEqual(['on'])
+    // No keys: no on (Sol r2).
+    expect(piped('| join (| stats count(*) as total) ‸')).toEqual([])
+    expect(piped('| join (| stats count(*) as n by @Service, time(1h) as t) on ‸')).toEqual(['@Service', 't'])
+    expect(piped('| join (| stats count(*) as n by @Service, time(1h)) on @Service, ‸')).toEqual(['time(1h)'])
+    expect(piped('| join (| stats count(*) as n by @Service) on @Service ‸')).toEqual([])
+    expect(piped('| eval s = lower(@Service) | join (| stats count(*) as n by @Service as s) on s = ‸')).toEqual(expect.arrayContaining(['s', '@Service', 'lower']))
+    expect(piped('| join (| stats count(*) as n by @Service as s) on s = ‸')).not.toContain('has')
+    expect(piped('| join (| stats count(*) as n by @Service as s) on s = @Service ‸')).toEqual([])
+    // Two names of one key are one key: matched by either, the other a field (Sol r2).
+    expect(piped('| join (| stats count(*) as total by @Service, Code | fields @Service, @Service as svc, Code, total) on @Service, ‸')).toEqual(['Code'])
+    expect(piped('| join (| stats count(*) as total by @Service, Code | fields @Service, @Service as svc, Code, total) on ‸')).toEqual(['@Service', 'svc', 'Code'])
+    const aliased = piped('| join (| stats count(*) as total by @Service, Code | fields @Service, @Service as svc, Code, total) on @Service, Code | where ‸')
+    expect(aliased).toEqual(expect.arrayContaining(['svc', 'total']))
+    // Matched by its other name, a key's @ name isn't a field (Opus r4).
+    expect(piped('| stats count(*) as c by @Service as svc | join (| stats count(*) as total by @Service | fields @Service, @Service as svc, total) on svc | where ‸')).not.toContain('@Service')
+    // A key's eval name, kept by fields; a key written quoted or in parentheses is the key (Sol r3).
+    expect(piped('| join (| stats count(*) as n by @Service | eval svc = @Service | fields svc, n) ‸')).toEqual(['on'])
+    expect(piped('| join (| stats count(*) as n by @Service | eval svc = @Service | fields svc, n) on ‸')).toEqual(['svc'])
+    expect(piped('| join (| stats count(*) as n by @Service | eval svc = 1 | fields svc, n) on ‸')).toEqual([])
+    expect(piped('| join (| stats count(*) as n by @Service as svc, Host) on `svc` = @Service, ‸')).toEqual(['Host'])
+    expect(piped('| join (| stats count(*) as n by @Service, Host) on (@Service), ‸')).toEqual(['Host'])
+    expect(piped('| join (| stats count(*) as n by @Service as svc, Host) on `svc` = @Service, Host | where ‸')).not.toContain('svc')
+    // Its columns after its fields: a key under its as name (Sol r1).
+    expect(piped('| join (| stats count(*) as n by @Service | fields @Service as svc, n) on ‸')).toEqual(['svc'])
+    const renamed = piped('| join (| stats count(*) as n, max(Elapsed) as top by @Service | fields @Service as svc, n) on svc | where ‸')
+    expect(renamed).toContain('n')
+    expect(renamed).not.toContain('svc')
+    expect(renamed).not.toContain('top')
+    // Its columns with a plain name but its keys are fields after it: max(Elapsed) needs as to be one (Sol r4).
+    const after = piped('| join (| stats count(*) as n, max(Elapsed) as top by @Service as s) on s | where ‸')
+    expect(after).toEqual(expect.arrayContaining(['n', 'top', '@Level']))
+    expect(after).not.toContain('s')
+    expect(piped('| join (| stats count(*) as n, max(Elapsed) by @Service) on @Service | where ‸')).not.toContain('max(Elapsed)')
+    // A time key's value is a time (Sol r4): @Timestamp, or after stats a column of these rows.
+    expect(piped('| join (| stats count(*) as n by time(1h)) on time(1h) = ‸')).toEqual(['@Timestamp'])
+    expect(piped('| join (| stats count(*) as n by time(1h) as t) on t = ‸')).toEqual(['@Timestamp'])
+    // A key grouping an earlier time column is a time too (Opus r5).
+    expect(piped('| join (| stats count(*) as n by time(1h) as t | stats sum(n) as s by t) on t = ‸')).toEqual(['@Timestamp'])
+    expect(piped('| join (| stats count(*) as n by time(1h) as t | eval u = t | stats sum(n) as s by u) on u = ‸')).toEqual(['@Timestamp'])
+    expect(piped('| join (| stats count(*) as n by time(1h) as t | fields t as u, n | stats sum(n) as s by u) on u = ‸')).toEqual(['@Timestamp'])
+    expect(piped('| join (| stats count(*) as n by time(1h) as t | eval t = 1 | stats sum(n) as s by t) on t = ‸')).not.toEqual(['@Timestamp'])
+    expect(piped('| stats count(*) as c by time(1h) | join (| stats count(*) as n by time(1h)) on time(1h) = ‸')).toEqual(['time(1h)'])
+    // After stats only these rows' time columns, under their as names (Opus r6).
+    expect(piped('| stats count(*) as c by time(1h) as w, @Service | join (| stats count(*) as n by time(1h) as t | stats sum(n) as s by t) on t = ‸')).toEqual(['w'])
+    expect(piped('| stats count(*) as c by @Service | join (| stats count(*) as n by time(1h)) on time(1h) = ‸')).toEqual([])
+    expect(piped('| join (| stats count(*) as n by @Service) on @Service = ‸')).toContain('@Service')
+    // A key named by an eval of itself stays the key; one parse names anew isn't (Sol r4).
+    expect(piped('| join (| stats count(*) as n by svc | eval svc = svc) on ‸')).toEqual(['svc'])
+    expect(piped("| join (| stats count(*) as n by svc | parse Host as '*' as svc) on ‸")).toEqual([])
+    // A built-in's name in any case is the built-in; a quoted attribute named like one isn't (Sol r4).
+    expect(piped('| join (| stats count(*) as n by @Service, Host) on @service, ‸')).toEqual(['Host'])
+    expect(piped('| join (| stats count(*) as n by `@Service`, @Service) on `@Service`, ‸')).toEqual(['@Service'])
+    expect(piped('| join (| stats count(*) as n by @Resource.`a`, @Resource.`A`) on @Resource.`A`, ‸')).toEqual(['@Resource.`a`'])
+    const columns = piped('| stats count(*) as c by @Service | join (| stats count(*) as all) | where ‸')
+    expect(columns).toEqual(expect.arrayContaining(['c', 'all']))
+    expect(columns).not.toContain('@Level')
   })
 
   it('completes a where stage as a filter', () => {

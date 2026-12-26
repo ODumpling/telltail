@@ -63,6 +63,9 @@ public sealed record Pipeline(IReadOnlyList<PipeStage> Stages, IReadOnlyList<Pip
     /// <summary>The <c>lookup</c> stages, in order (each joins its table where it is).</summary>
     public IEnumerable<LookupStage> Lookups => Stages.OfType<LookupStage>();
 
+    /// <summary>The <c>join</c> stages, in order (each joins its query's rows where it is).</summary>
+    public IEnumerable<JoinStage> Joins => Stages.OfType<JoinStage>();
+
     /// <summary>
     /// The result's row order: the last <c>sort</c> stage's keys (each a value of the rows it sorts), of those after the
     /// last <c>stats</c> when there is one; none without one.
@@ -82,8 +85,30 @@ public sealed record Pipeline(IReadOnlyList<PipeStage> Stages, IReadOnlyList<Pip
         }
     }
 
-    // Without stages (each was a where a variable set to All left out), the stage that gives the same columns.
-    public override string ToString() => Stages.Count == 0 ? "fields @Timestamp, @Level, @Message" : string.Join(" | ", Stages);
+    // Without stages (each was a where a variable set to All left out), the stage that gives the same columns. Printed to
+    // parse again, with the as names its renamed columns take (see QueryText.Aliases).
+    public override string ToString()
+    {
+        if (Stages.Count == 0)
+        {
+            return "fields @Timestamp, @Level, @Message";
+        }
+
+        if (!QueryText.Active || QueryText.Aliases is not null)
+        {
+            return string.Join(" | ", Stages);
+        }
+
+        QueryText.Aliases = PipelineAliases.Of(this);
+        try
+        {
+            return string.Join(" | ", Stages);
+        }
+        finally
+        {
+            QueryText.Aliases = null;
+        }
+    }
 }
 
 /// <summary>
@@ -114,7 +139,7 @@ public abstract record PipeStage(TextSpan Span) : TqlNode(Span);
 /// <summary><c>where condition</c>: keeps the rows the condition holds for.</summary>
 public sealed record WhereStage(Predicate Condition, TextSpan Span) : PipeStage(Span)
 {
-    public override string ToString() => $"where {Condition}";
+    public override string ToString() => $"where {QueryText.Filter(Condition)}";
 }
 
 /// <summary><c>eval name = value, ...</c>: gives each row the fields (a number or text, or a property), in order.</summary>
@@ -155,6 +180,51 @@ public sealed record LookupStage(
 }
 
 /// <summary>
+/// <c>join [left|inner] (query) [on column [= value], ...]</c>: gives each row the other columns of the row of a piped
+/// query over the same events (<see cref="Query"/>: its own filter and stages, ending in the rows of a <c>stats</c>) whose
+/// keys match the row's values, as fields named after the columns (<see cref="Fields"/>): null where no row matches (a
+/// left join, the default), or the row left out (<see cref="Inner"/>). <see cref="Keys"/> name every key of the query's
+/// last <c>stats</c> once, so at most one of its rows matches a row; without keys, its one row joins every row.
+/// </summary>
+/// <param name="Query">
+/// The joined query, in a scope of its own: it reads the events of the time range, signals, filters and access policies
+/// of the query it is in (see <see cref="AggregateQuery.WithEventFilter"/>).
+/// </param>
+/// <param name="Values">The values of the query's columns the fields hold, in the order of <see cref="Fields"/> (its rows' terms).</param>
+/// <param name="Join">Which join of the query this is, from 0.</param>
+public sealed record JoinStage(
+    bool Inner, AggregateQuery Query, IReadOnlyList<JoinKey> Keys, IReadOnlyList<ComputedProperty> Fields, IReadOnlyList<Operand> Values, int Join,
+    TextSpan Span) : PipeStage(Span)
+{
+    // The joined query in a scope of its own: printed to parse again, with the as names of its own renamed columns, which
+    // its keys are named by in on too (QueryText.Join).
+    public override string ToString() => QueryText.Active
+        ? QueryText.Join(this)
+        : $"join {(Inner ? "inner " : "")}({Query})" + (Keys.Count == 0 ? "" : " on " + string.Join(", ", Keys));
+}
+
+/// <summary>
+/// A key a <c>join</c> stage matches on: a column of the joined query's rows (<see cref="Name"/>, a key of its last
+/// <c>stats</c>; <see cref="Inner"/>, its value there) and a value of the rows it joins (<see cref="Value"/>). Both are
+/// text (their <c>to_text</c>), matching when the texts are equal (null never matches), or both times, matching when
+/// the instants are.
+/// </summary>
+/// <param name="Short">Written <c>on name</c>: the value is the rows' own of that name.</param>
+public sealed record JoinKey(string Name, Operand Inner, Operand Value, bool Short, TextSpan Span) : TqlNode(Span)
+{
+    /// <summary>
+    /// The key's column as <c>on</c> names it, read in the joined query's scope: printed to parse again, it names the column
+    /// as the joined query prints it (its as name, or its text as that prints).
+    /// </summary>
+    public ComputedProperty? Reference { get; init; }
+
+    /// <summary>The value of the rows as written, before it is read as text (<see cref="Value"/>): printed to parse again.</summary>
+    public Operand? Written { get; init; }
+
+    public override string ToString() => Short ? Name : $"{Name} = {Value.ToColumnText()}";
+}
+
+/// <summary>
 /// <c>stats aggregate [as name], ... [by key [as name], ...]</c>: one row per group of events (or, after another
 /// <c>stats</c>, of its rows), with a column per key then per aggregate, named by its <c>as</c> name or its text.
 /// </summary>
@@ -168,15 +238,18 @@ public sealed record StatsStage(
     /// </summary>
     public int Index { get; init; }
 
-    // A column named by its text prints so it parses back to the same tree (see AndPredicate.PrintingExact), as its names do.
+    // A column named by its text prints so it parses back to the same tree, and so the same name (see QueryText.Exactly), as
+    // its names do; or, printed to parse again as another name, with an as name (QueryText.Aliases).
     public override string ToString() =>
-        "stats " + string.Join(", ", Aggregates.Select((a, i) => Named(AggregateNames[i] is null ? AndPredicate.Exactly(a) : a.ToString(), AggregateNames[i])))
-        + (Keys.Count == 0 ? "" : " by " + string.Join(", ", Keys.Select((k, i) => Named(KeyText(k, KeyNames[i] is null), KeyNames[i]))));
+        "stats " + string.Join(", ", Aggregates.Select((a, i) => Named(QueryText.Exactly(a), AggregateNames[i] ?? Alias(Index + Keys.Count + i))))
+        + (Keys.Count == 0 ? "" : " by " + string.Join(", ", Keys.Select((k, i) => Named(KeyText(k), KeyNames[i] ?? Alias(Index + i)))));
 
-    // A key of the time column before, named by its text, keeps its parentheses: by time(1h) buckets that column again.
-    private static string KeyText(GroupKey key, bool byText)
+    private static string? Alias(int column) => QueryText.Aliases?.Columns.GetValueOrDefault(column);
+
+    // A key of the time column before keeps its parentheses: by time(1h) buckets that column again.
+    private static string KeyText(GroupKey key)
     {
-        var text = byText ? AndPredicate.Exactly(key) : key.ToString()!;
+        var text = QueryText.Exactly(key);
         return key is PropertyGroup && text.StartsWith("time(", StringComparison.Ordinal) ? $"({text})" : text;
     }
 
@@ -198,8 +271,14 @@ public sealed record LimitStage(int Count, TextSpan Span) : PipeStage(Span)
 /// <summary><c>fields value [as name], ...</c>: the result's columns, in order.</summary>
 public sealed record FieldsStage(IReadOnlyList<ComputedProperty> Fields, IReadOnlyList<bool> Named, TextSpan Span) : PipeStage(Span)
 {
+    // A column named by its text prints so it parses back to the same tree, and so the same name (see QueryText.Exactly);
+    // or, printed to parse again as another name, with an as name (QueryText.Aliases).
     public override string ToString() => "fields " + string.Join(", ", Fields.Select((f, i) =>
-        Named[i] ? $"{f.Value.ToColumnText()} as {f}" : f.Value.ToColumnText()));
+        Named[i] ? $"{Text(f.Value)} as {f}"
+        : QueryText.Aliases?.Fields.GetValueOrDefault(f) is { } alias ? $"{Text(f.Value)} as {TqlNames.Name(alias)}"
+        : Text(f.Value)));
+
+    private static string Text(Operand value) => QueryText.Active ? QueryText.Exactly(value) : value.ToColumnText();
 }
 
 /// <summary>
@@ -207,7 +286,23 @@ public sealed record FieldsStage(IReadOnlyList<ComputedProperty> Fields, IReadOn
 /// <see cref="StatsStage.Index"/>) or an aggregate's (after the keys), <see cref="Index"/> unique in the query. Its value
 /// is the column's, of the type the key or aggregate gives.
 /// </summary>
-public sealed record StatsColumn(int Index, ColumnType Type, string Name, TextSpan Span) : Operand(Span)
+public sealed record StatsColumn(int Index, ColumnType Type, string Name, TextSpan Span) : TableColumn(Type, Name, Span);
+
+/// <summary>
+/// A column a <c>join</c> stage gives each row (<see cref="Column"/> of the stage's <see cref="JoinStage.Fields"/>, from
+/// 0): the matched row's value of a column of the joined query, of its type; null where no row matches.
+/// </summary>
+public sealed record JoinColumn(int Join, int Column, ColumnType Type, string Name, TextSpan Span) : TableColumn(Type, Name, Span)
+{
+    /// <summary>Of a time column: the width of the joined query's buckets it holds (a key of a later stats keeps it).</summary>
+    public TimeSpan? Width { get; init; }
+}
+
+/// <summary>
+/// A column of rows a piped query reads by name: a <c>stats</c> stage's (<see cref="StatsColumn"/>) or a joined query's
+/// (<see cref="JoinColumn"/>), its value of <see cref="Type"/>.
+/// </summary>
+public abstract record TableColumn(ColumnType Type, string Name, TextSpan Span) : Operand(Span)
 {
     /// <summary>
     /// Whether the column is <c>@Level</c> (a key of it, or its <c>first</c> or <c>last</c>): it orders (<c>&gt;=</c>, ...) by

@@ -53,7 +53,7 @@ public sealed record MetricQuery(
 
     public override string ToString() =>
         "metric " + AggregateName
-        + (Where is null ? "" : $" where {Where}")
+        + (Where is null ? "" : $" where {QueryText.Filter(Where)}")
         + (GroupBy.Count == 0 ? "" : " group by " + string.Join(", ", GroupBy));
 
     // Each dot-separated part a plain name the lexer reads as one (letters, digits, _; not starting with a digit or a keyword).

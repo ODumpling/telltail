@@ -103,7 +103,7 @@ public static class QueryEndpoints
 
             foreach (var filter in filters.Conditions)
             {
-                query = query with { Where = query.Where is null ? filter : new AndPredicate(query.Where, filter, query.Where.Span) };
+                query = query.AndEvents(filter);
             }
         }
 
@@ -149,13 +149,9 @@ public static class QueryEndpoints
                 : TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });
         }
 
-        var where = signalFilter is null ? query.Where
-            : query.Where is null ? signalFilter
-            : new AndPredicate(signalFilter, query.Where, query.Where.Span);
-
         var aggregation = new EventAggregation
         {
-            Query = query with { Where = where },
+            Query = query.AndEvents(signalFilter, first: true),
             From = request.From,
             To = to,
             Now = now,

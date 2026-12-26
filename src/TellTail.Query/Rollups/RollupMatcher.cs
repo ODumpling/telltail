@@ -113,13 +113,14 @@ public static class RollupMatcher
     /// and keys, in order, are the select's (<c>@Level = 'Error' | where @Service = 'api' | stats count(*) by @Level</c>:
     /// <c>select count(*) where @Level = 'Error' and @Service = 'api' group by @Level</c>). Its stats stage's rows are
     /// then that select's rows: the stages after it read only them (their columns, by any name), so they give the same
-    /// result over either. Null for any other query (one of more than one <c>stats</c> too).
+    /// result over either. Null for any other query (one of more than one <c>stats</c>, or with a <c>join</c>, too).
     /// </summary>
     public static AggregateQuery? Selected(AggregateQuery query)
     {
         ArgumentNullException.ThrowIfNull(query);
         // (A later stats groups the first's rows: read from a rollup only as the events are, for now.)
-        if (query.Pipeline is not { Stats: { } stats } pipeline || pipeline.StatsStages.Count > 1)
+        // A join reads events of its own (never from a rollup), wherever it is.
+        if (query.Pipeline is not { Stats: { } stats } pipeline || pipeline.StatsStages.Count > 1 || pipeline.Joins.Any())
         {
             return null;
         }

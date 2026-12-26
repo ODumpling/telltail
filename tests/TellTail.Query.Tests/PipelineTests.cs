@@ -526,7 +526,7 @@ public sealed class PipelineTests
         var query = TqlParser.ParseAggregate("@Level = 'Error' | where @Service = {{v}}", variables: variables);
         Assert.Empty(query.Pipeline!.Stages);
         var printed = query.ToQueryText();
-        Assert.Equal("(@Level = 'Error') | fields @Timestamp, @Level, @Message", printed);
+        Assert.Equal("@Level = 'Error' | fields @Timestamp, @Level, @Message", printed);
         Assert.Equal(query.Columns.Select(c => c.Name), TqlParser.ParseAggregate(printed).Columns.Select(c => c.Name));
     }
 

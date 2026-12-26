@@ -53,7 +53,7 @@ A [piped query](/query/reference#piped-queries) reads one too when it asks what 
 aggregates, `where` the filter and those stages `and`-ed, `group by` its keys:
 `@Level = 'Error' | where @Service = 'api' | stats count(*) by time(1h)` reads a rollup as
 `select count(*) where @Level = 'Error' and @Service = 'api' group by time(1h)` would. The stages after `stats` (`where`, `sort`, `limit`, `eval`, `fields`) and its `as` names work on its
-rows, which are the same either way, so they may follow. Other piped queries read the events.
+rows, which are the same either way, so they may follow (not a `join`, which reads events of its own). Other piped queries read the events.
 
 Over a range, the rollup answers for the whole buckets inside it that it has built and still keeps; the events answer
 for the rest (the partial buckets at either end, the buckets it hasn't built yet, and those past its retention), and
