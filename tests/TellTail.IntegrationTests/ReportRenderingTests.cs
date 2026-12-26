@@ -590,7 +590,22 @@ public sealed partial class ReportRenderingTests
     [InlineData("| stats count(*) as n by @Service, time(1h) | sort n | stats max(n) by @Service, time(1d)", false)]
     [InlineData("| stats count(*) as n by @Service, time(1h) | sort n desc | limit 3 | stats sum(n) by time(1d) | sort sum(n)", true)]
     [InlineData("| stats count(*) by @Service | where @Service = '| sort x'", false)]
+    // A joined query's stages are its own (#341, Opus r1).
+    [InlineData("| join (| stats count(*) as n by a | sort n) on a", false)]
+    [InlineData("| stats count(*) as n by a | join (| stats count(*) as all by a | sort all) on a | sort n", true)]
     public void A_sort_orders_the_result_after_the_last_stats(string query, bool ordered) => Assert.Equal(ordered, PanelData.HasOrderBy(query));
+
+    // As web/src/lib/api.ts dropsGroups: a limit, or a where or join inner after stats, leaves groups out.
+    [Theory]
+    [InlineData("| stats count(*) by time(5m) | limit 10", true)]
+    [InlineData("| stats count(*) by time(5m) | where count(*) > 1", true)]
+    [InlineData("@Level = 1 | where a = 1 | stats count(*) by time(5m)", false)]
+    [InlineData("| join (| stats count(*) as n by a | limit 3) on a | stats count(*) by time(5m)", false)]
+    [InlineData("| join (| stats count(*) as n by a | where n > 1) on a | stats count(*) by time(5m)", false)]
+    [InlineData("| stats count(*) by time(5m), a | join (| stats count(*) as n by a) on a", false)]
+    [InlineData("| stats count(*) by time(5m), a | join inner (| stats count(*) as n by a) on a", true)]
+    [InlineData("| join inner (| stats count(*) as n by a) on a | stats count(*) by time(5m)", false)]
+    public void Groups_are_left_out_by_a_limit_or_a_filter_after_stats(string query, bool drops) => Assert.Equal(drops, PanelData.DropsGroups(query));
 
     [GeneratedRegex(@"/Type /Page\b(?!s)")]
     private static partial Regex PageObject();

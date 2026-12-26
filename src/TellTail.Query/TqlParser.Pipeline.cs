@@ -28,10 +28,19 @@ public static partial class TqlParser
     /// <summary>Most <c>stats</c> stages in a piped query (each after the first groups the rows of the one before).</summary>
     public const int MaxStats = 4;
 
-    /// <summary>The stages of a piped query, as written after <c>|</c>.</summary>
-    public static readonly IReadOnlyList<string> PipeStages = ["where", "eval", "parse", "lookup", "stats", "sort", "limit", "fields"];
+    /// <summary>Most <c>join</c> stages in a piped query.</summary>
+    public const int MaxJoins = 2;
 
-    private const string StageHint = "Start each stage with where, eval, parse, lookup, stats, sort, limit or fields, such as | stats count(*) by @Service.";
+    /// <summary>
+    /// Most rows a <c>join</c> stage's query may give: past it the query fails (the store refuses it as too large), never
+    /// joins only some of them.
+    /// </summary>
+    public const int MaxJoinRows = 100_000;
+
+    /// <summary>The stages of a piped query, as written after <c>|</c>.</summary>
+    public static readonly IReadOnlyList<string> PipeStages = ["where", "eval", "parse", "lookup", "join", "stats", "sort", "limit", "fields"];
+
+    private const string StageHint = "Start each stage with where, eval, parse, lookup, join, stats, sort, limit or fields, such as | stats count(*) by @Service.";
 
     private sealed partial class Parser
     {
@@ -184,14 +193,55 @@ public static partial class TqlParser
         public AggregateQuery ParsePipeline()
         {
             Advance();
+            if (_current.Kind != TokenKind.Pipe && IsSelectQuery(text))
+            {
+                throw new TqlException(
+                    "select queries can't be piped; write the aggregates as a stats stage, such as @Level = 'Error' | stats count(*) by @Service.",
+                    _current.Span);
+            }
+
+            _scope = new PipeScope(null);
+            var query = ParsePipedQuery(joined: null);
+
+            // (A joined query is counted with the query it is in: what it reads, and the SQL it becomes, are this query's.)
+            if (TqlTree.Size(query, recorded: true) is var size && size > MaxPipelineSize)
+            {
+                throw new TqlException(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"This piped query is too large as it runs: {size:N0} terms, at most {MaxPipelineSize:N0} (a field counts its definition each time it is used). Use fields fewer times, or define them more simply."),
+                    query.Span);
+            }
+
+            if (TqlTree.Reads(query, recorded: true) is var reads && reads > MaxPipelineReads)
+            {
+                throw new TqlException(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"This piped query reads attributes too many times as it runs: {reads:N0}, at most {MaxPipelineReads:N0} (a field reads what its definition reads each time it is used). Use fields fewer times, or read fewer attributes."),
+                    query.Span);
+            }
+
+            return query;
+        }
+
+        // A piped query's filter and stages, in the current scope (a new one), up to the end of the query, or for a join's
+        // query (joined: the join's open parenthesis) up to the ')' that closes it, which is then current.
+        private AggregateQuery ParsePipedQuery(Token? joined)
+        {
             var first = _current;
             Predicate? filter = null;
+            if (joined is { } open && _current.Kind is TokenKind.RightParen or TokenKind.End)
+            {
+                throw new TqlException(NoJoinedStats, TextSpan.Between(open.Span, _current.Span));
+            }
+
             if (_current.Kind != TokenKind.Pipe)
             {
-                if (IsSelectQuery(text))
+                if (joined is not null && IsWord(_current, "select") && _lexer.Peek() is { Kind: TokenKind.Identifier or TokenKind.BuiltIn } next && !IsOperatorWord(next))
                 {
                     throw new TqlException(
-                        "select queries can't be piped; write the aggregates as a stats stage, such as @Level = 'Error' | stats count(*) by @Service.",
+                        "A joined query is piped, not a select: write its aggregates as a stats stage, such as join (@EventType = 'Deploy' | stats count(*) as deploys by @Service).",
                         _current.Span);
                 }
 
@@ -199,13 +249,13 @@ public static partial class TqlParser
                 if (_current.Kind != TokenKind.Pipe)
                 {
                     throw _current.Kind == TokenKind.RightParen
-                        ? new TqlException("Unmatched ')'.", _current.Span)
+                        ? joined is { } opened ? new TqlException(NoJoinedStats, TextSpan.Between(opened.Span, _current.Span)) : new TqlException("Unmatched ')'.", _current.Span)
                         : Unexpected("Join conditions with and/or, or start a stage with |.");
                 }
             }
 
             var pipeline = new PipelineState();
-            _scope = new PipeScope(null);
+            var end = joined is null ? "the end of the query" : "the ) that closes the joined query";
             while (_current.Kind == TokenKind.Pipe)
             {
                 var bar = Advance();
@@ -216,12 +266,18 @@ public static partial class TqlParser
                 }
 
                 var stage = keyword.Kind == TokenKind.Identifier && keyword.Text[0] != '`' ? keyword.Text.ToLowerInvariant() : null;
+                if (joined is not null && stage is "lookup" or "join")
+                {
+                    throw new TqlException("A joined query can't have a lookup or join of its own.", keyword.Span);
+                }
+
                 var parsed = stage switch
                 {
                     "where" => ParseWhereStage(keyword, pipeline),
                     "eval" => ParseEvalStage(keyword, pipeline),
                     "parse" => ParseParseStage(keyword, pipeline),
                     "lookup" => ParseLookupStage(keyword, pipeline),
+                    "join" => ParseJoinStage(keyword, pipeline),
                     "stats" => ParseStatsStage(keyword, pipeline),
                     "sort" => ParseSortStage(keyword, pipeline),
                     "limit" => ParseLimitStage(keyword, pipeline),
@@ -231,11 +287,11 @@ public static partial class TqlParser
                         : Unexpected(StageHint, keyword)),
                 };
 
-                if (_current.Kind is not (TokenKind.Pipe or TokenKind.End))
+                if (_current.Kind is not (TokenKind.Pipe or TokenKind.End) && !(joined is not null && _current.Kind == TokenKind.RightParen))
                 {
                     throw _current.Kind == TokenKind.RightParen
                         ? new TqlException("Unmatched ')'.", _current.Span)
-                        : Unexpected($"Expected {(parsed.Next is { } next ? next + ", " : "")}| and the next stage, or the end of the query.");
+                        : Unexpected($"Expected {(parsed.Next is { } next ? next + ", " : "")}| and the next stage, or {end}.");
                 }
 
                 if (parsed.Stage is { } added)
@@ -244,9 +300,14 @@ public static partial class TqlParser
                 }
             }
 
-            if (_current.Kind != TokenKind.End)
+            if (joined is not null && _current.Kind == TokenKind.End)
             {
-                throw Unexpected("Expected | and the next stage, or the end of the query.");
+                throw new TqlException("Query ends too early; expected the ) that closes the joined query.", TextSpan.Between(joined.Value.Span, _previous.Span));
+            }
+
+            if (_current.Kind != (joined is null ? TokenKind.End : TokenKind.RightParen))
+            {
+                throw Unexpected($"Expected | and the next stage, or {end}.");
             }
 
             var span = TextSpan.Between(first.Span, _previous.Span);
@@ -258,33 +319,15 @@ public static partial class TqlParser
             }
 
             var columns = pipeline.Output.Select(o => Column(o.Name, o.Value, pipeline)).ToList();
-            var query = new AggregateQuery(pipeline.Aggregates, filter, pipeline.Keys, span)
+            return new AggregateQuery(pipeline.Aggregates, filter, pipeline.Keys, span)
             {
                 Limit = pipeline.Limit,
                 LimitSpan = pipeline.LimitSpan,
                 Pipeline = new Pipeline(pipeline.Stages, columns, span),
             };
-
-            if (TqlTree.Size(query, recorded: true) is var size && size > MaxPipelineSize)
-            {
-                throw new TqlException(
-                    string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"This piped query is too large as it runs: {size:N0} terms, at most {MaxPipelineSize:N0} (a field counts its definition each time it is used). Use fields fewer times, or define them more simply."),
-                    span);
-            }
-
-            if (TqlTree.Reads(query, recorded: true) is var reads && reads > MaxPipelineReads)
-            {
-                throw new TqlException(
-                    string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"This piped query reads attributes too many times as it runs: {reads:N0}, at most {MaxPipelineReads:N0} (a field reads what its definition reads each time it is used). Use fields fewer times, or read fewer attributes."),
-                    span);
-            }
-
-            return query;
         }
+
+        private const string NoJoinedStats = "A joined query needs a stats stage: join matches rows to its groups.";
 
         // What the stages so far have made: the stages, the result's columns (by name, in order), the first stats stage's
         // aggregates and keys, the stats stages' columns, and what a later stage may follow (in the part of the last stats,
@@ -324,6 +367,8 @@ public static partial class TqlParser
             public TextSpan? LimitSpan { get; set; }
 
             public int Lookups { get; set; }
+
+            public int Joins { get; set; }
 
             // Sets the column of the name (in its place), or adds it.
             public void Set(string name, Operand value)
@@ -583,6 +628,315 @@ public static partial class TqlParser
             return new(new LookupStage(table, keyColumn, value, fields, rows, join, span) { IgnoreCase = ignoreCase }, null);
         }
 
+        private Parsed ParseJoinStage(Token keyword, PipelineState pipeline)
+        {
+            const string Example = "join (@EventType = 'Deploy' | stats count(*) as deploys by @Service) on @Service";
+            if (pipeline.Limit is not null)
+            {
+                throw new TqlException("join can't follow limit: join the rows, then limit them.", keyword.Span);
+            }
+
+            if (pipeline.Joins == MaxJoins)
+            {
+                throw new TqlException($"Too many join stages (over {MaxJoins}).", keyword.Span);
+            }
+
+            // left (the default): rows no row matches stay, their joined fields null; inner: they're left out.
+            var inner = false;
+            if (IsWord(_current, "left") || IsWord(_current, "inner"))
+            {
+                inner = IsWord(Advance(), "inner");
+            }
+
+            if (_current.Kind != TokenKind.LeftParen)
+            {
+                throw _current.Kind is TokenKind.End or TokenKind.Pipe
+                    ? new TqlException($"Expected the query to join, in parentheses, such as {Example}.", _previous.Span)
+                    : Unexpected($"Expected ( and the query to join, such as {Example}.");
+            }
+
+            // The joined query, in a scope of its own: it names the events' properties, never the fields of these rows.
+            var open = Advance();
+            var rows = _scope!;
+            AggregateQuery query;
+            PipeScope joinedRows;
+            _scope = new PipeScope(null);
+            try
+            {
+                query = ParsePipedQuery(open);
+                joinedRows = _scope;
+            }
+            finally
+            {
+                _scope = rows;
+            }
+
+            var close = Advance();
+            var joined = query.Pipeline!;
+            var last = joined.StatsStages.LastOrDefault() ?? throw new TqlException(NoJoinedStats, TextSpan.Between(open.Span, close.Span));
+
+            // The key (of the last stats) a column of the joined rows holds, if any (by its own name, or a field of it).
+            int? KeyOf(PipelineColumn column) =>
+                Unaliased(column.Value) is StatsColumn { Index: var index } && index >= last.Index && index < last.Index + last.Keys.Count ? index : null;
+            string KeyName(int index) => last.KeyNames[index - last.Index] is { } name ? TqlNames.Name(name) : last.Keys[index - last.Index].ToString()!;
+
+            var keys = new List<JoinKey>();
+            var matched = new Dictionary<int, int>(); // key → the column that matches it
+            if (IsWord(_current, "on"))
+            {
+                var on = Advance();
+                if (last.Keys.Count == 0)
+                {
+                    throw new TqlException("The joined query's stats has no keys (no by), so its one row joins every row: leave out on.", on.Span);
+                }
+
+                do
+                {
+                    keys.Add(ParseJoinKey(joined, joinedRows, KeyOf, matched, last, KeyName, Example));
+                }
+                while (TrySkip(TokenKind.Comma));
+            }
+
+            if (last.Keys.Count > 0 && Enumerable.Range(last.Index, last.Keys.Count).FirstOrDefault(k => !matched.ContainsKey(k), -1) is var missing and >= 0)
+            {
+                // A key that is an expression has no name but an as name (Opus r1).
+                var unnamed = last.KeyNames[missing - last.Index] is null && last.Keys[missing - last.Index] is ExpressionGroup { Expression: not ComputedProperty };
+                // A key the joined query's fields leave out can't be matched (Opus r2).
+                var dropped = !joined.Columns.Any(c => KeyOf(c) == missing);
+                throw new TqlException(
+                    dropped ? Dropped(KeyName(missing))
+                    : unnamed
+                        ? $"join matches on all the keys of the joined query's stats: name {KeyName(missing)} with as there, and list it in on."
+                        : $"join matches on all the keys of the joined query's stats: add {KeyName(missing)}, or drop it from by.",
+                    keys.Count > 0 ? TextSpan.Between(keys[0].Span, keys[^1].Span) : TextSpan.Between(keyword.Span, close.Span));
+            }
+
+            // Every other column of the joined rows: a field of these rows, of its name.
+            var span = TextSpan.Between(keyword.Span, _previous.Span);
+            var join = pipeline.Joins++;
+            var fields = new List<ComputedProperty>();
+            var values = new List<Operand>();
+            for (var i = 0; i < joined.Columns.Count; i++)
+            {
+                if (matched.ContainsValue(i))
+                {
+                    continue;
+                }
+
+                var column = joined.Columns[i];
+
+                // Another name of a key matched by one of its names (@Service beside its eval name svc): a field only if it
+                // can be one, else left out, as the rows have its value already (Opus r4).
+                if (PlainName(column.Name) is null && KeyOf(column) is { } held && matched.ContainsKey(held))
+                {
+                    continue;
+                }
+
+                var name = PlainName(column.Name)
+                    ?? throw new TqlException($"Name {column.Name} with as to join it.", TextSpan.Between(open.Span, close.Span));
+                if (_scope!.Fields.ContainsKey(column.Name))
+                {
+                    throw new TqlException($"The rows already have {column.Name}; name the joined column otherwise with as.", TextSpan.Between(open.Span, close.Span));
+                }
+
+                // A column of @Level (or that may hold a level) orders as it did there.
+                var table = StatsColumnIn(column.Value);
+                var value = new JoinColumn(join, fields.Count, column.Type, column.Name, span)
+                {
+                    Level = table?.Level ?? false,
+                    MayBeLevel = table?.MayBeLevel ?? ReadsLevel(column.Value),
+                    Of = column.Of,
+                    Width = column.Type == ColumnType.Time ? BucketWidth(joined, column.Value) : null,
+                };
+                fields.Add(Define(name, value, span, pipeline));
+                values.Add(column.Value);
+            }
+
+            return new(new JoinStage(inner, query, keys, fields, values, join, span), keys.Count > 0 ? "a comma" : last.Keys.Count > 0 ? "on" : null);
+        }
+
+        // name [= value]: a key of the joined query's last stats (named as its rows name it), and the value of these rows it
+        // matches (name alone: the rows' own of that name).
+        private JoinKey ParseJoinKey(
+            Pipeline joined, PipeScope joinedRows, Func<PipelineColumn, int?> keyOf, Dictionary<int, int> matched, StatsStage last,
+            Func<int, string> keyName, string example)
+        {
+            var start = _current;
+            if (!StartsValue(_current))
+            {
+                throw _current.Kind is TokenKind.End or TokenKind.Pipe
+                    ? new TqlException($"Expected a key of the joined query after on, such as {example}.", _previous.Span)
+                    : Unexpected($"Expected a key of the joined query, such as {example}.");
+            }
+
+            var keys = string.Join(", ", Enumerable.Range(last.Index, last.Keys.Count).Select(keyName));
+            var rows = _scope;
+            TqlNode named;
+            _scope = joinedRows;
+            try
+            {
+                named = ParseExpression(ComparisonPrecedence);
+            }
+            finally
+            {
+                _scope = rows;
+            }
+
+            var at = named is ComputedProperty { Local: { } local } ? FindColumn(joined, local) : -1;
+            if (at < 0 && Enumerable.Range(last.Index, last.Keys.Count).FirstOrDefault(k => keyName(k) == TextOf(named) && !joined.Columns.Any(c => keyOf(c) == k), -1) is var dropped and >= 0)
+            {
+                throw new TqlException(Dropped(keyName(dropped)), named.Span);
+            }
+
+            if (at < 0)
+            {
+                throw new TqlException($"{TextOf(named)} isn't a column of the joined query; join on its stats' keys: {keys}.", named.Span);
+            }
+
+            var column = joined.Columns[at];
+            if (keyOf(column) is not { } key)
+            {
+                throw new TqlException($"{column.Name} isn't a key of the joined query's stats; join on its keys: {keys}.", named.Span);
+            }
+
+            if (!matched.TryAdd(key, at))
+            {
+                throw new TqlException($"{keyName(key)} is matched twice; join matches on each key of the joined query's stats once.", named.Span);
+            }
+
+            // The value of these rows: after =, or (on name alone) the name read again here.
+            var written = TrySkip(TokenKind.Equal);
+            if (written && !StartsValue(_current))
+            {
+                throw _current.Kind is TokenKind.End or TokenKind.Pipe
+                    ? new TqlException($"Expected the value to match after =, such as {example}.", _previous.Span)
+                    : Unexpected($"Expected the value to match, such as {example}.");
+            }
+
+            if (!written)
+            {
+                _lexer.Reset(start.Span.Start);
+                _current = _lexer.Next();
+            }
+
+            TqlNode parsed;
+            try
+            {
+                parsed = ParseExpression(ComparisonPrecedence);
+            }
+            catch (TqlException) when (!written && column.Type == ColumnType.Time)
+            {
+                // on time(1h) where these rows have no time(1h) (before stats): what to match it on instead (Opus r1).
+                throw new TqlException(
+                    $"{column.Name} is a time: join it on a time of these rows, such as on {column.Name} = @Timestamp.",
+                    TextSpan.Between(start.Span, _previous.Span));
+            }
+
+            if (parsed is not Operand value)
+            {
+                throw new TqlException($"join matches a value, not a condition, such as {example}.", parsed.Span);
+            }
+
+            if (value is Literal || !ReadsEvents(value))
+            {
+                throw new TqlException("join matches a value of each row, such as @Service; this one is the same for all of them.", value.Span);
+            }
+
+            RequireNoElement(value);
+            var span = TextSpan.Between(start.Span, _previous.Span);
+
+            // Times match times (the same instant); anything else matches by its text.
+            var time = column.Type == ColumnType.Time;
+            if (time != IsTime(value))
+            {
+                throw new TqlException(
+                    time
+                        ? $"{column.Name} is a time: join it on a time, such as @Timestamp or a time(...) column of stats."
+                        : $"{value.ToColumnText()} is a time: join it on a time(...) key of the joined query.",
+                    value.Span);
+            }
+
+            const string Textable = "join matches a number, text or an attribute, such as @Service.";
+            return time
+                ? new JoinKey(column.Name, column.Value, value, !written, span)
+                : new JoinKey(column.Name, AsText(column.Value, Textable), AsText(value, Textable), !written, span);
+        }
+
+        private static string Dropped(string key) => $"The joined query's fields leave out its key {key}: keep it in fields to join on it.";
+
+        private static int FindColumn(Pipeline pipeline, string name)
+        {
+            for (var i = 0; i < pipeline.Columns.Count; i++)
+            {
+                if (pipeline.Columns[i].Name == name)
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        private static string TextOf(TqlNode node) => node is Operand operand ? operand.ToColumnText() : node.ToString()!;
+
+        // Whether the value is a time: @Timestamp, or a time column of stats rows (a time(...) key).
+        private static bool IsTime(Operand value) =>
+            Unaliased(value) is BuiltInProperty { Field: Query.BuiltIn.Timestamp } or TableColumn { Type: ColumnType.Time };
+
+        // The width of the buckets a time column of a piped query's stats rows holds: its time(w) key's, or (a key of a time
+        // column of the stats before) that column's; null for another time.
+        private static TimeSpan? BucketWidth(Pipeline pipeline, Operand value)
+        {
+            switch (Unaliased(value))
+            {
+                case JoinColumn join:
+                    return join.Width;
+                case StatsColumn column:
+                    var stats = pipeline.StatsStages.LastOrDefault(s => s.Index <= column.Index);
+                    if (stats is null || column.Index - stats.Index >= stats.Keys.Count)
+                    {
+                        return null;
+                    }
+
+                    return stats.Keys[column.Index - stats.Index] switch
+                    {
+                        TimeBucket bucket => bucket.Width,
+                        PropertyGroup { Property: var key } => BucketWidth(pipeline, key),
+                        ExpressionGroup { Expression: var key } => BucketWidth(pipeline, key),
+                        _ => null,
+                    };
+                default:
+                    return null;
+            }
+        }
+
+        // What a piped query's field stands for, through the fields it names.
+        private static Operand Unaliased(Operand operand)
+        {
+            while (operand is ComputedProperty { Local: not null } field)
+            {
+                operand = field.Value;
+            }
+
+            return operand;
+        }
+
+        // A column's name as a field's (one key, bare or quoted with backticks, as eval and as take), else null.
+        private static string? PlainName(string name)
+        {
+            try
+            {
+                var lexer = new TqlLexer(name);
+                return lexer.Next() is { Kind: TokenKind.Identifier, Elements: null, Path: [var key] } && key.Length > 0 && lexer.Next().Kind == TokenKind.End
+                    ? key
+                    : null;
+            }
+            catch (TqlException)
+            {
+                return null;
+            }
+        }
+
         private Parsed ParseStatsStage(Token keyword, PipelineState pipeline)
         {
             if (pipeline.StatsCount == MaxStats)
@@ -677,12 +1031,14 @@ public static partial class TqlParser
                 };
                 var level = held is Property p && (Resolve(p) is BuiltInProperty { Field: Query.BuiltIn.Level } || IsLevelColumn(p));
 
-                // A time key says its buckets' width (charts read it): time(w), or a time column of the stats before (whose
-                // buckets it keeps) as its time(w).
+                // A time key says its buckets' width (charts read it): time(w), a joined time column (its joined query's, Sol r2),
+                // or a time column of the stats before (whose buckets it keeps) as its time(w).
                 var width = nodes[i] switch
                 {
                     TimeBucket bucket => bucket.Width,
-                    GroupKey { Type: ColumnType.Time } => pipeline.TimeKey!.Value.Width,
+                    PropertyGroup { Property: var key } when Unaliased(key) is JoinColumn { Width: { } joinedWidth } => joinedWidth,
+                    ExpressionGroup { Expression: var key } when Unaliased(key) is JoinColumn { Width: { } joinedWidth } => joinedWidth,
+                    GroupKey { Type: ColumnType.Time } => pipeline.TimeKey?.Width,
                     _ => (TimeSpan?)null,
                 };
                 var text = width is { } w ? new TimeBucket(w, default).ToString() : nodes[i].ToString()!;
@@ -988,7 +1344,8 @@ public static partial class TqlParser
             var pending = new Stack<TqlNode>([value]);
             while (pending.TryPop(out var node))
             {
-                if (node is StatsColumn column && column.Index >= firstAggregate)
+                // (A joined number is one of these rows' too, as their aggregates are: one per row.)
+                if ((node is StatsColumn column && column.Index >= firstAggregate) || node is JoinColumn { Type: ColumnType.Number })
                 {
                     return true;
                 }
@@ -1005,7 +1362,7 @@ public static partial class TqlParser
             return false;
         }
 
-        // Whether the value reads the events (a property, or a column an earlier lookup gave them), not only constants
+        // Whether the value reads the events or rows (a property, a column of stats, a lookup or a join), not only constants
         // (lower('api')): ClickHouse can't join on a constant, and every event would get the same row.
         private static bool ReadsEvents(Operand value)
         {
@@ -1013,7 +1370,7 @@ public static partial class TqlParser
             var pending = new Stack<TqlNode>([value]);
             while (pending.TryPop(out var node))
             {
-                if (node is LookupColumn or (Property and not ComputedProperty))
+                if (node is LookupColumn or TableColumn or (Property and not ComputedProperty))
                 {
                     return true;
                 }
@@ -1044,12 +1401,17 @@ public static partial class TqlParser
             {
                 BuiltInProperty { Field: Query.BuiltIn.Timestamp } => ColumnType.Time,
                 BuiltInProperty { Field: Query.BuiltIn.Id } => ColumnType.String,
-                StatsColumn s => s.Type,
+                TableColumn s => s.Type,
                 _ => resolved.KeyType(),
             };
             // (After the last stats only its columns can be named: one past its keys is its aggregates'.)
-            var aggregate = pipeline.Stats && (resolved is StatsColumn s2 ? s2.Index >= pipeline.FirstAggregate : type == ColumnType.Number && ReadsAggregate(value, pipeline.FirstAggregate));
-            var of = resolved is StatsColumn s3 ? s3.Of ?? s3.Name : null;
+            var aggregate = pipeline.Stats && resolved switch
+            {
+                StatsColumn s2 => s2.Index >= pipeline.FirstAggregate,
+                JoinColumn j => j.Type == ColumnType.Number,
+                _ => type == ColumnType.Number && ReadsAggregate(value, pipeline.FirstAggregate),
+            };
+            var of = resolved is TableColumn s3 ? s3.Of ?? s3.Name : null;
             return new PipelineColumn(name, value, type, aggregate ? ColumnKind.Aggregate : ColumnKind.Group, of == name ? null : of);
         }
     }

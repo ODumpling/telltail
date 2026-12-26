@@ -571,13 +571,54 @@ public static partial class PanelData
     [GeneratedRegex("'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`")]
     private static partial Regex QuotedPattern();
 
-    private static bool IsPiped(string query) => Unquoted(query).Contains('|', StringComparison.Ordinal);
+    private static bool IsPiped(string query) => StageTexts(query) is { Count: > 0 };
 
-    private static List<string?> Stages(string query) =>
-        [.. Unquoted(query).Split('|').Skip(1).Select(stage => StagePattern().Match(stage) is { Success: true } m ? m.Groups[1].Value.ToLowerInvariant() : null)];
+    // The query's stages, each its text after its | (outside strings, quoted names and parentheses: a joined query's are
+    // its own).
+    private static List<string> StageTexts(string query)
+    {
+        var text = Unquoted(query);
+        var stages = new List<string>();
+        var depth = 0;
+        var start = -1;
+        for (var i = 0; i < text.Length; i++)
+        {
+            switch (text[i])
+            {
+                case '(':
+                    depth++;
+                    break;
+                case ')':
+                    depth = Math.Max(0, depth - 1);
+                    break;
+                case '|' when depth == 0:
+                    if (start >= 0)
+                    {
+                        stages.Add(text[start..i]);
+                    }
+
+                    start = i + 1;
+                    break;
+            }
+        }
+
+        if (start >= 0)
+        {
+            stages.Add(text[start..]);
+        }
+
+        return stages;
+    }
+
+    private static string? Keyword(string stage) => StagePattern().Match(stage) is { Success: true } m ? m.Groups[1].Value.ToLowerInvariant() : null;
+
+    private static List<string?> Stages(string query) => [.. StageTexts(query).Select(Keyword)];
 
     [GeneratedRegex(@"^\s*([\p{L}_]+)")]
     private static partial Regex StagePattern();
+
+    [GeneratedRegex(@"^\s*join\s+inner(?![\p{L}\p{N}_.])", RegexOptions.IgnoreCase)]
+    private static partial Regex InnerJoinPattern();
 
     /// <summary>
     /// Whether the query has <c>order by</c> (a piped one, a <c>sort</c> stage after its last <c>stats</c>: a sort before a
@@ -597,14 +638,19 @@ public static partial class PanelData
     [GeneratedRegex(@"(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])", RegexOptions.IgnoreCase)]
     private static partial Regex OrderByPattern();
 
-    /// <summary>Whether the query has <c>having</c> or <c>limit</c> (a piped one, a <c>limit</c> stage or a <c>where</c> after <c>stats</c>), which drop groups.</summary>
+    /// <summary>
+    /// Whether the query has <c>having</c> or <c>limit</c> (a piped one, a <c>limit</c> stage, or a <c>where</c> or
+    /// <c>join inner</c> after <c>stats</c>), which drop groups.
+    /// </summary>
     public static bool DropsGroups(string query)
     {
         if (IsPiped(query))
         {
-            var stages = Stages(query);
+            var texts = StageTexts(query);
+            var stages = texts.Select(Keyword).ToList();
             var stats = stages.IndexOf("stats");
-            return stages.Contains("limit") || (stats >= 0 && stages.Skip(stats + 1).Contains("where"));
+            return stages.Contains("limit")
+                || (stats >= 0 && texts.Skip(stats + 1).Any(stage => Keyword(stage) == "where" || InnerJoinPattern().IsMatch(stage)));
         }
 
         return DropsPattern().IsMatch(Unquoted(query));

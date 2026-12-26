@@ -123,6 +123,9 @@ public sealed partial class QueryTextTests
     [InlineData(
         "| eval x = 1 | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | eval x = x + x | fields if a > {{v}} and a > 0 then x else x | fields 1",
         null)]
+    [InlineData(
+        "| stats sum(if a > {{v}} and a > 0 then 1 else 0), count(*) by @Service | join (| stats sum(if b > {{v}} and b > 0 then 1 else 0), count(*) as n by @Service, @Level | stats sum(n) as total by @Service) on @Service",
+        "| stats sum(if a > 0 then 1 else 0) as column_1, count(*) by @Service | join (| stats sum(if b > 0 then 1 else 0) as column_1, count(*) as n by @Service, @Level | stats sum(n) as total by @Service) on @Service")]
     public void Columns_renamed_by_all_variables_print_with_a_name_of_their_own(string tql, string? printed)
     {
         var query = TqlParser.ParseAggregate(tql, variables: All(tql));

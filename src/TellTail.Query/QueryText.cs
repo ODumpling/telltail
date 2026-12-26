@@ -180,6 +180,24 @@ internal static partial class QueryText
     }
 
     /// <summary>
+    /// A query in a query (a <c>join</c> stage's): printed as a query of its own, its columns renamed with as names of its
+    /// own (its stats columns are numbered from 0 too). Not printing to parse again: as <see cref="object.ToString"/>.
+    /// </summary>
+    internal static string Nested(AggregateQuery query)
+    {
+        var outer = Aliases;
+        Aliases = null;
+        try
+        {
+            return query.ToString();
+        }
+        finally
+        {
+            Aliases = outer;
+        }
+    }
+
+    /// <summary>
     /// A run of <c>and</c> (or of <c>or</c>) from this node: flat, or, <see cref="Exact"/>, flat only down its left side
     /// (each right side a term, in parentheses if a run of the same operator itself). Walked without recursion along the
     /// run, which can be as long as the query. An <see cref="AllVariablePart"/> is the side that runs, which joins the run
