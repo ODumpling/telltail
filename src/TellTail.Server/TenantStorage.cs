@@ -734,7 +734,7 @@ internal sealed partial class TenantStorage
         Convert.ToInt64(await client.ExecuteScalarAsync(sql, parameters, null, cancellationToken), CultureInfo.InvariantCulture);
 
     private ClickHouseClient ClickHouseServer() =>
-        new(new ClickHouseClientSettings(new ClickHouseClientSettings(_clickHouse!)) { Database = "default", Timeout = TimeSpan.FromMinutes(2) });
+        new(new ClickHouseClientSettings(ClickHouseConnections.Settings(_clickHouse!)) { Database = "default", Timeout = TimeSpan.FromMinutes(2) });
 
     private static string QuotePostgres(string name) => "\"" + name.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
 

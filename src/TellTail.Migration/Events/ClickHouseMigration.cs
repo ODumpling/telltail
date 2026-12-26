@@ -431,7 +431,7 @@ public sealed class ClickHouseMigration : IDisposable
             await ClickHouseSchema.MigrateAsync(new ClickHouseOptions { ConnectionString = connectionString }, cancellationToken);
 
             // A segment insert can take a while; the default timeout is for queries.
-            client = new ClickHouseClient(new ClickHouseClientSettings(connectionString) { Timeout = TimeSpan.FromHours(1) });
+            client = new ClickHouseClient(new ClickHouseClientSettings(ClickHouseConnections.Settings(connectionString)) { Timeout = TimeSpan.FromHours(1) });
             parquet = new DuckDBConnection("DataSource=:memory:");
             await parquet.OpenAsync(cancellationToken);
 
