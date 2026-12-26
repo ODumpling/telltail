@@ -4,6 +4,7 @@ using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using TellTail.Migration.Events;
+using TellTail.Storage.ClickHouse;
 using TellTail.Storage.Embedded;
 
 namespace TellTail.Server;
@@ -213,7 +214,7 @@ public sealed partial class StorageMigration(
     /// </summary>
     public static async Task<(bool Ok, string Message)> ProbeAsync(string connectionString, bool requireEmpty, CancellationToken cancellationToken)
     {
-        var settings = new ClickHouseClientSettings(connectionString);
+        var settings = ClickHouseConnections.Settings(connectionString);
         var name = $"{settings.Host}:{settings.Port}";
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(ProbeTimeout);
