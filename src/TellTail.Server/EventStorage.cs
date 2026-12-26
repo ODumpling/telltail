@@ -126,6 +126,9 @@ public static partial class EventStorage
     [LoggerMessage(LogLevel.Warning, "Spill limits at or above the most memory a ClickHouse query may use, this user's cap or the server's limit ({Spilling}): {Limits}. Their queries reach it before they spill, and fail: set them well below it")]
     private static partial void LogSpillLimitsPastCap(ILogger logger, string limits, string spilling);
 
+    [LoggerMessage(LogLevel.Warning, "Key batches are off for {Limits}: the ClickHouse server's memory leaves no room above them ({Spilling}), so on this release their queries spill as before key batches and the largest take several times as long. Set them to {Bytes} or less to turn the batches on")]
+    private static partial void LogSpillLimitsWithoutBatches(ILogger logger, string limits, string spilling, long bytes);
+
     [LoggerMessage(LogLevel.Information, "Converted {Rows} hot profile samples to frame ids (stored before this version as frame names)")]
     private static partial void LogHotProfilesUpgraded(ILogger logger, long rows);
 
@@ -181,6 +184,12 @@ public static partial class EventStorage
             if (store.SpillLimitsPastCap is [_, ..] past)
             {
                 LogSpillLimitsPastCap(logger, string.Join(", ", past.Select(name => $"{ClickHouseOptions.SectionName}:{name}")), store.ServerSpilling);
+            }
+
+            if (store.SpillLimitsWithoutBatches is [_, ..] withoutBatches)
+            {
+                LogSpillLimitsWithoutBatches(
+                    logger, string.Join(", ", withoutBatches.Select(name => $"{ClickHouseOptions.SectionName}:{name}")), store.ServerSpilling, store.BatchesOnAtOrBelow);
             }
 
             return store;

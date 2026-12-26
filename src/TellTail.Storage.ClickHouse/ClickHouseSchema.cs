@@ -15,7 +15,7 @@ public static class ClickHouseSchema
     /// <summary>Creates the database if missing, then applies the steps not yet recorded. Returns the versions applied.</summary>
     public static async Task<IReadOnlyList<int>> MigrateAsync(ClickHouseOptions options, CancellationToken cancellationToken = default)
     {
-        var settings = new ClickHouseClientSettings(options.ConnectionString);
+        var settings = ClickHouseConnections.Settings(options.ConnectionString);
         if (!string.IsNullOrEmpty(settings.Database) && settings.Database != "default")
         {
             using var server = new ClickHouseClient(new ClickHouseClientSettings(settings) { Database = "default" });

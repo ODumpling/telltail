@@ -652,6 +652,11 @@ public sealed class ClickHouseSpillSettingsTests
         [2, 4, .. "name"u8, 5, .. "value"u8, 6, .. "String"u8, 6, .. "String"u8,
             .. rows.SelectMany(row => (string[])[row.Name, row.Value]).SelectMany(s => (byte[])[(byte)Encoding.UTF8.GetByteCount(s), .. Encoding.UTF8.GetBytes(s)])];
 
+    // RowBinaryWithNamesAndTypes: one String column, `value`, with these rows (each shorter than 128 bytes).
+    private static byte[] MetricRows(params string[] values) =>
+        [1, 5, .. "value"u8, 6, .. "String"u8,
+            .. values.SelectMany(s => (byte[])[(byte)Encoding.UTF8.GetByteCount(s), .. Encoding.UTF8.GetBytes(s)])];
+
     private const string Memory = ClickHouseEventStore.QueryMemorySetting;
 
     [Theory]
@@ -682,10 +687,11 @@ public sealed class ClickHouseSpillSettingsTests
 
         Assert.Equal((limitByInOrder, byKeys, cap, 966_367_641L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
         Assert.Null(store.ServerSpillingUnread);
-        Assert.EndsWith($"query memory cap {(cap > 0 ? cap.ToString(System.Globalization.CultureInfo.InvariantCulture) : "none")}; server memory limit 966367641; query threads 16", store.ServerSpilling, StringComparison.Ordinal);
-        Assert.Equal(2, server.Sql.Count);
+        Assert.EndsWith($"query memory cap {(cap > 0 ? cap.ToString(System.Globalization.CultureInfo.InvariantCulture) : "none")}; server memory limit 966367641; cgroup memory unknown; query threads 16", store.ServerSpilling, StringComparison.Ordinal);
+        Assert.Equal(3, server.Sql.Count);
         Assert.Contains("FROM system.settings", server.Sql[0], StringComparison.Ordinal);
         Assert.Contains("FROM system.server_settings", server.Sql[1], StringComparison.Ordinal);
+        Assert.Contains("FROM system.asynchronous_metrics", server.Sql[2], StringComparison.Ordinal);
     }
 
     [Theory]
@@ -711,7 +717,109 @@ public sealed class ClickHouseSpillSettingsTests
 
         Assert.Equal((true, 188_743_680L, 0L), (store.LimitByInOrder, store.QueryMemoryLimit, store.ServerMemoryLimit));
         Assert.Null(store.ServerSpillingUnread);
-        Assert.EndsWith("server memory limit unknown; query threads unknown", store.ServerSpilling, StringComparison.Ordinal);
+        Assert.EndsWith("server memory limit unknown; cgroup memory unknown; query threads unknown", store.ServerSpilling, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    // 24.x in a container capped at 2 GiB shows its host's memory as its limit (24.3: 13.9 GB): nine tenths of the
+    // cgroup's memory, as the server would take of its own (#357).
+    [InlineData("13900000000", "2147483648", 1_932_735_283L, 2_147_483_648L)]
+    // A fraction, as the metric is a Float64.
+    [InlineData("13900000000", "2147483648.5", 1_932_735_283L, 2_147_483_648L)]
+    // The host's memory, where the server has no cgroup limit, or a server whose own limit is lower: its setting.
+    [InlineData("966367641", "34359738368", 966_367_641L, 34_359_738_368L)]
+    [InlineData("966367641", "1073741824", 966_367_641L, 1_073_741_824L)]
+    // A user that may not read the server's settings: nine tenths of its cgroup's memory.
+    [InlineData(null, "2147483648", 1_932_735_283L, 2_147_483_648L)]
+    // No metric (a release without it), 0, or not a number: the setting as read.
+    [InlineData("13900000000", "", 13_900_000_000L, 0L)]
+    [InlineData("13900000000", "0", 13_900_000_000L, 0L)]
+    [InlineData("13900000000", "nan", 13_900_000_000L, 0L)]
+    [InlineData("13900000000", "1e300", 13_900_000_000L, 0L)]
+    public async Task The_server_s_memory_limit_is_at_most_nine_tenths_of_its_cgroup_s_memory(string? setting, string metric, long limit, long cgroup)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
+            ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, "1"), (Threads, "auto(4)")), null)
+            : sql.Contains("system.server_settings", StringComparison.Ordinal)
+                ? setting is null
+                    ? (null, (497, "user: Not enough privileges. To execute this query, it's necessary to have the grant SELECT(name, value) ON system.server_settings. (ACCESS_DENIED)"))
+                    : (SettingRows((ClickHouseEventStore.ServerMemorySetting, setting)), null)
+                : sql.Contains("system.asynchronous_metrics", StringComparison.Ordinal)
+                    ? (MetricRows(metric is "" ? [] : [metric]), null)
+                    : null;
+        using var store = server.Connect(new ManualTime());
+        (store.ServerMemoryLimit, store.CGroupMemory) = (1, 1);
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((true, limit, cgroup), (store.LimitByInOrder, store.ServerMemoryLimit, store.CGroupMemory));
+        Assert.Null(store.ServerSpillingUnread);
+        var shown = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"server memory limit {limit}; cgroup memory {(cgroup > 0 ? cgroup.ToString(System.Globalization.CultureInfo.InvariantCulture) : "unknown")}; query threads 4");
+        Assert.EndsWith(shown, store.ServerSpilling, StringComparison.Ordinal);
+        Assert.Contains("FROM system.asynchronous_metrics", server.Sql[^1], StringComparison.Ordinal);
+        Assert.Equal(ClickHouseEventStore.CGroupMemoryMetric, server.Parameters[^1]["cgroup"]);
+    }
+
+    [Theory]
+    // A user that may not read the server's metrics (select_from_system_db_requires_grant), or a metric read that stalls
+    // past the deadline: the server's setting stands, and the rest is read.
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_cgroup_memory_the_server_wont_show_leaves_its_limit_as_read(bool stalls)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
+            ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, "1"), (Memory, "188743680")), null)
+            : sql.Contains("system.server_settings", StringComparison.Ordinal)
+                ? (SettingRows((ClickHouseEventStore.ServerMemorySetting, "13900000000")), null)
+                : sql.Contains("system.asynchronous_metrics", StringComparison.Ordinal) && !stalls
+                    ? (null, (497, "user: Not enough privileges. To execute this query, it's necessary to have the grant SELECT(metric, value) ON system.asynchronous_metrics. (ACCESS_DENIED)"))
+                    : null;
+        server.Stall = sql => stalls && sql.Contains("system.asynchronous_metrics", StringComparison.Ordinal);
+        using var store = server.Connect(new ManualTime());
+        store.ServerSpillingTimeout = TimeSpan.FromSeconds(1);
+        (store.ServerMemoryLimit, store.CGroupMemory) = (1, 1);
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((true, 188_743_680L, 13_900_000_000L, 0L), (store.LimitByInOrder, store.QueryMemoryLimit, store.ServerMemoryLimit, store.CGroupMemory));
+        Assert.Null(store.ServerSpillingUnread);
+    }
+
+    [Fact]
+    public async Task The_spill_limits_whose_key_batches_the_server_s_memory_turns_off_are_named_for_the_startup_log_with_the_limit_that_turns_them_on()
+    {
+        // At the default 512 MiB on a server whose limit is 2 GiB or less, a quarter of it leaves no room above the limit
+        // (#357): the server warns at startup, with the limit at or below which batches run until twice it.
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        (store.TraceSpillBytes, store.ServicePerformanceSpillBytes, store.ServiceMapSpillBytes) = (512L << 20, 256L << 20, 0);
+        store.ServerRoomDivisor = 4;
+
+        // No cap known: batches until twice each limit.
+        Assert.Empty(store.SpillLimitsWithoutBatches);
+        Assert.Equal(0, store.BatchesOnAtOrBelow);
+        // A server with 2 GiB (a 1.8 GiB limit): room for 256 MiB, not 512.
+        store.ServerMemoryLimit = 1_932_735_283L;
+        Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsWithoutBatches);
+        Assert.Equal(1_932_735_283L / 8, store.BatchesOnAtOrBelow);
+        // A server with 1 GiB: neither.
+        store.ServerMemoryLimit = 966_367_641L;
+        Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes), nameof(ClickHouseOptions.ServicePerformanceSpillBytes)], store.SpillLimitsWithoutBatches);
+        Assert.Equal(966_367_641L / 8, store.BatchesOnAtOrBelow);
+        // A larger share: what turns them on follows it.
+        store.ServerRoomDivisor = 2;
+        Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsWithoutBatches);
+        Assert.Equal(966_367_641L / 4, store.BatchesOnAtOrBelow);
+        // The user's cap, where it leaves less.
+        store.QueryMemoryLimit = 600L << 20;
+        Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsWithoutBatches);
+        Assert.Equal(150L << 20, store.BatchesOnAtOrBelow);
+        // From 26.9 the server spills aggregations by their own size: no batches to turn off.
+        store.SpillAggregationsByKeys = false;
+        Assert.Empty(store.SpillLimitsWithoutBatches);
     }
 
     [Fact]

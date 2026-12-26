@@ -191,10 +191,44 @@ public sealed partial class ClickHouseEventStore
     internal long QueryMemoryLimit { get; set; }
 
     /// <summary>
-    /// The server's memory limit (<see cref="ServerMemorySetting"/>), found when the store opens; 0 if unknown (a user
-    /// that may not read it). Settable so tests set it.
+    /// The server's memory limit, found when the store opens: the lower of its <see cref="ServerMemorySetting"/> and nine
+    /// tenths of its cgroup's memory (<see cref="CGroupMemory"/>), where each is known (<see cref="ServerLimit"/>); 0 if
+    /// neither is (a user that may read neither). Settable so tests set it.
     /// </summary>
     internal long ServerMemoryLimit { get; set; }
+
+    /// <summary>
+    /// The metric that shows the memory of the server's cgroup (<c>CGroupMemoryTotal</c> in system.asynchronous_metrics):
+    /// a container's memory limit (#357). ClickHouse 24.x in a memory-limited container may show its host's memory as its
+    /// <see cref="ServerMemorySetting"/> (24.3 capped at 2 GiB showed 13.9 GB), so the store takes the lower of that and
+    /// nine tenths of this, the share of its memory a server takes by default, as <see cref="ServerMemoryLimit"/>. Read
+    /// when the store opens, in a read of its own: a release without it, a user that may not read it, or a read that
+    /// fails or stalls leaves the setting as read.
+    /// </summary>
+    internal const string CGroupMemoryMetric = "CGroupMemoryTotal";
+
+    /// <summary>
+    /// The memory of the server's cgroup (<see cref="CGroupMemoryMetric"/>), found when the store opens; 0 if unknown.
+    /// Settable so tests set it.
+    /// </summary>
+    internal long CGroupMemory { get; set; }
+
+    /// <summary>
+    /// The share of <see cref="ServerMemoryLimit"/> <see cref="BatchRoom"/> leaves key batches: the limit divided by this
+    /// (#357). Settable so tests measure others.
+    /// </summary>
+    internal long ServerRoomDivisor { get; set; } = DefaultServerRoomDivisor;
+
+    /// <inheritdoc cref="ServerRoomDivisor"/>
+    internal const long DefaultServerRoomDivisor = 4;
+
+    /// <summary>
+    /// The server's memory limit from its <see cref="ServerMemorySetting"/> and its cgroup's memory
+    /// (<see cref="CGroupMemoryMetric"/>), each 0 if unknown: the lower of the setting and nine tenths of the cgroup's
+    /// memory, where they are known; 0 if neither is.
+    /// </summary>
+    internal static long ServerLimit(long serverMemory, long cgroupMemory) =>
+        Lowest(serverMemory, cgroupMemory > 0 ? cgroupMemory / 10 * 9 + cgroupMemory % 10 * 9 / 10 : 0);
 
     /// <summary>
     /// How far a query may grow before key batches end, whatever <see cref="AggregationSpillGrowth"/>: half of
@@ -208,7 +242,31 @@ public sealed partial class ClickHouseEventStore
     /// 4,500 keys of 128 KiB at 512 MiB passed with the defaults (546 to 564 MiB) and failed with batches until twice the
     /// limit; until half the server's limit, 1 run of 2 passed, until a quarter, 3 of 3.
     /// </summary>
-    internal long BatchRoom => Lowest(QueryMemoryLimit / 2, ServerMemoryLimit / 4);
+    internal long BatchRoom => Lowest(QueryMemoryLimit / 2, ServerRoomDivisor > 0 ? ServerMemoryLimit / ServerRoomDivisor : 0);
+
+    /// <summary>
+    /// The spill limits (<see cref="ClickHouseOptions"/> names) whose key batches <see cref="BatchRoom"/> turns off, as
+    /// found when the store opened: on a server whose aggregations spill by the query's memory
+    /// (<see cref="SpillAggregationsByKeys"/>), a limit with no room above it (#357). Their queries run as before #321:
+    /// on such a server a 10M-span trace search took about 12.5 s, against 3 to 3.8 s with batches. For the server's
+    /// startup log, with <see cref="BatchesOnAtOrBelow"/>; empty where batches run, or aren't sent.
+    /// </summary>
+    public IReadOnlyList<string> SpillLimitsWithoutBatches =>
+        SpillAggregationsByKeys && BatchRoom > 0
+            ? [.. new (string Name, long Bytes)[]
+                {
+                    (nameof(ClickHouseOptions.TraceSpillBytes), TraceSpillBytes),
+                    (nameof(ClickHouseOptions.ServicePerformanceSpillBytes), ServicePerformanceSpillBytes),
+                    (nameof(ClickHouseOptions.ServiceMapSpillBytes), ServiceMapSpillBytes),
+                }.Where(limit => limit.Bytes > 0 && !SendsBatches(limit.Bytes)).Select(limit => limit.Name)]
+            : [];
+
+    /// <summary>
+    /// The spill limit at or below which key batches run until twice the limit (half of <see cref="BatchRoom"/>: the
+    /// server's limit divided by twice <see cref="ServerRoomDivisor"/>, or a quarter of the user's cap where that is
+    /// less), for the startup warning of <see cref="SpillLimitsWithoutBatches"/>; 0 with no cap known.
+    /// </summary>
+    public long BatchesOnAtOrBelow => BatchRoom / 2;
 
     // The lower of two caps, 0 for none.
     private static long Lowest(long a, long b) => a > 0 && b > 0 ? Math.Min(a, b) : Math.Max(a, b);
@@ -257,25 +315,25 @@ public sealed partial class ClickHouseEventStore
     // decide).
     private void AddAggregationSpill(Dictionary<string, object> settings, long limit)
     {
-        if (!SpillAggregationsByKeys || limit <= 0)
+        if (!SpillAggregationsByKeys || limit <= 0 || !SendsBatches(limit))
         {
             return;
         }
 
+        settings[AggregationKeysSetting] = AggregationSpillKeys;
+        settings[AggregationBytesSetting] = BatchBytes(limit);
+    }
+
+    // The byte threshold of key batches at limit: AggregationSpillGrowth times it, or BatchRoom if that is less.
+    private long BatchBytes(long limit)
+    {
         var growth = AggregationSpillGrowth;
         var bytes = growth > 0 && limit > long.MaxValue / growth ? long.MaxValue : limit * growth;
-        if (BatchRoom is > 0 and var room)
-        {
-            bytes = Math.Min(bytes, room);
-            if (bytes <= limit)
-            {
-                return;
-            }
-        }
-
-        settings[AggregationKeysSetting] = AggregationSpillKeys;
-        settings[AggregationBytesSetting] = bytes;
+        return BatchRoom is > 0 and var room ? Math.Min(bytes, room) : bytes;
     }
+
+    // Whether key batches at limit have room above it (none where BatchRoom is no further: the server's defaults decide).
+    private bool SendsBatches(long limit) => BatchRoom <= 0 || BatchBytes(limit) > limit;
 
     /// <summary>
     /// Finds whether the server keeps LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrder"/>) and
@@ -293,6 +351,7 @@ public sealed partial class ClickHouseEventStore
         var on = new HashSet<string>(StringComparer.Ordinal);
         long memory = 0;
         long serverMemory = 0;
+        long cgroupMemory = 0;
         TimeSpan? executionTime = null;
         var threads = 0;
         string? unread = null;
@@ -350,6 +409,23 @@ public sealed partial class ClickHouseEventStore
                 // that stalls past what is left of the deadline (behind a load balancer, another server): what the user's
                 // settings said stands, with the server's limit unknown.
             }
+
+            try
+            {
+                var metric = new ClickHouseParameterCollection();
+                metric.AddParameter("cgroup", CGroupMemoryMetric);
+                using var metricReader = await _client.ExecuteReaderAsync(
+                    "SELECT toString(value) FROM system.asynchronous_metrics WHERE metric = {cgroup:String}", metric, null, deadline.Token);
+                while (await metricReader.ReadAsync(deadline.Token))
+                {
+                    cgroupMemory = WholeBytes(metricReader.GetString(0));
+                }
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                // As for the server's settings: a user that may not read the server's metrics, or an answer that stalls.
+                // The server's limit stands as read.
+            }
         }
         catch (Exception e)
         {
@@ -358,7 +434,7 @@ public sealed partial class ClickHouseEventStore
             // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
             cancellationToken.ThrowIfCancellationRequested();
             on.Clear();
-            (memory, serverMemory, executionTime, threads) = (0, 0, null, 0);
+            (memory, serverMemory, cgroupMemory, executionTime, threads) = (0, 0, 0, null, 0);
             unread = deadline.IsCancellationRequested
                 ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
                 : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
@@ -366,7 +442,7 @@ public sealed partial class ClickHouseEventStore
 
         LimitByInOrder = on.Contains(LimitByInOrderSetting);
         SpillAggregationsByKeys = !on.Contains(AggregationMemoryTrackerSetting);
-        (QueryMemoryLimit, ServerMemoryLimit, ServerThreads) = (memory, serverMemory, threads);
+        (QueryMemoryLimit, ServerMemoryLimit, CGroupMemory, ServerThreads) = (memory, ServerLimit(serverMemory, cgroupMemory), cgroupMemory, threads);
         QueryExecutionTimeLimit = executionTime;
         ServerSpillingUnread = unread;
     }
@@ -397,6 +473,13 @@ public sealed partial class ClickHouseEventStore
     [GeneratedRegex(@"^'?(?:auto\()?([0-9]+)\)?'?$", RegexOptions.CultureInvariant)]
     private static partial Regex ThreadCount();
 
+    // A metric's value (a Float64, as text) as whole bytes: 0 (unknown) for less than a byte, more than a long holds, or not
+    // a number.
+    private static long WholeBytes(string value) =>
+        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var bytes) && bytes is >= 1 and < 9e18
+            ? (long)bytes
+            : 0;
+
     // A memory setting's value (bytes, a UInt64) as a cap: 0 (none) for 0, more than a long holds, or not a number of bytes.
     private static long Bytes(string value) =>
         long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var bytes) ? bytes : 0;
@@ -416,7 +499,8 @@ public sealed partial class ClickHouseEventStore
         $"trace search keeps first copies with {(LimitByInOrder ? "LIMIT 1 BY" : "a window")}; aggregations spill " +
         $"{(SpillAggregationsByKeys ? "in key batches" : "by the server's settings")}; query memory cap " +
         $"{(QueryMemoryLimit > 0 ? QueryMemoryLimit.ToString(CultureInfo.InvariantCulture) : "none")}; server memory " +
-        $"limit {(ServerMemoryLimit > 0 ? ServerMemoryLimit.ToString(CultureInfo.InvariantCulture) : "unknown")}; query " +
+        $"limit {(ServerMemoryLimit > 0 ? ServerMemoryLimit.ToString(CultureInfo.InvariantCulture) : "unknown")}; cgroup " +
+        $"memory {(CGroupMemory > 0 ? CGroupMemory.ToString(CultureInfo.InvariantCulture) : "unknown")}; query " +
         $"threads {(ServerThreads > 0 ? ServerThreads.ToString(CultureInfo.InvariantCulture) : "unknown")}");
 
     /// <summary>
