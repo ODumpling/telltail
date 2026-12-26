@@ -725,6 +725,13 @@ public static partial class TqlParser
 
                 var column = joined.Columns[i];
 
+                // Another name of a key matched by one of its names (@Service beside its eval name svc): a field only if it
+                // can be one, else left out, as the rows have its value already (Opus r4).
+                if (PlainName(column.Name) is null && KeyOf(column) is { } held && matched.ContainsKey(held))
+                {
+                    continue;
+                }
+
                 var name = PlainName(column.Name)
                     ?? throw new TqlException($"Name {column.Name} with as to join it.", TextSpan.Between(open.Span, close.Span));
                 if (_scope!.Fields.ContainsKey(column.Name))

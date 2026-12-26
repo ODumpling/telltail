@@ -128,6 +128,19 @@ public sealed class JoinTests
         Assert.Contains(message, error.Message, StringComparison.Ordinal);
     }
 
+    // A key matched by another of its names: its @ name, which can't be a field, is left out (Opus r4); a plain one joins.
+    [Fact]
+    public void A_key_matched_by_another_name_leaves_out_its_at_name()
+    {
+        var evaluated = TqlParser.ParseAggregate("| join (| stats count(*) as n by @Service | eval svc = @Service) on svc");
+        var projected = TqlParser.ParseAggregate("| join (| stats count(*) as total by @Service | fields @Service, @Service as svc, total) on svc");
+        var plain = TqlParser.ParseAggregate("| join (| stats count(*) as total by @Service as s | fields s, s as t, total) on s");
+
+        Assert.Equal(["n"], evaluated.Pipeline!.Joins.Single().Fields.Select(f => f.Name));
+        Assert.Equal(["total"], projected.Pipeline!.Joins.Single().Fields.Select(f => f.Name));
+        Assert.Equal(["t", "total"], plain.Pipeline!.Joins.Single().Fields.Select(f => f.Name));
+    }
+
     [Fact]
     public void A_joined_query_has_its_own_scope()
     {

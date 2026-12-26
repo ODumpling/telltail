@@ -455,6 +455,8 @@ describe('tqlCompletions in piped queries', () => {
     expect(piped('| join (| stats count(*) as total by @Service, Code | fields @Service, @Service as svc, Code, total) on ‸')).toEqual(['@Service', 'svc', 'Code'])
     const aliased = piped('| join (| stats count(*) as total by @Service, Code | fields @Service, @Service as svc, Code, total) on @Service, Code | where ‸')
     expect(aliased).toEqual(expect.arrayContaining(['svc', 'total']))
+    // Matched by its other name, a key's @ name isn't a field (Opus r4).
+    expect(piped('| stats count(*) as c by @Service as svc | join (| stats count(*) as total by @Service | fields @Service, @Service as svc, total) on svc | where ‸')).not.toContain('@Service')
     // A key's eval name, kept by fields; a key written quoted or in parentheses is the key (Sol r3).
     expect(piped('| join (| stats count(*) as n by @Service | eval svc = @Service | fields svc, n) ‸')).toEqual(['on'])
     expect(piped('| join (| stats count(*) as n by @Service | eval svc = @Service | fields svc, n) on ‸')).toEqual(['svc'])

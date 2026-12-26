@@ -847,9 +847,14 @@ function stageFields(stage: string, tokens: Token[]): [label: string, detail: st
       // The joined query's columns but those on matches (another name of a key is a field: Sol r2).
       const query = joinedQuery(tokens)
       if (!query) return []
-      const { columns } = joinedColumns(query.tokens)
+      const { columns, keys } = joinedColumns(query.tokens)
       const matched = joinOn(query.rest).map((part) => joined(unwrapped(keyOf(part))))
-      return columns.filter((label) => !matched.some((key) => sameName(label, key))).map((label) => [label, 'field'] as [string, string])
+      const matchedKeys = new Set(matched.map((written) => [...keys].find(([label]) => sameName(label, written))?.[1]))
+      // Another name of a matched key that can't be a field's (@Service, time(1h)) is left out, as the server does (Opus r4).
+      const plain = (label: string) => /^(?:[\p{L}_][\p{L}\p{N}_]*|`(?:[^`]|``)*`)$/u.test(label)
+      return columns
+        .filter((label) => !matched.some((key) => sameName(label, key)) && (plain(label) || !matchedKeys.has(keys.get(label))))
+        .map((label) => [label, 'field'] as [string, string])
     }
     default:
       return []
