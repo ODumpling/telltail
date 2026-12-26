@@ -131,9 +131,9 @@ public sealed partial class ClickHouseEventStore
     /// (<c>max_bytes_before_external_set</c>, from ClickHouse 26.10; a set smaller than this or 16 MiB, whichever is
     /// less, stays in memory): a trace search's candidate trace ids (#414). Sent at <see cref="ExternalSetThreshold"/> of
     /// the search's cap on them (<see cref="CandidateSetSetting"/>), so a set spills before its memory reaches the cap
-    /// (the query's memory, which the threshold measures, holds the set and more), and while it is built (the query
-    /// holding the set alone) only as it nears the cap (council r8), with a quarter of the cap each for the Bloom
-    /// filter (<see cref="ExternalSetBloomFilterSetting"/>) and the cache of
+    /// (the query's memory, which the threshold measures, holds the set and more), and while it is built as late as the
+    /// threshold allows (<see cref="ExternalSetThreshold"/>), with a quarter of the cap each for the Bloom filter
+    /// (<see cref="ExternalSetBloomFilterSetting"/>) and the cache of
     /// blocks (<see cref="ExternalSetCacheSetting"/>) a spilled set keeps in memory: at the default 512 MiB, those two at
     /// ClickHouse's own 128 MiB. A spilled set is slower to look up: over a day of 10 million spans (a million candidate
     /// traces of ten, of 20 million spans read) on 26.11, 0.8 to 1.1 s against 0.3 to 0.45 s in memory, at 215 to 275 MiB
@@ -152,15 +152,19 @@ public sealed partial class ClickHouseEventStore
     /// <summary>
     /// The <see cref="ExternalSetSetting"/> sent for a candidate set capped at <paramref name="setBytes"/> (none at 0): the
     /// cap less 16 MiB (ClickHouse's own run of a spilled set, which it sorts in memory as it spills), and no less than
-    /// half of it, as a set under the threshold or 16 MiB, whichever is less, never spills (32 MiB and under: half). The
-    /// set spills while it is built only as it nears the cap (within 16 MiB, or past half), not sooner (council r7, r8):
-    /// one spilled then gives up the trace id skip index, and the search's read of the candidates' spans has no time bound
-    /// (whole traces), so it would read every span kept where a set in memory read the granules holding a candidate. A
-    /// set that fit under the cap but comes that near still spills so. Measured on
-    /// 26.11: with the threshold at the cap itself, a set past 32, 64 and 256 MiB caps (a million ids of 87 MiB, 12
-    /// million of 1 GiB) spilled before the cap refused it, and every search passed. A smaller set can still spill once
-    /// built, when the search's sort and aggregation (spilling at the cap) take the query past the threshold (council
-    /// r8): it keeps what the index skipped, and only its lookups slow.
+    /// half of it, as a set under the threshold or 16 MiB, whichever is less, never spills (32 MiB and under: half). As
+    /// near the cap as that, so a set spills while it is built as late as it can (council r7): one spilled then gives up
+    /// the trace id skip index, and the search's read of the candidates' spans has no time bound (whole traces), so it
+    /// reads every span kept where a set in memory read the granules holding a candidate. ClickHouse spills it once its
+    /// hash table's next growth, counted with both its old and new buffers, would take the query past the threshold, so
+    /// well short of the cap (council r9): on 26.11 at a 512 MiB cap, from about 2.2 million ids at this threshold (a
+    /// 278 MiB peak) against 1.5 million at half, where the cap refused about 6 million held in memory. A threshold
+    /// above the cap (768 MiB) kept 4 million in memory and spilled 6 million, but at a 740 MiB peak, and at 1 GiB the
+    /// cap refused 6 million first: that rides on the table's growth steps, so the threshold stays under the cap. With
+    /// the threshold at the cap itself, sets past 32, 64 and 256 MiB caps (a million ids of 87 MiB, 12 million of 1 GiB)
+    /// spilled before the cap refused them, and every search passed. A smaller set can still spill once built, when the
+    /// search's sort and aggregation (spilling at the cap) take the query past the threshold (council r8): it keeps what
+    /// the index skipped, and only its lookups slow.
     /// </summary>
     internal static long ExternalSetThreshold(long setBytes) => setBytes <= 0 ? 0 : Math.Max(setBytes / 2, setBytes - (16L << 20));
 
