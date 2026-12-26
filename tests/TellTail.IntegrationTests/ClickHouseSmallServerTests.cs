@@ -254,8 +254,9 @@ public sealed class ClickHouseSmallServerTests
                     {
                         seeded = await SeedAsync(server, Data[data].Sql, Data[data].BlockRows);
                     }
-                    catch (Exception e) when (!Ct.IsCancellationRequested && e is ClickHouseServerException or HttpRequestException or OperationCanceledException or TimeoutException or IOException)
+                    catch (Exception e) when (!Ct.IsCancellationRequested && e is ClickHouseServerException or HttpRequestException or OperationCanceledException or TimeoutException or IOException or SeedingLeftBehindException)
                     {
+                        dropFailed = (e as SeedingLeftBehindException)?.DropFailure;
                         Report($"| {version} | {size / GiB} GiB | | seeding {data} failed: {e.Message.Split('\n')[0]} |");
                         unmeasured.Add($"{version}, {size / GiB} GiB, {data}");
                         continue;
@@ -426,6 +427,12 @@ public sealed class ClickHouseSmallServerTests
     /// <summary>A seeded database: the store on it, and how to connect to it.</summary>
     private sealed record Seeded(ClickHouseEventStore Store, string ConnectionString);
 
+    /// <summary>A seeding that failed, whose database couldn't be dropped after it: the seeding's error, and the drop's.</summary>
+    private sealed class SeedingLeftBehindException(string dropFailure, Exception seeding) : Exception(seeding.Message, seeding)
+    {
+        public string DropFailure { get; } = dropFailure;
+    }
+
     /// <summary>
     /// A run: its result (as JSON) and query_log row, or why the server failed it; or why it wasn't measured (the
     /// harness's own steps failing: settling, or a query_log row that didn't come), which counts for no setting.
@@ -479,7 +486,7 @@ public sealed class ClickHouseSmallServerTests
     // to the process's resident memory every second, so back to back, a run would pay for the one before it (in the first
     // pass, without this, the run without batches failed at 2 GiB for 3 of 5 shapes, "(total) memory limit exceeded").
     // Purged (where the release can), then until the total's last three samples, a second apart, lie within 8 MiB of
-    // one another, all within 20 s of the start, the purge's time included (council r4, r5, r6); false if they didn't,
+    // one another, all within 20 s of the start, the purge's time included (council r4, r5, r6, r7); false if they didn't,
     // and the run then isn't measured. A read that hangs throws a TimeoutException after 10 s.
     private static async Task<bool> SettleAsync(ClickHouseClient client)
     {
@@ -501,6 +508,12 @@ public sealed class ClickHouseSmallServerTests
             {
                 await Task.Delay(1000, deadline.Token);
                 var total = await WithinAsync(TimeSpan.FromSeconds(10), t => client.ExecuteScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'", null, null, t));
+                if (deadline.IsCancellationRequested)
+                {
+                    // A sample that came after the deadline (a read takes up to 10 s): not settled in time (council r7).
+                    return false;
+                }
+
                 samples.Add(Convert.ToInt64(total, CultureInfo.InvariantCulture));
                 if (samples.Count >= 3 && samples[^3..].Max() - samples[^3..].Min() <= 8 * MiB)
                 {
@@ -655,12 +668,21 @@ public sealed class ClickHouseSmallServerTests
             _ = await SettleAsync(client);
             return new(store, connectionString);
         }
-        catch
+        catch (Exception e)
         {
             // A seeding that failed leaves nothing behind for the next data set (council r2): its store, and the parts
-            // it committed.
+            // it committed. A drop that fails too keeps the seeding's error, and says so (council r7), so the data sets
+            // after it on this server aren't measured beside what it left.
             store.Dispose();
-            await DropAsync(server, connectionString);
+            try
+            {
+                await DropAsync(server, connectionString);
+            }
+            catch (Exception drop) when (!Ct.IsCancellationRequested && drop is ClickHouseServerException or HttpRequestException or OperationCanceledException or TimeoutException or IOException)
+            {
+                throw new SeedingLeftBehindException(Failure(drop), e);
+            }
+
             throw;
         }
     }
