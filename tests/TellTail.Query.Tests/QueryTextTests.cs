@@ -136,6 +136,13 @@ public sealed partial class QueryTextTests
         Assert.Equal(Sql(query), Sql(again));
     }
 
+    // Lookup stages, and fields from them (as the queries of the tests' facts, which the corpus below doesn't read).
+    [Theory]
+    [InlineData("| lookup owners on service = @Service | eval label = if @Service = 'api' then team else tier")]
+    [InlineData("| lookup owners on service = if @Level = 'Error' then Code else Bytes ci | where team = 'core' or (tier = '1' and team = 'x') | stats count(*) by if team = 'core' then 1 else 0")]
+    [InlineData("| eval s = lower(@Service) | lookup owners on service = s ci | fields if s like 'a%' and (team = 'core' and tier = '1') then team else s")]
+    public void Lookups_print_to_parse_again(string tql) => RoundTrips(TqlParser.ParseAggregate(tql, Computed, lookups: Owners), null, tql);
+
     // Every query the TQL tests write (their goldens and cases), and with each dashboard variable it names set to All
     // and to values: printed to parse again, it parses, prints the same again, and is the same query (the same columns,
     // or, under All, of the same types, and the same SQL). Filters too.
@@ -195,7 +202,7 @@ public sealed partial class QueryTextTests
             AggregateQuery query;
             try
             {
-                query = TqlParser.ParseAggregate(text, Computed, variables);
+                query = TqlParser.ParseAggregate(text, Computed, variables, Owners);
             }
             catch (TqlException)
             {
@@ -238,7 +245,7 @@ public sealed partial class QueryTextTests
         {
             try
             {
-                _ = TqlParser.ParseAggregate(printed, Computed);
+                _ = TqlParser.ParseAggregate(printed, Computed, lookups: Owners);
             }
             catch (TqlException ex) when (ex.Message.Contains("listed twice", StringComparison.Ordinal))
             {
@@ -246,7 +253,7 @@ public sealed partial class QueryTextTests
             }
         }
 
-        var again = Reparse(text ?? query.ToString(), printed, () => TqlParser.ParseAggregate(printed, Computed));
+        var again = Reparse(text ?? query.ToString(), printed, () => TqlParser.ParseAggregate(printed, Computed, lookups: Owners));
         Assert.Equal(printed, again.ToQueryText());
         if (variables is null)
         {
@@ -302,6 +309,9 @@ public sealed partial class QueryTextTests
     }
 
     // The computed fields the tests name ($kb, $route, ...), as those tests define them.
+    // The lookup table the tests' lookup stages name (PipelineTests).
+    private static readonly QueryLookups Owners = new QueryLookups().Add("owners", ["service", "team", "tier"], [["api", "core", "1"]]);
+
     private static readonly ComputedFields Computed = new([("kb", "Bytes / 1024"), ("route", "Http.Route"), ("slow", "Elapsed > 1000"), ("svc", "@Service")]);
 
     // Every string the test assembly's theories are given (inline, or by a member), that is not this class's.
