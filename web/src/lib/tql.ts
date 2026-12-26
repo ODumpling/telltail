@@ -666,9 +666,14 @@ type StatsTime = { width: number; names: Set<string> }
 /** A field's or column's name as the server compares them: by its keys (`` `a.b` `` is one, a.b two). */
 const columnName = (text: string) => JSON.stringify(pathKeys(text))
 
-/** Whether a value's tokens are one of `names` (in parentheses or not). */
+/** The name of a time(w) column without as, which only time(w) as a value names (never a written name: those start with [). */
+const bucketColumn = (width: number) => `time(${formatWidth(width)})`
+
+/** Whether a value's tokens are one of `names` (in parentheses or not): a name, or after stats time(w) for its column. */
 const namesOne = (value: Token[], names: Set<string>) => {
   const part = unwrapped(value)
+  const bucket = bucketWidth(part)
+  if (bucket !== undefined) return names.has(bucketColumn(bucket))
   return part.length === 1 && part[0].type === 'name' && names.has(columnName(part[0].text))
 }
 
@@ -684,10 +689,10 @@ function statsTime(tokens: Token[], before: StatsTime | undefined): StatsTime | 
     const kept = !!before && namesOne(part, before.names)
     const width = bucket ?? (kept ? before!.width : undefined)
     if (width === undefined) continue
-    // Named by its as name, else by its text: a kept column's name; a time(w) key's, time(1h), no name can be written as
-    // (time(1h) is a key of its own, `time(1h)` a field of that name).
-    const column = name ? name.text : bucket === undefined ? part[0].text : undefined
-    return { width, names: new Set(column === undefined ? [] : [columnName(column)]) }
+    // Named by its as name, else by its text: a kept column's name; a time(w) key's, time(1h), which no name can be
+    // written as (`time(1h)` is a field of that name), and a later stage's time(1h) value names (eval u = time(1h)).
+    const column = name ? columnName(name.text) : bucket === undefined ? columnName(part[0].text) : bucketColumn(bucket)
+    return { width, names: new Set([column]) }
   }
   return undefined
 }

@@ -428,6 +428,12 @@ describe('tqlCompletions in piped queries', () => {
     expect(kept('eval u = t, t = n | stats count(*) by t')).toEqual([])
     expect(kept('eval u = t, u = n | stats count(*) by u')).toEqual([])
     expect(kept("parse to_text(n) '(\\d)' as t | stats count(*) by t")).toEqual([])
+    // After stats, time(w) as a value is its column without as (Opus r3); with as, time(w) names no column.
+    const unnamed = (between: string) => timeKeys(`| stats count(*) as n by time(1h) | ${between} | stats count(*) by ‸`)
+    expect(unnamed('eval u = time(1h) | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
+    expect(unnamed('fields (time(60m)) as u | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
+    expect(unnamed('eval u = time(1h) + 1 | stats count(*) by u')).toEqual([])
+    expect(kept('eval u = time(1h) | stats count(*) by u')).toEqual([])
   })
 
   it('offers the fields earlier stages give, alongside properties', () => {
