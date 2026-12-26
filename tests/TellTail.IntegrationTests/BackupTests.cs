@@ -153,7 +153,7 @@ public sealed class BackupTests : IDisposable
         await using var server = BackupServer(_dataPath);
         var admin = server.CreateAuthenticatedClient();
         var hour = TellTail.Server.RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddHours(-5), TimeSpan.FromHours(1));
-        (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = hour.AddMinutes(10), service = "a", message = "m" } }, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(admin, new[] { new { timestamp = hour.AddMinutes(10), service = "a", message = "m" } });
         async Task<int> CreateRollupAsync(string name, string query)
         {
             var created = await admin.PostAsJsonAsync("/api/rollups", new { name, query, interval = "1h" }, Ct);
@@ -180,7 +180,7 @@ public sealed class BackupTests : IDisposable
         (await admin.DeleteAsync($"/api/rollups/{unbuilt}", Ct)).EnsureSuccessStatusCode();
 
         // A late event in a bucket both built, built in again for the rollup there is only.
-        (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = hour.AddMinutes(20), service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(admin, new[] { new { timestamp = hour.AddMinutes(20), service = "a", message = "late" } });
         await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
         var pass = await runner.RunAsync(cancellationToken: Ct);
         Assert.Equal((1, 1, (string?)null), (pass.LateHours, pass.Written, pass.Error));
@@ -225,9 +225,9 @@ public sealed class BackupTests : IDisposable
             {
                 var admin = original.CreateAuthenticatedClient();
                 var duck = original.Services.GetRequiredService<TellTail.Storage.Embedded.DuckDbEventStore>();
-                await IngestEveryFiveMinutesAsync(admin, now.AddDays(-6), now.AddDays(-4));
+                await IngestEveryFiveMinutesAsync(original, admin, now.AddDays(-6), now.AddDays(-4));
                 await duck.SealAsync(Ct);
-                await IngestEveryFiveMinutesAsync(admin, now.AddDays(-1), now.AddHours(-2));
+                await IngestEveryFiveMinutesAsync(original, admin, now.AddDays(-1), now.AddHours(-2));
                 await duck.SealAsync(Ct);
                 foreach (var (name, query) in new[] { ("kept", Query), ("changed", "select count(*)") })
                 {
@@ -274,7 +274,7 @@ public sealed class BackupTests : IDisposable
             Assert.Equal(HttpStatusCode.Created, (await client.PostAsJsonAsync("/api/rollups", new { name = "local", query = "select count(*)", interval = "1h" }, Ct)).StatusCode);
             Assert.Equal(1, (await runner.RunAsync(cancellationToken: Ct)).Started);
             var late = RollupPlanner.AlignDown(now.AddHours(-5), hour).AddMinutes(1);
-            (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = late, service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+            await server.IngestJsonAsync(client, new[] { new { timestamp = late, service = "a", message = "late" } });
             await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
             Assert.Equal(1, (await runner.RunAsync(cancellationToken: Ct)).LateHours);
             using (var scope = server.Services.CreateScope())
@@ -354,9 +354,9 @@ public sealed class BackupTests : IDisposable
             {
                 var admin = original.CreateAuthenticatedClient();
                 var duck = original.Services.GetRequiredService<TellTail.Storage.Embedded.DuckDbEventStore>();
-                await IngestEveryFiveMinutesAsync(admin, now.AddDays(-6), now.AddDays(-4));
+                await IngestEveryFiveMinutesAsync(original, admin, now.AddDays(-6), now.AddDays(-4));
                 await duck.SealAsync(Ct);
-                await IngestEveryFiveMinutesAsync(admin, now.AddDays(-1), now.AddHours(-2));
+                await IngestEveryFiveMinutesAsync(original, admin, now.AddDays(-1), now.AddHours(-2));
                 await duck.SealAsync(Ct);
                 Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/rollups", new { name = "kept", query = Query, interval = "1h" }, Ct)).StatusCode);
                 Assert.Null((await original.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
@@ -413,7 +413,7 @@ public sealed class BackupTests : IDisposable
             // bucket counts of the events deleted there.
             client = server.CreateAuthenticatedClient();
             var late = RollupPlanner.AlignDown(now.AddDays(-5), TimeSpan.FromHours(1)).AddMinutes(1);
-            (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = late, service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+            await server.IngestJsonAsync(client, new[] { new { timestamp = late, service = "a", message = "late" } });
             await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
             var pass = await runner.RunAsync(cancellationToken: Ct);
             Assert.Equal((1, (string?)null), (pass.LateHours, pass.Error));
@@ -427,7 +427,7 @@ public sealed class BackupTests : IDisposable
         }
     }
 
-    private static async Task IngestEveryFiveMinutesAsync(HttpClient client, DateTimeOffset from, DateTimeOffset to)
+    private static async Task IngestEveryFiveMinutesAsync(TellTailFactory server, HttpClient client, DateTimeOffset from, DateTimeOffset to)
     {
         var events = new List<object>();
         var i = 0;
@@ -436,7 +436,7 @@ public sealed class BackupTests : IDisposable
             events.Add(new { timestamp = t, service = i % 2 == 0 ? "a" : "b", message = "m", Bytes = i });
         }
 
-        (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+        await server.IngestJsonAsync(client, events);
     }
 
     // The rows (JSON) of the query from the rollup named (and checked to be), or from the events (null).

@@ -62,18 +62,29 @@ public sealed class IngestPipelineTests
         await using var server = Server(store, [], services => services.AddSingleton<ICommittedEventsListener>(listener));
         var client = server.CreateClient();
 
-        var response = PostJson(client, "acked");
-        await store.AppendStarted.Task.WaitAsync(Ct);
-        await Task.Delay(100, Ct);
+        // Acked while the listener holds the writer: a listener never delays the response (tests that read what one did
+        // wait for it: TellTailFactory.IngestJsonAsync). Both open again whatever happens, so the server can drain.
+        listener.Gate.Reset();
+        try
+        {
+            var response = PostJson(client, "acked");
+            await store.AppendStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+            await Task.Delay(100, Ct);
 
-        Assert.False(response.IsCompleted);
-        Assert.Empty(listener.Events);
+            Assert.False(response.IsCompleted);
+            Assert.Empty(listener.Events);
 
-        store.Release();
-        Assert.Equal(HttpStatusCode.OK, (await response).StatusCode);
-        Assert.Equal(["acked"], store.Committed.Select(e => e.Message));
-        await listener.Notified.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
-        Assert.Equal(["acked"], listener.Events.Select(e => e.Message));
+            store.Release();
+            Assert.Equal(HttpStatusCode.OK, (await response.WaitAsync(TimeSpan.FromSeconds(10), Ct)).StatusCode);
+            Assert.Equal(["acked"], store.Committed.Select(e => e.Message));
+            await listener.Notified.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+            Assert.Equal(["acked"], listener.Events.Select(e => e.Message));
+        }
+        finally
+        {
+            store.Release();
+            listener.Gate.Set();
+        }
     }
 
     [Fact]
@@ -527,6 +538,9 @@ public sealed class IngestPipelineTests
 
         public TaskCompletionSource Notified { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        /// <summary>Holds the writer in <see cref="OnCommitted"/> (after it is noted) while reset.</summary>
+        public ManualResetEventSlim Gate { get; } = new(initialState: true);
+
         public void OnCommitted(IReadOnlyList<LogEvent> events)
         {
             foreach (var e in events)
@@ -535,6 +549,7 @@ public sealed class IngestPipelineTests
             }
 
             Notified.TrySetResult();
+            Gate.Wait();
         }
     }
 }
