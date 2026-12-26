@@ -248,7 +248,7 @@ public sealed partial class ClickHouseEventStore
     /// the server's limit against no batches). A cell passes when every run finishes, with the result without batches, at
     /// a peak of at most 75% of the server's limit; "off" sends no batches (the room is under the limit). At 4 GiB, 5 runs
     /// a cell after one without batches; at 2 GiB, two passes of 5 runs of each, taking turns, the second starting each
-    /// round one setting further on:
+    /// round one setting further on (and a later pass, below the table, with the harness as committed):
     /// </para>
     /// <list type="table">
     /// <listheader><term>Release, server, shape</term><description>No batches | ÷4 | ÷3 | ÷2</description></listheader>
@@ -275,11 +275,14 @@ public sealed partial class ClickHouseEventStore
     /// So the divisor stays 4, the rule's fallback: no share passed every cell. At 2 GiB a server with 25.8 is at the edge
     /// of its memory for wide keys with or without batches, a third no better than none (3 runs of 20 failed, against 2)
     /// and half worse (8 of 20). The ranking and the map fail there without batches too, so they tell the shares nothing
-    /// (council r3); on the 10M-span search, where nothing failed, a third ran two to four times as fast as no batches, so
-    /// a rule that set aside cells whose runs without batches fail might take a third for large searches at 2 GiB (a
-    /// possible follow-up). Three earlier passes, each with one run without batches first, agreed (a third and half each
-    /// failed runs of a wide-key search whose run without batches passed). At 1 GiB every divisor measured leaves no
-    /// room (half of 921 MiB is under 512 MiB); there the seeding inserts themselves failed (241). 24.8 stopped
+    /// (council r3). On the 10M-span search a third ran two to four times as fast as no batches, and nothing failed in
+    /// those two passes; but a later pass at 2 GiB, 5 runs of each with the harness as committed (council r6), failed
+    /// 1 run of 5 there with a third (241, the server's total), where no batches passed all 5 (6.3 to 24.6 s, 695 to 862
+    /// MiB); on the wide keys it failed 1 of 5 at 3,500 with a third, and 1 at 4,500 and 2 at 3,500 with half, where no
+    /// batches passed every run; the ranking and the map failed every run again. Three passes before those, each with one
+    /// run without batches first, agreed (a third and half each failed runs of a wide-key search whose run without
+    /// batches passed). At 1 GiB every divisor measured leaves no room (half of 921 MiB is under 512 MiB); there the
+    /// seeding inserts themselves failed (241). 24.8 stopped
     /// answering mid-query (the connection closed) in its 4 GiB service map, with or without batches, and in its first
     /// 2 GiB search (4,500 keys: 1,470 MiB without batches, 80% of its limit), so most of its cells weren't measured;
     /// at 4 GiB its searches passed at every divisor (10M spans: 2,203 to 2,355 MiB). Two 10M-span searches at once at

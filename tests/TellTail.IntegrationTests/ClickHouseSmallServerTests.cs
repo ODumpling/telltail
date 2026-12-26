@@ -215,10 +215,33 @@ public sealed class ClickHouseSmallServerTests
                 var version = await server.VersionAsync();
                 var idle = await server.ScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'");
                 ClickHouseQueryLog.Note($"ClickHouse {version} with {size / GiB} GiB", $"idle at {long.Parse(idle, CultureInfo.InvariantCulture) / MiB} MiB");
+                // A data set dropped, or why not (council r6): a server too stressed to drop one leaves it in its memory
+                // and on its disk, so the data sets after it on this server aren't measured, and the matrix goes on.
+                string? dropFailed = null;
+                async Task<string?> DroppedAsync(Seeded dropped)
+                {
+                    try
+                    {
+                        await DropAsync(server, dropped.ConnectionString);
+                        return null;
+                    }
+                    catch (Exception e) when (!Ct.IsCancellationRequested && e is ClickHouseServerException or HttpRequestException or OperationCanceledException or TimeoutException or IOException)
+                    {
+                        return Failure(e);
+                    }
+                }
+
                 // One data set at a time, dropped after its shapes: what the others leave in the server's memory (its
                 // caches, the pages jemalloc keeps) is no part of a run.
                 foreach (var data in Shapes.Select(s => s.Data).Distinct())
                 {
+                    if (dropFailed is not null)
+                    {
+                        Report($"| {version} | {size / GiB} GiB | | {data}: not measured, the data set before it wasn't dropped ({dropFailed}) |");
+                        unmeasured.Add($"{version}, {size / GiB} GiB, {data}");
+                        continue;
+                    }
+
                     if (!await server.AliveAsync())
                     {
                         Report($"| {version} | {size / GiB} GiB | | {data}: the server stopped (killed or crashed) |");
@@ -245,7 +268,7 @@ public sealed class ClickHouseSmallServerTests
                         // No limit read: a room of 0 would send batches until twice the limit, not none.
                         Report($"| {version} | {size / GiB} GiB | | {data}: the server's memory limit wasn't read, not measured |");
                         unmeasured.Add($"{version}, {size / GiB} GiB, {data}");
-                        await DropAsync(server, seeded.ConnectionString);
+                        dropFailed = await DroppedAsync(seeded);
                         continue;
                     }
 
@@ -345,7 +368,7 @@ public sealed class ClickHouseSmallServerTests
                         }
                     }
 
-                    await DropAsync(server, seeded.ConnectionString);
+                    dropFailed = await DroppedAsync(seeded);
                 }
             }
         }
@@ -369,12 +392,19 @@ public sealed class ClickHouseSmallServerTests
         {
             (store.ServerRoomDivisor, other.ServerRoomDivisor) = (divisor, divisor);
             using var client = new ClickHouseClient(ClickHouseConnections.Settings(connectionString));
-            _ = await SettleAsync(client);
-            var since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
+            var setting = divisor == limit ? "no batches" : Math.Min(2 * SpillBytes, limit / divisor) <= SpillBytes ? string.Create(CultureInfo.InvariantCulture, $"÷{divisor} (off: no batches)") : string.Create(CultureInfo.InvariantCulture, $"÷{divisor}");
+            if (!await SettleAsync(client))
+            {
+                // Not from a server at rest (council r6): not measured, like a matrix run.
+                File.AppendAllText(report, $"{Environment.NewLine}Two 10M-span searches at once, {setting}: not measured, the server's memory still moving after 20 s{Environment.NewLine}");
+                continue;
+            }
+
+            var since = await WithinAsync(TimeSpan.FromSeconds(30), t => ClickHouseQueryLog.NowAsync(client, t, dispose: false));
             var outcomes = await Task.WhenAll(Outcome(store), Outcome(other));
-            var spills = await ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: outcomes.Count(o => o is null), Ct, dispose: false);
+            var spills = await WithinAsync(TimeSpan.FromSeconds(90), t => ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: outcomes.Count(o => o is null), t, dispose: false));
             var line = string.Create(CultureInfo.InvariantCulture,
-                $"Two 10M-span searches at once, {(divisor == limit ? "no batches" : Math.Min(2 * SpillBytes, limit / divisor) <= SpillBytes ? $"÷{divisor} (off: no batches)" : $"÷{divisor}")}: {string.Join(", ", outcomes.Select(o => o ?? "finished"))}; peaks {string.Join(" and ", spills.Select(s => $"{s.MemoryBytes / MiB} MiB in {s.DurationMs} ms"))}");
+                $"Two 10M-span searches at once, {setting}: {string.Join(", ", outcomes.Select(o => o ?? "finished"))}; peaks {string.Join(" and ", spills.Select(s => $"{s.MemoryBytes / MiB} MiB in {s.DurationMs} ms"))}");
             File.AppendAllText(report, $"{Environment.NewLine}{line}{Environment.NewLine}");
             ClickHouseQueryLog.Note($"ClickHouse {await server.VersionAsync()} with 2 GiB (#357)", line);
         }
@@ -414,7 +444,7 @@ public sealed class ClickHouseSmallServerTests
                 return new(null, null, null, "settling: the server's memory still moving after 20 s");
             }
 
-            since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
+            since = await WithinAsync(TimeSpan.FromSeconds(30), t => ClickHouseQueryLog.NowAsync(client, t, dispose: false));
         }
         catch (Exception e) when (!Ct.IsCancellationRequested)
         {
@@ -433,7 +463,7 @@ public sealed class ClickHouseSmallServerTests
 
         try
         {
-            var spills = await ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: 1, Ct, dispose: false);
+            var spills = await WithinAsync(TimeSpan.FromSeconds(90), t => ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: 1, t, dispose: false));
             return new(result, Assert.Single(spills), null);
         }
         catch (Exception e) when (!Ct.IsCancellationRequested)
@@ -449,27 +479,29 @@ public sealed class ClickHouseSmallServerTests
     // to the process's resident memory every second, so back to back, a run would pay for the one before it (in the first
     // pass, without this, the run without batches failed at 2 GiB for 3 of 5 shapes, "(total) memory limit exceeded").
     // Purged (where the release can), then until the total's last three samples, a second apart, lie within 8 MiB of
-    // one another, all within 20 s (council r4, r5); false if they didn't, and the run then isn't measured.
+    // one another, all within 20 s of the start, the purge's time included (council r4, r5, r6); false if they didn't,
+    // and the run then isn't measured. A read that hangs throws a TimeoutException after 10 s.
     private static async Task<bool> SettleAsync(ClickHouseClient client)
     {
-        try
-        {
-            await client.ExecuteNonQueryAsync("SYSTEM JEMALLOC PURGE", null, null, Ct);
-        }
-        catch (ClickHouseServerException)
-        {
-            // A release or build without it: the wait alone.
-        }
-
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
         var samples = new List<long>();
         try
         {
+            try
+            {
+                await WithinAsync(TimeSpan.FromSeconds(10), t => client.ExecuteNonQueryAsync("SYSTEM JEMALLOC PURGE", null, null, t));
+            }
+            catch (ClickHouseServerException)
+            {
+                // A release or build without it: the wait alone.
+            }
+
             while (true)
             {
                 await Task.Delay(1000, deadline.Token);
-                samples.Add(Convert.ToInt64(await client.ExecuteScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'", null, null, deadline.Token), CultureInfo.InvariantCulture));
+                var total = await WithinAsync(TimeSpan.FromSeconds(10), t => client.ExecuteScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'", null, null, t));
+                samples.Add(Convert.ToInt64(total, CultureInfo.InvariantCulture));
                 if (samples.Count >= 3 && samples[^3..].Max() - samples[^3..].Min() <= 8 * MiB)
                 {
                     return true;
@@ -481,6 +513,32 @@ public sealed class ClickHouseSmallServerTests
             return false;
         }
     }
+
+    // A harness read waited on for at most limit, whatever the driver does (council r5, r6): it reads a body with blocking
+    // reads its token can't stop, so a server that stalls after its headers would hold the matrix. Past the limit the
+    // read is cancelled and left behind, and a TimeoutException thrown: the run isn't measured, a seeding fails, the
+    // server counts as stopped.
+    private static async Task<T> WithinAsync<T>(TimeSpan limit, Func<CancellationToken, Task<T>> read)
+    {
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var task = read(wait.Token);
+        if (await Task.WhenAny(task, Task.Delay(limit, Ct)) != task)
+        {
+            Ct.ThrowIfCancellationRequested();
+            await wait.CancelAsync();
+            _ = task.ContinueWith(t => t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            throw new TimeoutException($"no answer within {limit.TotalSeconds:0} s");
+        }
+
+        return await task;
+    }
+
+    private static Task WithinAsync(TimeSpan limit, Func<CancellationToken, Task> read) =>
+        WithinAsync(limit, async t =>
+        {
+            await read(t);
+            return true;
+        });
 
     // An exception as the matrix shows it: ClickHouse's error code (241 for MEMORY_LIMIT_EXCEEDED: "241 total" where the
     // server's total memory stopped it, rather than the query's own), or its type.
@@ -663,10 +721,11 @@ public sealed class ClickHouseSmallServerTests
         public string ConnectionString(string database) =>
             $"Host={container.Hostname};Port={container.GetMappedPublicPort(8123)};Protocol=http;Database={database};Username={ClickHouseBackend.Username};Password={ClickHouseBackend.Password}";
 
+        // The server's own reads, each waited on for at most its time (council r6).
         public async Task<string> ScalarAsync(string sql)
         {
             using var client = new ClickHouseClient(ClickHouseConnections.Settings(ConnectionString("default")));
-            return Convert.ToString(await client.ExecuteScalarAsync(sql, null, null, Ct), CultureInfo.InvariantCulture)!;
+            return Convert.ToString(await WithinAsync(TimeSpan.FromSeconds(30), t => client.ExecuteScalarAsync(sql, null, null, t)), CultureInfo.InvariantCulture)!;
         }
 
         public Task<string> VersionAsync() => ScalarAsync("SELECT version()");
@@ -674,24 +733,21 @@ public sealed class ClickHouseSmallServerTests
         public async Task ExecuteAsync(string sql)
         {
             using var client = new ClickHouseClient(ClickHouseConnections.Settings(ConnectionString("default")));
-            await client.ExecuteNonQueryAsync(sql, null, null, Ct);
+            await WithinAsync(TimeSpan.FromMinutes(2), t => client.ExecuteNonQueryAsync(sql, null, null, t));
         }
 
-        // Whether the server still answers: the kernel may kill it past its container's memory.
-        // Whether the server answers within 10 s: one that closed the connection or hangs has stopped (council r4). The
-        // probe is waited on for 10 s whatever it does (council r5): the driver reads a body with blocking reads, which
-        // its token can't stop, so a server that stalls after its headers would hold it.
+        // Whether the server answers within 10 s, the probe waited on for that long whatever it does (council r4, r5):
+        // the kernel may kill it past its container's memory, and one that closed the connection or hangs has stopped.
         public async Task<bool> AliveAsync()
         {
-            using var wait = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-            var probe = ProbeAsync(wait.Token);
-            if (await Task.WhenAny(probe, Task.Delay(TimeSpan.FromSeconds(10), Ct)) != probe)
+            try
             {
-                await wait.CancelAsync();
+                return await WithinAsync(TimeSpan.FromSeconds(10), ProbeAsync);
+            }
+            catch (TimeoutException)
+            {
                 return false;
             }
-
-            return await probe;
         }
 
         private async Task<bool> ProbeAsync(CancellationToken cancellationToken)
