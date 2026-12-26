@@ -48,6 +48,21 @@ public sealed class JoinTests
             columns,
             string.Join(", ", TqlParser.ParseAggregate(tql).Columns.Select(c => $"{c.Name}:{c.Type.ToString().ToLowerInvariant()}:{c.Kind.ToString().ToLowerInvariant()}")));
 
+    // A joined time column keeps its buckets' width: a stats key of it is its time(w), bucketed again by whole ones (Sol r2).
+    [Fact]
+    public void A_joined_time_column_keeps_its_buckets_width()
+    {
+        var grouped = TqlParser.ParseAggregate("| join (| stats count(*) as n by time(1h) as t | fields t, t as h) on t = @Timestamp | stats count(*) by h");
+        var twice = TqlParser.ParseAggregate(
+            "| stats count(*) as n by time(1h) | join (| stats count(*) as m by time(2h) as t | fields t, t as h) on t = time(1h) | stats count(*) by h | stats count(*) by time(4h)");
+
+        Assert.Equal("time(1h)", grouped.Columns[0].Of);
+        Assert.Equal(ColumnType.Time, twice.Columns[0].Type);
+        var refused = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(
+            "| stats count(*) as n by time(1h) | join (| stats count(*) as m by time(2h) as t | fields t, t as h) on t = time(1h) | stats count(*) by h | stats count(*) by time(3h)"));
+        Assert.Contains("time(3h) isn't a whole number of the time(2h) buckets", refused.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void A_joined_column_says_what_it_holds_and_orders_a_level_by_severity()
     {
@@ -69,12 +84,14 @@ public sealed class JoinTests
     [InlineData("| join (select count(*) group by @Service) on @Service", "A joined query is piped, not a select")]
     [InlineData("| join (| lookup owners on service = @Service | stats count(*) as n)", "A joined query can't have a lookup or join of its own.")]
     [InlineData("| join (| join (| stats count(*) as a) | stats count(*) as n)", "A joined query can't have a lookup or join of its own.")]
+    [InlineData("| join (| stats count(*) as c by Host | fields c) on Host", "The joined query's fields leave out its key Host: keep it in fields to join on it.")]
+    [InlineData("| join (| stats count(*) as c by Host | fields c)", "The joined query's fields leave out its key Host: keep it in fields to join on it.")]
     [InlineData("| join (| stats count(*) as n by @Service, Host) on @Service", "join matches on all the keys of the joined query's stats: add Host, or drop it from by.")]
     [InlineData("| join (| stats count(*) as n by @Service)", "join matches on all the keys of the joined query's stats: add @Service, or drop it from by.")]
     [InlineData("| join (| stats count(*) as n) on @Service", "The joined query's stats has no keys (no by), so its one row joins every row: leave out on.")]
     [InlineData("| join (| stats count(*) as n by @Service) on n = @Service", "n isn't a key of the joined query's stats; join on its keys: @Service.")]
     [InlineData("| join (| stats count(*) as n by @Service) on Host = @Service", "Host isn't a column of the rows stats gives")]
-    [InlineData("| join (| stats count(*) as n by @Service | fields n) on @Service", "@Service isn't a column of the joined query; join on its stats' keys: @Service.")]
+    [InlineData("| join (| stats count(*) as n by @Service | fields n) on @Service", "The joined query's fields leave out its key @Service: keep it in fields to join on it.")]
     [InlineData("| join (| stats count(*) as n by @Service) on @Service, @Service", "@Service is matched twice")]
     [InlineData("| join (| stats count(*) by @Service) on @Service", "Name count(*) with as to join it.")]
     [InlineData("| join (| stats count(*) as n, sum(Bytes) by @Service) on @Service", "Name sum(Bytes) with as to join it.")]

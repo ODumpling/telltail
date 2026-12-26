@@ -701,8 +701,11 @@ public static partial class TqlParser
             {
                 // A key that is an expression has no name but an as name (Opus r1).
                 var unnamed = last.KeyNames[missing - last.Index] is null && last.Keys[missing - last.Index] is ExpressionGroup { Expression: not ComputedProperty };
+                // A key the joined query's fields leave out can't be matched (Opus r2).
+                var dropped = !joined.Columns.Any(c => KeyOf(c) == missing);
                 throw new TqlException(
-                    unnamed
+                    dropped ? Dropped(KeyName(missing))
+                    : unnamed
                         ? $"join matches on all the keys of the joined query's stats: name {KeyName(missing)} with as there, and list it in on."
                         : $"join matches on all the keys of the joined query's stats: add {KeyName(missing)}, or drop it from by.",
                     keys.Count > 0 ? TextSpan.Between(keys[0].Span, keys[^1].Span) : TextSpan.Between(keyword.Span, close.Span));
@@ -736,6 +739,7 @@ public static partial class TqlParser
                     Level = table?.Level ?? false,
                     MayBeLevel = table?.MayBeLevel ?? ReadsLevel(column.Value),
                     Of = column.Of,
+                    Width = column.Type == ColumnType.Time ? BucketWidth(joined, column.Value) : null,
                 };
                 fields.Add(Define(name, value, span, pipeline));
                 values.Add(column.Value);
@@ -772,6 +776,11 @@ public static partial class TqlParser
             }
 
             var at = named is ComputedProperty { Local: { } local } ? FindColumn(joined, local) : -1;
+            if (at < 0 && Enumerable.Range(last.Index, last.Keys.Count).FirstOrDefault(k => keyName(k) == TextOf(named) && !joined.Columns.Any(c => keyOf(c) == k), -1) is var dropped and >= 0)
+            {
+                throw new TqlException(Dropped(keyName(dropped)), named.Span);
+            }
+
             if (at < 0)
             {
                 throw new TqlException($"{TextOf(named)} isn't a column of the joined query; join on its stats' keys: {keys}.", named.Span);
@@ -846,6 +855,8 @@ public static partial class TqlParser
                 : new JoinKey(column.Name, AsText(column.Value, Textable), AsText(value, Textable), !written, span);
         }
 
+        private static string Dropped(string key) => $"The joined query's fields leave out its key {key}: keep it in fields to join on it.";
+
         private static int FindColumn(Pipeline pipeline, string name)
         {
             for (var i = 0; i < pipeline.Columns.Count; i++)
@@ -864,6 +875,33 @@ public static partial class TqlParser
         // Whether the value is a time: @Timestamp, or a time column of stats rows (a time(...) key).
         private static bool IsTime(Operand value) =>
             Unaliased(value) is BuiltInProperty { Field: Query.BuiltIn.Timestamp } or TableColumn { Type: ColumnType.Time };
+
+        // The width of the buckets a time column of a piped query's stats rows holds: its time(w) key's, or (a key of a time
+        // column of the stats before) that column's; null for another time.
+        private static TimeSpan? BucketWidth(Pipeline pipeline, Operand value)
+        {
+            switch (Unaliased(value))
+            {
+                case JoinColumn join:
+                    return join.Width;
+                case StatsColumn column:
+                    var stats = pipeline.StatsStages.LastOrDefault(s => s.Index <= column.Index);
+                    if (stats is null || column.Index - stats.Index >= stats.Keys.Count)
+                    {
+                        return null;
+                    }
+
+                    return stats.Keys[column.Index - stats.Index] switch
+                    {
+                        TimeBucket bucket => bucket.Width,
+                        PropertyGroup { Property: var key } => BucketWidth(pipeline, key),
+                        ExpressionGroup { Expression: var key } => BucketWidth(pipeline, key),
+                        _ => null,
+                    };
+                default:
+                    return null;
+            }
+        }
 
         // What a piped query's field stands for, through the fields it names.
         private static Operand Unaliased(Operand operand)
@@ -986,12 +1024,14 @@ public static partial class TqlParser
                 };
                 var level = held is Property p && (Resolve(p) is BuiltInProperty { Field: Query.BuiltIn.Level } || IsLevelColumn(p));
 
-                // A time key says its buckets' width (charts read it): time(w), or a time column of the stats before (whose
-                // buckets it keeps) as its time(w).
+                // A time key says its buckets' width (charts read it): time(w), a joined time column (its joined query's, Sol r2),
+                // or a time column of the stats before (whose buckets it keeps) as its time(w).
                 var width = nodes[i] switch
                 {
                     TimeBucket bucket => bucket.Width,
-                    GroupKey { Type: ColumnType.Time } => pipeline.TimeKey!.Value.Width,
+                    PropertyGroup { Property: var key } when Unaliased(key) is JoinColumn { Width: { } joinedWidth } => joinedWidth,
+                    ExpressionGroup { Expression: var key } when Unaliased(key) is JoinColumn { Width: { } joinedWidth } => joinedWidth,
+                    GroupKey { Type: ColumnType.Time } => pipeline.TimeKey?.Width,
                     _ => (TimeSpan?)null,
                 };
                 var text = width is { } w ? new TimeBucket(w, default).ToString() : nodes[i].ToString()!;

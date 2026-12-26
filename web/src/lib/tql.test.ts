@@ -442,12 +442,19 @@ describe('tqlCompletions in piped queries', () => {
     expect(piped('| join (| eval x = length(‸')).toEqual(expect.arrayContaining(['Elapsed']))
     // After it: on, the keys not yet matched, a value of the query's own.
     expect(piped('| join (| stats count(*) as n by @Service, time(1h)) ‸')).toEqual(['on'])
+    // No keys: no on (Sol r2).
+    expect(piped('| join (| stats count(*) as total) ‸')).toEqual([])
     expect(piped('| join (| stats count(*) as n by @Service, time(1h) as t) on ‸')).toEqual(['@Service', 't'])
     expect(piped('| join (| stats count(*) as n by @Service, time(1h)) on @Service, ‸')).toEqual(['time(1h)'])
     expect(piped('| join (| stats count(*) as n by @Service) on @Service ‸')).toEqual([])
     expect(piped('| eval s = lower(@Service) | join (| stats count(*) as n by @Service as s) on s = ‸')).toEqual(expect.arrayContaining(['s', '@Service', 'lower']))
     expect(piped('| join (| stats count(*) as n by @Service as s) on s = ‸')).not.toContain('has')
     expect(piped('| join (| stats count(*) as n by @Service as s) on s = @Service ‸')).toEqual([])
+    // Two names of one key are one key: matched by either, the other a field (Sol r2).
+    expect(piped('| join (| stats count(*) as total by @Service, Code | fields @Service, @Service as svc, Code, total) on @Service, ‸')).toEqual(['Code'])
+    expect(piped('| join (| stats count(*) as total by @Service, Code | fields @Service, @Service as svc, Code, total) on ‸')).toEqual(['@Service', 'svc', 'Code'])
+    const aliased = piped('| join (| stats count(*) as total by @Service, Code | fields @Service, @Service as svc, Code, total) on @Service, Code | where ‸')
+    expect(aliased).toEqual(expect.arrayContaining(['svc', 'total']))
     // Its columns after its fields: a key under its as name (Sol r1).
     expect(piped('| join (| stats count(*) as n by @Service | fields @Service as svc, n) on ‸')).toEqual(['svc'])
     const renamed = piped('| join (| stats count(*) as n, max(Elapsed) as top by @Service | fields @Service as svc, n) on svc | where ‸')

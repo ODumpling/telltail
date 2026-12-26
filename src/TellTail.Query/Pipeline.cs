@@ -249,7 +249,11 @@ public sealed record StatsColumn(int Index, ColumnType Type, string Name, TextSp
 /// A column a <c>join</c> stage gives each row (<see cref="Column"/> of the stage's <see cref="JoinStage.Fields"/>, from
 /// 0): the matched row's value of a column of the joined query, of its type; null where no row matches.
 /// </summary>
-public sealed record JoinColumn(int Join, int Column, ColumnType Type, string Name, TextSpan Span) : TableColumn(Type, Name, Span);
+public sealed record JoinColumn(int Join, int Column, ColumnType Type, string Name, TextSpan Span) : TableColumn(Type, Name, Span)
+{
+    /// <summary>Of a time column: the width of the joined query's buckets it holds (a key of a later stats keeps it).</summary>
+    public TimeSpan? Width { get; init; }
+}
 
 /// <summary>
 /// A column of rows a piped query reads by name: a <c>stats</c> stage's (<see cref="StatsColumn"/>) or a joined query's

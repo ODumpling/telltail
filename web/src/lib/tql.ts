@@ -713,28 +713,45 @@ function joinedQuery(stage: Token[]): { tokens: Token[]; rest: Token[] } | undef
   return close < 0 ? undefined : { tokens: stage.slice(open + 1, close), rest: stage.slice(close + 1) }
 }
 
-/** A joined query's columns (its fields after its last stage) and its last stats' keys, as named after it. */
-function joinedColumns(tokens: Token[]): { columns: string[]; keys: string[] } {
+/**
+ * A joined query's columns (its fields after its last stage), and of those its last stats' keys: each column's name → the
+ * key it holds (its name in that stats), so two names of one key are one key (Sol r2).
+ */
+function joinedColumns(tokens: Token[]): { columns: string[]; keys: Map<string, string> } {
   let columns: string[] = []
-  let keys: string[] = []
+  let keys = new Map<string, string>()
   const pipes = pipesOf(tokens)
   pipes.forEach((pipe, k) => {
     const name = stageName(tokens[pipe + 1])
     const stage = tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length)
     if (name === 'stats') {
       columns = []
-      keys = stageParts(name, stage).flatMap((part) => (part.keys ? keyName(part) : []))
+      keys = new Map(stageParts(name, stage).flatMap((part) => (part.keys ? keyName(part) : [])).map((key) => [key, key]))
     }
     if (name === 'fields') {
       // Its columns are the rows' now: each named by its as name, or as written; a key under another name is still one (Sol r1).
       const parts = stageParts(name, stage).map((part) => ({ written: joined(unwrapped(part.tokens)), name: part.name?.text }))
       columns = parts.map((part) => part.name ?? part.written)
-      keys = parts.filter((part) => keys.includes(part.written)).map((part) => part.name ?? part.written)
+      keys = new Map(parts.flatMap((part) => (keys.has(part.written) ? [[part.name ?? part.written, keys.get(part.written)!] as const] : [])))
       return
     }
     columns = [...new Set([...columns, ...stageFields(name, stage).map(([label]) => label)])]
   })
   return { columns, keys }
+}
+
+/** A join's on, split at the commas outside parentheses: each key [= value]; [] without on. */
+function joinOn(rest: Token[]): Token[][] {
+  const [on, ...matched] = rest
+  if (on?.type !== 'name' || on.text.toLowerCase() !== 'on') return []
+  const parts: Token[][] = [[]]
+  let depth = 0
+  for (const t of matched) {
+    depth += t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0
+    if (t.type === 'comma' && depth === 0) parts.push([])
+    else parts.at(-1)!.push(t)
+  }
+  return parts
 }
 
 /** A stats key's name after stats, if it has one: its as name, or a property or time(...) as written. */
@@ -807,11 +824,12 @@ function stageFields(stage: string, tokens: Token[]): [label: string, detail: st
     case 'fields':
       return stageParts(stage, tokens).flatMap(({ name }) => (name ? [[name.text, 'field'] as [string, string]] : []))
     case 'join': {
-      // The joined query's columns but its keys.
+      // The joined query's columns but those on matches (another name of a key is a field: Sol r2).
       const query = joinedQuery(tokens)
       if (!query) return []
-      const { columns, keys } = joinedColumns(query.tokens)
-      return columns.filter((label) => !keys.includes(label)).map((label) => [label, 'field'] as [string, string])
+      const { columns } = joinedColumns(query.tokens)
+      const matched = new Set(joinOn(query.rest).map((part) => joined(keyOf(part))))
+      return columns.filter((label) => !matched.has(label)).map((label) => [label, 'field'] as [string, string])
     }
     default:
       return []
@@ -914,21 +932,16 @@ function stageSlot(stage: string, tokens: Token[], text: string): 'none' | 'aggr
 function joinSlot(tokens: Token[], text: string): ReturnType<typeof stageSlot> {
   const query = joinedQuery(tokens)
   if (!query) return tokens.length === 0 ? ['left', 'inner'] : 'none'
-  const [on, ...matched] = query.rest
-  if (!on) return ['on']
-  if (on.type !== 'name' || on.text.toLowerCase() !== 'on') return 'none'
-  // The keys, split at the commas outside parentheses: key [= value], ...
-  const parts: Token[][] = [[]]
-  let depth = 0
-  for (const t of matched) {
-    depth += t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0
-    if (t.type === 'comma' && depth === 0) parts.push([])
-    else parts.at(-1)!.push(t)
-  }
+  const { keys } = joinedColumns(query.tokens)
+  // on only when its last stats has keys (without, its one row joins every row: Sol r2).
+  if (query.rest.length === 0) return keys.size > 0 ? ['on'] : []
+  const parts = joinOn(query.rest)
+  if (parts.length === 0) return 'none'
   const part = parts.at(-1)!
   if (part.length === 0) {
-    const used = new Set(parts.slice(0, -1).map((p) => joined(keyOf(p))))
-    return joinedColumns(query.tokens).keys.filter((key) => !used.has(key))
+    // The keys not yet matched, by any of their names.
+    const used = new Set(parts.slice(0, -1).map((p) => keys.get(joined(keyOf(p)))))
+    return [...keys].filter(([, key]) => !used.has(key)).map(([label]) => label)
   }
   const equals = keyOf(part).length
   if (equals === part.length) return []

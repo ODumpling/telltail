@@ -76,6 +76,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         // A time column that isn't a key joins as a time.
         var hours = await PipelineAsync(
             "| stats count(*) as n by time(1h) | join (| stats count(*) as all by time(1h) | fields time(1h), time(1h) as hour, all) on time(1h) | sort time(1h)");
+        // Grouped by again: its buckets, of their width (Sol r2).
+        var regrouped = await PipelineAsync(
+            "| stats count(*) as n by time(1h) | join (| stats count(*) as all by time(1h) | fields time(1h), time(1h) as hour, all) on time(1h) | stats sum(n) as s by hour | sort hour");
         // Only the 11:00:00 and 12:00:00 events fall on an hour.
         var instants = await PipelineAsync(
             "| join inner (| stats count(*) as hour by time(1h)) on time(1h) = @Timestamp | fields @Message, hour");
@@ -89,6 +92,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(["10|10"], Rows(sameText));
         Assert.Equal("time", hours.GetProperty("columns")[2].GetProperty("type").GetString());
         Assert.Equal(["10:00|3|10:00|3", "11:00|2|11:00|2", "12:00|5|12:00|5"], Rows(hours));
+        Assert.Equal(["10:00|3", "11:00|2", "12:00|5"], Rows(regrouped));
+        Assert.Equal("time(1h)", regrouped.GetProperty("columns")[0].GetProperty("of").GetString());
     }
 
     /// <summary>
