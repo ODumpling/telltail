@@ -43,6 +43,14 @@ namespace TellTail.Data.Migrations.PostgresTenants
                 nullable: false,
                 defaultValue: 0L);
 
+            migrationBuilder.AddColumn<int>(
+                name: "TwoFactorLockouts",
+                schema: "telltail_tenants",
+                table: "SuperAdmins",
+                type: "integer",
+                nullable: false,
+                defaultValue: 0);
+
             migrationBuilder.AddColumn<string>(
                 name: "TwoFactorSecret",
                 schema: "telltail_tenants",
@@ -113,6 +121,11 @@ namespace TellTail.Data.Migrations.PostgresTenants
 
             migrationBuilder.DropColumn(
                 name: "TwoFactorLastStep",
+                schema: "telltail_tenants",
+                table: "SuperAdmins");
+
+            migrationBuilder.DropColumn(
+                name: "TwoFactorLockouts",
                 schema: "telltail_tenants",
                 table: "SuperAdmins");
 

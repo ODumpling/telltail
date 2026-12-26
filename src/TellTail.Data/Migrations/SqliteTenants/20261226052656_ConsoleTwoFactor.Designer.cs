@@ -11,7 +11,7 @@ using TellTail.Data.Tenants;
 namespace TellTail.Data.Migrations.SqliteTenants
 {
     [DbContext(typeof(SqliteTenantRegistryDbContext))]
-    [Migration("20261226051903_ConsoleTwoFactor")]
+    [Migration("20261226052656_ConsoleTwoFactor")]
     partial class ConsoleTwoFactor
     {
         /// <inheritdoc />
@@ -142,6 +142,9 @@ namespace TellTail.Data.Migrations.SqliteTenants
                         .HasColumnType("INTEGER");
 
                     b.Property<long>("TwoFactorLastStep")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("TwoFactorLockouts")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("TwoFactorSecret")

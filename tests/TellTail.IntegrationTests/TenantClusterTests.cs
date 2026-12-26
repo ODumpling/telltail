@@ -497,7 +497,7 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         Assert.Null(withoutCode);
 
         // Codes tried at once, on any node, are counted before they are checked: no more than the lockout allows.
-        var admitted = await Task.WhenAll(Enumerable.Range(0, 3 * TenantRegistry.MaxFailedSignIns).Select(_ => registry.AdmitCodeAsync(ann.Id, Ct)));
+        var admitted = await Task.WhenAll(Enumerable.Range(0, 3 * TenantRegistry.MaxFailedSignIns).Select(_ => registry.AdmitCodeAsync(ann.Id, 0, Ct)));
         Assert.Equal(TenantRegistry.MaxFailedSignIns, admitted.Count(a => a));
         Assert.NotNull((await registry.FindSuperAdminAsync(ann.Id, Ct))!.LockedUntil);
         Assert.Equal("ann", (await registry.RemoveSuperAdminAsync(ann.Id, Ct)).Removed?.UserName);

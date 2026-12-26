@@ -133,11 +133,29 @@ public sealed class ConsoleTwoFactorTests : IAsyncDisposable
 
         // However many come at once (on any node), no more are let through to be checked than the lockout allows, and the
         // last of them locks the account.
-        var admitted = await Task.WhenAll(Enumerable.Range(0, 3 * TenantRegistry.MaxFailedSignIns).Select(_ => registry.AdmitCodeAsync(admin.Id, Ct)));
+        var admitted = await Task.WhenAll(Enumerable.Range(0, 3 * TenantRegistry.MaxFailedSignIns).Select(_ => registry.AdmitCodeAsync(admin.Id, 0, Ct)));
         Assert.Equal(TenantRegistry.MaxFailedSignIns, admitted.Count(a => a));
         Assert.NotNull((await registry.FindSuperAdminAsync(admin.Id, Ct))!.LockedUntil);
         _clock.Advance(TenantRegistry.LockoutTime);
-        Assert.True(await registry.AdmitCodeAsync(admin.Id, Ct));
+        Assert.True(await registry.AdmitCodeAsync(admin.Id, 1, Ct));
+
+        // The next lockout lasts twice as long (and so on, up to a day); a right code ends the run.
+        admin = (await registry.FindSuperAdminAsync(admin.Id, Ct))!;
+        Assert.Equal(1, admin.TwoFactorLockouts);
+        for (var i = 1; i < TenantRegistry.MaxFailedSignIns; i++)
+        {
+            Assert.True(await registry.AdmitCodeAsync(admin.Id, admin.TwoFactorLockouts, Ct));
+        }
+
+        _clock.Advance(TenantRegistry.LockoutTime);
+        Assert.False(await registry.AdmitCodeAsync(admin.Id, admin.TwoFactorLockouts, Ct));
+        _clock.Advance(TenantRegistry.LockoutTime);
+        Assert.True(await registry.AdmitCodeAsync(admin.Id, 2, Ct));
+        await registry.ResetFailedSignInsAsync(admin.Id, Ct);
+        Assert.Equal(0, (await registry.FindSuperAdminAsync(admin.Id, Ct))!.TwoFactorLockouts);
+        Assert.Equal(2 * TenantRegistry.LockoutTime, TenantRegistry.CodeLockoutTime(1));
+        Assert.Equal(TenantRegistry.MaxCodeLockoutTime, TenantRegistry.CodeLockoutTime(9));
+        Assert.Equal(TenantRegistry.MaxCodeLockoutTime, TenantRegistry.CodeLockoutTime(64));
     }
 
     [Fact]

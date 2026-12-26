@@ -153,6 +153,9 @@ namespace TellTail.Data.Migrations.PostgresTenants
                     b.Property<long>("TwoFactorLastStep")
                         .HasColumnType("bigint");
 
+                    b.Property<int>("TwoFactorLockouts")
+                        .HasColumnType("integer");
+
                     b.Property<string>("TwoFactorSecret")
                         .HasMaxLength(1024)
                         .HasColumnType("character varying(1024)");

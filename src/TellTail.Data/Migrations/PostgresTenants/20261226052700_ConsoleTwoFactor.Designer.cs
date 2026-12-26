@@ -12,7 +12,7 @@ using TellTail.Data.Tenants;
 namespace TellTail.Data.Migrations.PostgresTenants
 {
     [DbContext(typeof(PostgresTenantRegistryDbContext))]
-    [Migration("20261226051908_ConsoleTwoFactor")]
+    [Migration("20261226052700_ConsoleTwoFactor")]
     partial class ConsoleTwoFactor
     {
         /// <inheritdoc />
@@ -155,6 +155,9 @@ namespace TellTail.Data.Migrations.PostgresTenants
 
                     b.Property<long>("TwoFactorLastStep")
                         .HasColumnType("bigint");
+
+                    b.Property<int>("TwoFactorLockouts")
+                        .HasColumnType("integer");
 
                     b.Property<string>("TwoFactorSecret")
                         .HasMaxLength(1024)

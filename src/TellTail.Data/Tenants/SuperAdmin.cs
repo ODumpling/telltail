@@ -58,6 +58,12 @@ public sealed class SuperAdmin
     /// </summary>
     public long TwoFactorUses { get; set; }
 
+    /// <summary>
+    /// Lockouts in a row that wrong two-factor codes caused: each lasts twice as long as the one before, up to a day, so a
+    /// stolen password can't try codes at a steady pace for months. A right code, a new password or a reset ends the run.
+    /// </summary>
+    public int TwoFactorLockouts { get; set; }
+
     /// <summary>Since when they sign in with two factors; null without.</summary>
     public DateTimeOffset? TwoFactorEnabledAt { get; set; }
 

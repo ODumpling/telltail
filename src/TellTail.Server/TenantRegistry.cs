@@ -377,7 +377,8 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         await using var db = Open();
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await db.SuperAdmins.Where(a => a.Id == id && a.ExternalSubject == null).ExecuteUpdateAsync(
-            s => s.SetProperty(a => a.PasswordHash, hash).SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null),
+            s => s.SetProperty(a => a.PasswordHash, hash).SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null)
+                .SetProperty(a => a.TwoFactorLockouts, 0),
             cancellationToken) != 1)
         {
             return (null, await db.SuperAdmins.AnyAsync(a => a.Id == id, cancellationToken), false);
@@ -468,30 +469,43 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, until), cancellationToken);
     }
 
+    /// <summary>Longest a run of two-factor lockouts (<see cref="SuperAdmin.TwoFactorLockouts"/>) grows to.</summary>
+    public static readonly TimeSpan MaxCodeLockoutTime = TimeSpan.FromDays(1);
+
+    /// <summary>
+    /// How long wrong codes lock an account after <paramref name="lockouts"/> lockouts in a row: <see cref="LockoutTime"/>,
+    /// twice as long each time, up to <see cref="MaxCodeLockoutTime"/>.
+    /// </summary>
+    public static TimeSpan CodeLockoutTime(int lockouts) =>
+        lockouts >= 16 ? MaxCodeLockoutTime : TimeSpan.FromTicks(Math.Min(LockoutTime.Ticks << lockouts, MaxCodeLockoutTime.Ticks));
+
     /// <summary>
     /// Lets a two-factor code of a super-admin be checked, counting it as wrong until <see cref="ResetFailedSignInsAsync"/>
     /// says it was right; false while they are locked out. Counted before it is checked, in one update: attempts at once,
-    /// on any node, all wait their turn, and the one that makes <see cref="MaxFailedSignIns"/> locks the account for the rest.
+    /// on any node, all wait their turn, and the one that makes <see cref="MaxFailedSignIns"/> locks the account for the rest,
+    /// for <see cref="CodeLockoutTime"/> after the <paramref name="lockouts"/> before it (as read with the code).
     /// </summary>
-    public async Task<bool> AdmitCodeAsync(int id, CancellationToken cancellationToken)
+    public async Task<bool> AdmitCodeAsync(int id, int lockouts, CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
-        DateTimeOffset? until = now + LockoutTime;
+        DateTimeOffset? until = now + CodeLockoutTime(lockouts);
         await using var db = Open();
 
         // Each SET reads the row as it was.
         return await db.SuperAdmins.Where(a => a.Id == id && (a.LockedUntil == null || a.LockedUntil <= now)).ExecuteUpdateAsync(
             s => s.SetProperty(a => a.LockedUntil, a => a.FailedSignIns + 1 >= MaxFailedSignIns ? until : a.LockedUntil)
+                .SetProperty(a => a.TwoFactorLockouts, a => a.FailedSignIns + 1 >= MaxFailedSignIns ? a.TwoFactorLockouts + 1 : a.TwoFactorLockouts)
                 .SetProperty(a => a.FailedSignIns, a => a.FailedSignIns + 1 >= MaxFailedSignIns ? 0 : a.FailedSignIns + 1),
             cancellationToken) == 1;
     }
 
-    /// <summary>Ends the count of wrong attempts, and a lockout, after a sign-in got through.</summary>
+    /// <summary>Ends the count of wrong attempts, a lockout, and a run of them, after a sign-in got through.</summary>
     public async Task ResetFailedSignInsAsync(int id, CancellationToken cancellationToken)
     {
         await using var db = Open();
-        await db.SuperAdmins.Where(a => a.Id == id)
-            .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null), cancellationToken);
+        await db.SuperAdmins.Where(a => a.Id == id).ExecuteUpdateAsync(
+            s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null).SetProperty(a => a.TwoFactorLockouts, 0),
+            cancellationToken);
     }
 
     public async Task<SuperAdmin?> FindSuperAdminAsync(int id, CancellationToken cancellationToken)
@@ -597,8 +611,8 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     }
 
     /// <summary>
-    /// Ends a super-admin's two-factor sign-in, with their recovery codes; they sign in with the password alone again (or set
-    /// it up again, where it is required). Only while their key is <paramref name="current"/>, when that is given: a code of
+    /// Ends a super-admin's two-factor sign-in, with their recovery codes, and a lockout wrong codes caused; they sign in
+    /// with the password alone again (or set it up again, where it is required). Only while their key is <paramref name="current"/>, when that is given: a code of
     /// one app doesn't remove another, set up meanwhile. Null when there is no super-admin with this id; <c>Had</c>: whether
     /// they had it (and it was removed).
     /// </summary>
@@ -617,7 +631,8 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         // One who must set it up again (MustSetUpTwoFactor) has it too, as far as a reset goes: no longer.
         if (await db.SuperAdmins.Where(a => a.Id == id && (a.TwoFactorSecret != null || (current == null && a.MustSetUpTwoFactor)) && (current == null || a.TwoFactorSecret == current)).ExecuteUpdateAsync(
             s => s.SetProperty(a => a.TwoFactorSecret, (string?)null).SetProperty(a => a.TwoFactorLastStep, 0).SetProperty(a => a.TwoFactorEnabledAt, (DateTimeOffset?)null)
-                .SetProperty(a => a.MustSetUpTwoFactor, false),
+                .SetProperty(a => a.MustSetUpTwoFactor, false)
+                .SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null).SetProperty(a => a.TwoFactorLockouts, 0),
             cancellationToken) != 1)
         {
             return false;

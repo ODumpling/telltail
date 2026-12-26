@@ -103,13 +103,18 @@ internal static class ConsoleSignIn
         if (result is not (SecondFactor.App or SecondFactor.RecoveryCode))
         {
             await audit.RecordAsync(TenantAuditActions.SignIn, null, Reason(result), AuditOutcome.Failure, ActorOf(admin), cancellationToken);
-            return TypedResults.Problem(statusCode: StatusCodes.Status401Unauthorized, title: InvalidCodeTitle, detail: LockoutDetail);
+
+            // They gave the right password: why their app's codes can't work here tells nobody else anything.
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status401Unauthorized,
+                title: InvalidCodeTitle,
+                detail: result == SecondFactor.Unreadable ? UnreadableDetail : CodeLockoutDetail);
         }
 
         if (await registry.CreateSessionAsync(admin, cancellationToken, secondFactor: true) is not { } secret)
         {
             await audit.RecordAsync(TenantAuditActions.SignIn, null, "The password was changed meanwhile", AuditOutcome.Failure, ActorOf(admin), cancellationToken);
-            return TypedResults.Problem(statusCode: StatusCodes.Status401Unauthorized, title: InvalidCodeTitle, detail: LockoutDetail);
+            return TypedResults.Problem(statusCode: StatusCodes.Status401Unauthorized, title: InvalidCodeTitle, detail: CodeLockoutDetail);
         }
 
         // One who must set it up again (a moved registry) signs in with a recovery code they kept, to do that first.
@@ -344,7 +349,8 @@ internal static class ConsoleSignIn
             field,
             result switch
             {
-                SecondFactor.LockedOut => $"Too many wrong codes: try again in {TenantRegistry.LockoutTime.TotalMinutes:0} minutes.",
+                SecondFactor.LockedOut => "Too many wrong codes: try again later. " + CodeLockoutDetail,
+                SecondFactor.Unreadable => UnreadableDetail,
                 SecondFactor.Replayed => "That code was used already: wait for the next one your app shows.",
                 _ => "Enter the code your app shows now, or one of your recovery codes.",
             });
@@ -360,6 +366,16 @@ internal static class ConsoleSignIn
 
     private static IResult ChangedMeanwhile() =>
         TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: "Your two-factor sign-in changed meanwhile", detail: "Reload, and try again.");
+
+    /// <summary>What wrong codes do (<see cref="TenantRegistry.CodeLockoutTime"/>).</summary>
+    private static string CodeLockoutDetail =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"After {TenantRegistry.MaxFailedSignIns} wrong codes a super-admin is locked out for {TenantRegistry.LockoutTime.TotalMinutes:0} minutes, twice as long each time it happens again, up to a day.");
+
+    /// <summary>Their key can't be decrypted here (<see cref="SecondFactor.Unreadable"/>).</summary>
+    private const string UnreadableDetail =
+        "Your authenticator app's key can't be read on this server (its key ring was lost or moved): sign in with a recovery code, or ask another super-admin to reset your two-factor sign-in.";
 
     private static string LockoutDetail =>
         string.Create(

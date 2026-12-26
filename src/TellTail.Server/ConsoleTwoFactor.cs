@@ -113,7 +113,7 @@ internal sealed class ConsoleTwoFactor(IDataProtectionProvider protection, Tenan
     /// </summary>
     public async Task<SecondFactor> VerifyAsync(SuperAdmin admin, string? code, CancellationToken cancellationToken)
     {
-        if (!await registry.AdmitCodeAsync(admin.Id, cancellationToken))
+        if (!await registry.AdmitCodeAsync(admin.Id, admin.TwoFactorLockouts, cancellationToken))
         {
             return SecondFactor.LockedOut;
         }

@@ -37,6 +37,13 @@ namespace TellTail.Data.Migrations.SqliteTenants
                 nullable: false,
                 defaultValue: 0L);
 
+            migrationBuilder.AddColumn<int>(
+                name: "TwoFactorLockouts",
+                table: "SuperAdmins",
+                type: "INTEGER",
+                nullable: false,
+                defaultValue: 0);
+
             migrationBuilder.AddColumn<string>(
                 name: "TwoFactorSecret",
                 table: "SuperAdmins",
@@ -98,6 +105,10 @@ namespace TellTail.Data.Migrations.SqliteTenants
 
             migrationBuilder.DropColumn(
                 name: "TwoFactorLastStep",
+                table: "SuperAdmins");
+
+            migrationBuilder.DropColumn(
+                name: "TwoFactorLockouts",
                 table: "SuperAdmins");
 
             migrationBuilder.DropColumn(

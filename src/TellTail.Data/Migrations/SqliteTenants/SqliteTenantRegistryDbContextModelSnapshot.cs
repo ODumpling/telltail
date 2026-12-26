@@ -141,6 +141,9 @@ namespace TellTail.Data.Migrations.SqliteTenants
                     b.Property<long>("TwoFactorLastStep")
                         .HasColumnType("INTEGER");
 
+                    b.Property<int>("TwoFactorLockouts")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("TwoFactorSecret")
                         .HasMaxLength(1024)
                         .HasColumnType("TEXT");
