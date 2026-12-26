@@ -317,6 +317,38 @@ public sealed class ConsoleSamlTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_response_the_replay_store_cant_record_fails_and_isnt_taken_for_a_replay()
+    {
+        // The registry turns the insert down for a reason other than a key already there.
+        var data = Directory.CreateTempSubdirectory("telltail-console-saml-").FullName;
+        try
+        {
+            await using (var server = TellTailFactory.WithDataPath(data, Tenancy.Settings([.. ConsoleSettings()])))
+            {
+                await server.ConsoleAsync();
+                await using (var connection = new SqliteConnection($"Data Source={Path.Combine(data, "tenants", SqliteTenantRegistryDbContext.FileName)}"))
+                {
+                    await connection.OpenAsync(Ct);
+                    await using var trigger = connection.CreateCommand();
+                    trigger.CommandText = """CREATE TRIGGER refuse BEFORE INSERT ON "ConsoleSamlMessages" BEGIN SELECT RAISE(ABORT, 'disk on fire'); END""";
+                    await trigger.ExecuteNonQueryAsync(Ct);
+                }
+
+                var (browser, requestId, _) = await StartAsync(server);
+                var acs = await browser.PostAsync("/api/console/saml/acs", Form(FakeSamlIdp.Encode(_idp.Respond(Person(requestId, "n-dana", null, Group)))), Ct);
+                Assert.Equal("/login?error=failed", acs.Headers.Location!.OriginalString);
+                Assert.DoesNotContain(await LogAsync(server), e => e.Details?.Contains("used before", StringComparison.Ordinal) == true);
+                Assert.Empty(await server.Services.GetRequiredService<TenantRegistry>().ListSuperAdminsAsync(Ct));
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(data, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task Too_many_sign_ins_go_back_to_the_sign_in_page_to_say_so()
     {
         var server = Server([("Auth:LoginAttemptsPerMinute", "1")], console: []);
