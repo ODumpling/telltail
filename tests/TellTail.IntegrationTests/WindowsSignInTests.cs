@@ -526,6 +526,47 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Policy_lookups_run_four_at_a_time_join_one_running_for_the_same_name_and_give_up_after_the_timeout()
+    {
+        var server = Server(("AutoProvision", "true"), ("GroupLookupTimeout", "00:00:10"));
+        var admin = server.CreateAuthenticatedClient();
+        var names = Enumerable.Range(1, 5).Select(i => $@"CORP\Team {i}").ToArray();
+        for (var i = 0; i < names.Length; i++)
+        {
+            _groupLookup.Sids[names[i]] = $"{Domain}-{3001 + i}";
+        }
+
+        using var gate = new ManualResetEventSlim(false);
+        _groupLookup.Gate = gate;
+        var teams = admin.PostAsJsonAsync("/api/access-policies", new { name = "Teams", groups = names }, Ct);
+        while (_groupLookup.Calls < 4)
+        {
+            await Task.Delay(20, Ct);
+        }
+
+        // The fifth waits for a slot (its timeout not running yet), and another save of a name being looked up waits for
+        // that lookup rather than asking again.
+        var first = admin.PostAsJsonAsync("/api/access-policies", new { name = "Team 1", groups = new[] { names[0] } }, Ct);
+        await Task.Delay(300, Ct);
+        Assert.Equal(4, _groupLookup.Calls);
+        gate.Set();
+        Assert.Equal(HttpStatusCode.Created, (await teams).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await first).StatusCode);
+        Assert.Equal(5, _groupLookup.Calls);
+
+        // A domain controller that doesn't answer in time: the save is refused, saying so.
+        var slow = Server(("AutoProvision", "true"), ("GroupLookupTimeout", "00:00:00.3"));
+        var slowAdmin = slow.CreateAuthenticatedClient();
+        using var held = new ManualResetEventSlim(false);
+        _groupLookup.Gate = held;
+        Assert.Contains(
+            @"CORP\Team 1: couldn't look up its SID (no answer within 0.3 s (Auth:Windows:GroupLookupTimeout))",
+            await InvalidGroupsAsync(slowAdmin, new { name = "x", groups = new[] { names[0] } }),
+            StringComparison.Ordinal);
+        held.Set();
+    }
+
+    [Fact]
     public async Task A_windows_name_a_sign_in_is_never_matched_by_is_refused_on_save()
     {
         var server = Server(("AutoProvision", "true"));
@@ -545,6 +586,13 @@ public sealed class WindowsSignInTests : IAsyncDisposable
             @"NT AUTHORITY\NETWORK: says how a user logged on",
             await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"NT AUTHORITY\NETWORK" } }),
             StringComparison.Ordinal);
+
+        // What Windows calls well-known groups but are accounts' own SIDs (or placeholders): never among a token's groups.
+        _groupLookup.Sids[@"NT AUTHORITY\SYSTEM"] = "S-1-5-18";
+        _groupLookup.Sids[@"NT SERVICE\TellTail"] = "S-1-5-80-1-2-3-4-5";
+        var accounts = await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"NT AUTHORITY\SYSTEM", @"NT SERVICE\TellTail" } });
+        Assert.Contains(@"NT AUTHORITY\SYSTEM: a service's, the system's or an anonymous logon's own SID", accounts, StringComparison.Ordinal);
+        Assert.Contains(@"NT SERVICE\TellTail: a service's, the system's or an anonymous logon's own SID", accounts, StringComparison.Ordinal);
 
         // More groups than a policy may list: that alone is said, and nothing is looked up.
         var calls = _groupLookup.Calls;
@@ -603,6 +651,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         // The account running the tests is a user, and NETWORK says how a user logged on: neither is a group a sign-in has.
         Assert.StartsWith("a user's or computer's account", (await names.LookUpAsync($@"{Environment.UserDomainName}\{Environment.UserName}", Ct)).Error);
         Assert.StartsWith("says how a user logged on", (await names.LookUpAsync(@"NT AUTHORITY\NETWORK", Ct)).Error);
+        Assert.StartsWith("a service's, the system's or an anonymous logon's own SID", (await names.LookUpAsync(@"NT AUTHORITY\SYSTEM", Ct)).Error);
     }
 
     private static async Task<string> InvalidGroupsAsync(HttpClient admin, object policy) =>

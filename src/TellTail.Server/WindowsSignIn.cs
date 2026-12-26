@@ -319,7 +319,7 @@ internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider 
     private readonly Lock _lock = new();
     private readonly Dictionary<string, Lookup> _lookups = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _policySlots = new(PolicyLookups);
-    private readonly Dictionary<string, Task<WindowsAccountSid?>> _policyLookups = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, PolicyLookup> _policyLookups = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// The group's SID, or null when no group has that name; throws <see cref="WindowsGroupLookupException"/> when the
@@ -348,46 +348,51 @@ internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider 
     /// <summary>
     /// The account named <paramref name="name"/>, looked up for an access policy being saved (#403): afresh, and apart from
     /// what sign-ins keep (<see cref="FindAsync"/>), so a save never replaces an answer they rely on, nor makes them wait for
-    /// a domain controller or refuses them when it fails. At most <see cref="PolicyLookups"/> run at once, and a name is
-    /// never asked again while an earlier lookup of it still holds a thread (a save after a timeout waits on that one). Null
-    /// when nothing has the name; throws <see cref="WindowsGroupLookupException"/> when the lookup failed or timed out.
+    /// a domain controller or refuses them when it fails. At most <see cref="PolicyLookups"/> run at once, each holding its
+    /// slot until its thread returns, and a name is never asked again while an earlier lookup of it still runs (a save meanwhile
+    /// waits for that one). A lookup is given up <see cref="WindowsSignInOptions.GroupLookupTimeout"/> after it started, so
+    /// time waiting for a slot doesn't count, though that wait is bounded too (as long as the most names a policy lists take,
+    /// <see cref="PolicyLookups"/> at a time). Null when nothing has the name; throws <see cref="WindowsGroupLookupException"/>
+    /// when the lookup failed or timed out.
     /// </summary>
     public async Task<WindowsAccountSid?> FindForPolicyAsync(string name, CancellationToken cancellationToken)
     {
-        Task<WindowsAccountSid?> running;
+        PolicyLookup running;
         lock (_lock)
         {
             if (!_policyLookups.TryGetValue(name, out running!))
             {
-                running = RunForPolicyAsync(name);
+                running = new PolicyLookup();
                 _policyLookups[name] = running;
-                _ = running.ContinueWith(
-                    done =>
-                    {
-                        lock (_lock)
-                        {
-                            if (_policyLookups.TryGetValue(name, out var current) && current == done)
-                            {
-                                _policyLookups.Remove(name);
-                            }
-                        }
-                    },
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
+                running.Found = RunForPolicyAsync(name, running);
             }
         }
 
         var timeout = options.Value.GroupLookupTimeout;
         try
         {
-            return await running.WaitAsync(timeout, time, cancellationToken);
-        }
-        catch (TimeoutException)
-        {
-            throw new WindowsGroupLookupException(
-                $"couldn't look up the SID of {name}",
-                new TimeoutException($"no answer within {timeout.TotalSeconds:0.###} s ({WindowsSignInOptions.SectionName}:GroupLookupTimeout)"));
+            DateTimeOffset started;
+            try
+            {
+                started = await running.Started.Task.WaitAsync(timeout * (Data.Access.AccessPolicy.MaxGroups / PolicyLookups), time, cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                throw new TimeoutException($"no lookup could start within {(timeout * (Data.Access.AccessPolicy.MaxGroups / PolicyLookups)).TotalSeconds:0.###} s: earlier ones are still waiting for an answer");
+            }
+
+            var left = started + timeout - time.GetUtcNow();
+            try
+            {
+                // Joined after its time was up: only an answer already there counts.
+                return left > TimeSpan.Zero || running.Found.IsCompleted
+                    ? await running.Found.WaitAsync(left > TimeSpan.Zero ? left : Timeout.InfiniteTimeSpan, time, cancellationToken)
+                    : throw new TimeoutException();
+            }
+            catch (TimeoutException)
+            {
+                throw new TimeoutException($"no answer within {timeout.TotalSeconds:0.###} s ({WindowsSignInOptions.SectionName}:GroupLookupTimeout)");
+            }
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -395,17 +400,34 @@ internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider 
         }
     }
 
-    private async Task<WindowsAccountSid?> RunForPolicyAsync(string name)
+    /// <summary>Waits for a slot, says when it started, looks the name up, and forgets it once its thread returned.</summary>
+    private async Task<WindowsAccountSid?> RunForPolicyAsync(string name, PolicyLookup state)
     {
         await _policySlots.WaitAsync();
         try
         {
+            state.Started.TrySetResult(time.GetUtcNow());
             return await Task.Run(() => lookup.FindAccount(name));
         }
         finally
         {
             _policySlots.Release();
+            lock (_lock)
+            {
+                if (_policyLookups.TryGetValue(name, out var current) && current == state)
+                {
+                    _policyLookups.Remove(name);
+                }
+            }
         }
+    }
+
+    /// <summary>One name's policy lookup: when it got a slot, and what it found (done once its thread returned).</summary>
+    private sealed class PolicyLookup
+    {
+        public TaskCompletionSource<DateTimeOffset> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<WindowsAccountSid?> Found { get; set; } = null!;
     }
 
     /// <summary>Looks the name up, and keeps the answer for <see cref="Lifetime"/> (a SID) or <see cref="FailureBackoff"/>.</summary>

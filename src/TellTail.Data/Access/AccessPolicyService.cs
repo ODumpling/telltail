@@ -263,7 +263,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
 
         var stored = new PolicyGroups.Stored(groups);
         return AccessScope.Of(policies
-            .Where(p => p.Roles.Contains(role) || p.UserIds.Contains(userId) || stored.NamesAny(p.Groups))
+            .Where(p => p.Roles.Contains(role) || p.UserIds.Contains(userId) || stored.NamesAny(p.MatchedGroups()))
             .Select(p => p.ToRule()));
     }
 

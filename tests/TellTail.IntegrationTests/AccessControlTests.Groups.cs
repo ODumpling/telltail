@@ -44,6 +44,25 @@ public sealed partial class AccessControlTests
     }
 
     [Fact]
+    public void A_windows_group_listed_by_name_matches_its_sid_and_the_very_name_a_single_sign_on_records()
+    {
+        // As saved (#403): the SID looked up, the name beside it.
+        const string Sid = "S-1-5-21-1-2-3-1107";
+        var policy = new AccessPolicy { Id = 1, Name = "Contractors", Filter = "Tenant = 'a'", Groups = [Sid], GroupNames = new() { [Sid] = @"CORP\Contractors" } };
+
+        // A Windows sign-in records the SID; an identity provider sending domain-qualified names, the name.
+        Assert.True(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [Sid.ToLowerInvariant()]).IsRestricted);
+        Assert.True(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [@"CORP\Contractors"]).IsRestricted);
+        Assert.False(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [@"corp\contractors", "S-1-5-21-1-2-3-1108"]).IsRestricted);
+
+        // Of more groups than are kept, both are kept first.
+        var sent = Enumerable.Range(0, TellTailUser.MaxGroups).Select(i => $"g{i}").Append(@"CORP\Contractors").Append(Sid).ToList();
+        var kept = PolicyGroups.Cap(sent, [.. policy.MatchedGroups()], out _);
+        Assert.Contains(@"CORP\Contractors", kept);
+        Assert.Contains(Sid, kept);
+    }
+
+    [Fact]
     public async Task Policy_groups_are_validated_and_their_changes_audited()
     {
         // Without Windows sign-in nothing looks a DOMAIN\Group name up (#403); other values with a \ are never groups.

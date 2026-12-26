@@ -532,7 +532,7 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
           Single sign-on and directory groups: the policy applies to Viewers and Editors their last sign-in found in one. An
           OIDC claim or SAML attribute value, an LDAP group’s DN or name, or a Windows group’s SID or{' '}
           <code className="font-mono">DOMAIN\Group</code> name (looked up as its SID when saved, with Windows sign-in on a
-          server on Windows; the SID is what matches). Suggestions are the groups users were last seen in.
+          server on Windows; Windows sign-ins match the SID). Suggestions are the groups users were last seen in.
         </>,
       )}
       {Object.keys(policy?.groupSids ?? {}).length > 0 && (

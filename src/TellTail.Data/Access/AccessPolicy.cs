@@ -68,6 +68,14 @@ public sealed class AccessPolicy
     public IReadOnlyList<string> ListedGroups() =>
         [.. Groups.Select(g => GroupNames.TryGetValue(g, out var name) ? name : g)];
 
+    /// <summary>
+    /// What the groups stored at a user's last sign-in are matched against (<see cref="PolicyGroups.Matches"/>): <see cref="Groups"/>,
+    /// and the <c>DOMAIN\Group</c> name each SID was looked up from, as the very value (ordinal) a single sign-on sign-in
+    /// records when its identity provider sends domain-qualified group names. Policies only take away, so matching both
+    /// never lets anyone read more.
+    /// </summary>
+    public IEnumerable<string> MatchedGroups() => Groups.Concat(Groups.Where(GroupNames.ContainsKey).Select(g => GroupNames[g]));
+
     /// <summary>The SID each <c>DOMAIN\Group</c> name of <see cref="ListedGroups"/> was looked up as, by that name.</summary>
     public IReadOnlyDictionary<string, string> GroupSids()
     {
