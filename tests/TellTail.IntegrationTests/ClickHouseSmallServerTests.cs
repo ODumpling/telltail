@@ -198,7 +198,7 @@ public sealed class ClickHouseSmallServerTests
         var report = Path.Combine(Path.GetTempPath(), "telltail-small-server-matrix.md");
         File.WriteAllText(report, $"| ClickHouse | Server | Limit | Shape | No batches | {string.Join(" | ", divisors.Select(d => $"÷{d}"))} |{Environment.NewLine}| --- | --- | --- | --- | --- |{string.Concat(divisors.Select(_ => " --- |"))}{Environment.NewLine}");
         TestContext.Current.TestOutputHelper?.WriteLine($"Matrix: {report}");
-        var (failed, inconclusive) = (new List<string>(), new List<string>());
+        var (failed, inconclusive, unmeasured, withoutBatchesFailed) = (new List<string>(), new List<string>(), new List<string>(), new List<string>());
         void Report(string line)
         {
             File.AppendAllText(report, line + Environment.NewLine);
@@ -222,6 +222,7 @@ public sealed class ClickHouseSmallServerTests
                     if (!await server.AliveAsync())
                     {
                         Report($"| {version} | {size / GiB} GiB | | {data}: the server stopped (killed or crashed) |");
+                        unmeasured.Add($"{version}, {size / GiB} GiB, {data}");
                         continue;
                     }
 
@@ -233,6 +234,7 @@ public sealed class ClickHouseSmallServerTests
                     catch (Exception e) when (e is ClickHouseServerException or HttpRequestException)
                     {
                         Report($"| {version} | {size / GiB} GiB | | seeding {data} failed: {e.Message.Split('\n')[0]} |");
+                        unmeasured.Add($"{version}, {size / GiB} GiB, {data}");
                         continue;
                     }
 
@@ -242,6 +244,7 @@ public sealed class ClickHouseSmallServerTests
                     {
                         // No limit read: a room of 0 would send batches until twice the limit, not none.
                         Report($"| {version} | {size / GiB} GiB | | {data}: the server's memory limit wasn't read, not measured |");
+                        unmeasured.Add($"{version}, {size / GiB} GiB, {data}");
                         await DropAsync(server, seeded.ConnectionString);
                         continue;
                     }
@@ -279,6 +282,12 @@ public sealed class ClickHouseSmallServerTests
 
                         var reference = expected.GetValueOrDefault(shape.Name);
                         var cells = new List<string> { Cell(settings[0].Results, limit, reference) };
+                        if (!Passes(settings[0].Results, limit, reference))
+                        {
+                            // Reported (council r3): the cells a divisor turns off are these runs.
+                            withoutBatchesFailed.Add($"{version}, {size / GiB} GiB, {shape.Name}");
+                        }
+
                         foreach (var divisor in divisors)
                         {
                             var threshold = Math.Min(2 * SpillBytes, limit / divisor);
@@ -291,7 +300,7 @@ public sealed class ClickHouseSmallServerTests
                             var results = settings.Single(s => s.Threshold == threshold).Results;
                             Assert.All(results.Where(r => r.Spill is not null), r => Assert.Equal(threshold, r.Spill!.Value.AggregationKeyBytes));
                             cells.Add(Cell(results, limit, reference, threshold));
-                            if (reference is null && results.All(r => r.Failure is null && r.Spill!.Value.MemoryBytes <= limit * PeakShare))
+                            if (reference is null && Measured(results) is [_, ..] measured && measured.All(r => r.Failure is null && r.Spill!.Value.MemoryBytes <= limit * PeakShare))
                             {
                                 // Every run finished, but none without batches did, here or at another size: nothing to hold
                                 // the results to. A run that failed fails the cell all the same.
@@ -308,7 +317,15 @@ public sealed class ClickHouseSmallServerTests
 
                     if (size == 2 * GiB && data == "10M spans" && await server.AliveAsync())
                     {
-                        await ConcurrentSearchesAsync(server, seeded, divisors, report);
+                        try
+                        {
+                            await ConcurrentSearchesAsync(server, seeded, divisors, report);
+                        }
+                        catch (Exception e) when (!Ct.IsCancellationRequested)
+                        {
+                            // Reported, not gating, so no end to the matrix (council r3).
+                            Report($"{Environment.NewLine}Two 10M-span searches at once: stopped, {Failure(e)}{Environment.NewLine}");
+                        }
                     }
 
                     await DropAsync(server, seeded.ConnectionString);
@@ -318,6 +335,8 @@ public sealed class ClickHouseSmallServerTests
 
         File.AppendAllText(report, $"{Environment.NewLine}Cells that failed: {(failed.Count == 0 ? "none" : string.Join("; ", failed))}{Environment.NewLine}");
         File.AppendAllText(report, $"{Environment.NewLine}Cells without a result to compare: {(inconclusive.Count == 0 ? "none" : string.Join("; ", inconclusive))}{Environment.NewLine}");
+        File.AppendAllText(report, $"{Environment.NewLine}Not measured (the server stopped, a seeding failed, or no limit read): {(unmeasured.Count == 0 ? "none" : string.Join("; ", unmeasured))}{Environment.NewLine}");
+        File.AppendAllText(report, $"{Environment.NewLine}Failed without batches (what the cells a divisor turns off run): {(withoutBatchesFailed.Count == 0 ? "none" : string.Join("; ", withoutBatchesFailed))}{Environment.NewLine}");
         ClickHouseQueryLog.Note("ClickHouse small servers (#357), cells that failed", failed.Count == 0 ? "none" : string.Join("; ", failed));
     }
 
@@ -360,25 +379,50 @@ public sealed class ClickHouseSmallServerTests
     /// <summary>A seeded database: the store on it, and how to connect to it.</summary>
     private sealed record Seeded(ClickHouseEventStore Store, string ConnectionString);
 
-    /// <summary>A run: its result (as JSON) and query_log row, or why it failed.</summary>
-    private sealed record Run(string? Result, ClickHouseQueryLog.Spill? Spill, string? Failure);
+    /// <summary>
+    /// A run: its result (as JSON) and query_log row, or why the server failed it; or why it wasn't measured (the
+    /// harness's own steps failing: settling, or a query_log row that didn't come), which counts for no setting.
+    /// </summary>
+    private sealed record Run(string? Result, ClickHouseQueryLog.Spill? Spill, string? Failure, string? Unmeasured = null);
 
     private static async Task<Run> RunAsync(string connectionString, ClickHouseEventStore store, Shape shape)
     {
+        // Only the shape's own read fails a run (council r3): a busy host can make the harness's steps around it fail.
         using var client = new ClickHouseClient(ClickHouseConnections.Settings(connectionString));
+        long since;
         try
         {
             await SettleAsync(client);
-            var since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
-            var result = JsonSerializer.Serialize(await shape.Read(store));
-            var spills = await ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: 1, Ct, dispose: false);
-            return new(result, Assert.Single(spills), null);
+            since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
+        }
+        catch (Exception e) when (!Ct.IsCancellationRequested)
+        {
+            return new(null, null, null, $"settling: {Failure(e)}");
+        }
+
+        string result;
+        try
+        {
+            result = JsonSerializer.Serialize(await shape.Read(store));
         }
         catch (Exception e) when (!Ct.IsCancellationRequested)
         {
             return new(null, null, Failure(e));
         }
+
+        try
+        {
+            var spills = await ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: 1, Ct, dispose: false);
+            return new(result, Assert.Single(spills), null);
+        }
+        catch (Exception e) when (!Ct.IsCancellationRequested)
+        {
+            return new(result, null, null, $"query_log: {Failure(e)}");
+        }
     }
+
+    // The runs a setting's cell counts: those measured.
+    private static List<Run> Measured(IEnumerable<Run> runs) => [.. runs.Where(r => r.Unmeasured is null)];
 
     // Each run starts from a server at rest: jemalloc keeps the pages a query freed, and ClickHouse sets its total memory
     // to the process's resident memory every second, so back to back, a run would pay for the one before it (in the first
@@ -426,7 +470,8 @@ public sealed class ClickHouseSmallServerTests
     }
 
     private static bool Passes(IReadOnlyList<Run> runs, long limit, string? expected) =>
-        expected is not null && runs.All(r => r.Failure is null && r.Result == expected && r.Spill!.Value.MemoryBytes <= limit * PeakShare);
+        expected is not null && Measured(runs) is [_, ..] measured
+        && measured.All(r => r.Failure is null && r.Result == expected && r.Spill!.Value.MemoryBytes <= limit * PeakShare);
 
     // A cell: how many runs finished, and their peaks (as a share of the server's limit) and durations; a pass needs a
     // result without batches to hold it to.
@@ -434,7 +479,8 @@ public sealed class ClickHouseSmallServerTests
     {
         var finished = runs.Where(r => r.Spill is not null).Select(r => r.Spill!.Value).ToList();
         var text = new StringBuilder();
-        text.Append(CultureInfo.InvariantCulture, $"{(Passes(runs, limit, expected) ? "**pass**" : "fail")} {runs.Count(r => r.Failure is null)}/{runs.Count}");
+        var measured = Measured(runs);
+        text.Append(CultureInfo.InvariantCulture, $"{(Passes(runs, limit, expected) ? "**pass**" : "fail")} {measured.Count(r => r.Failure is null)}/{measured.Count}");
         if (finished.Count > 0)
         {
             var (low, high) = (finished.Min(s => s.MemoryBytes), finished.Max(s => s.MemoryBytes));
@@ -455,6 +501,11 @@ public sealed class ClickHouseSmallServerTests
         if (runs.Select(r => r.Failure).OfType<string>().Distinct().ToList() is [_, ..] failures)
         {
             text.Append(CultureInfo.InvariantCulture, $", failed: {string.Join(", ", failures)}");
+        }
+
+        if (runs.Select(r => r.Unmeasured).OfType<string>().ToList() is [_, ..] unmeasured)
+        {
+            text.Append(CultureInfo.InvariantCulture, $", {unmeasured.Count} not measured: {string.Join(", ", unmeasured.Distinct())}");
         }
 
         if (threshold is { } bytes)
@@ -536,14 +587,20 @@ public sealed class ClickHouseSmallServerTests
                 .Build();
             await container.StartAsync(Ct);
         }
-        catch (DockerUnavailableException) when (Environment.GetEnvironmentVariable("CI") is null)
+        catch (Exception e)
         {
+            // A container that didn't start goes now, not when the reaper gets to it (council r3).
             if (container is not null)
             {
                 await container.DisposeAsync();
             }
 
-            Assert.Skip("Docker is not available.");
+            if (e is DockerUnavailableException && Environment.GetEnvironmentVariable("CI") is null)
+            {
+                Assert.Skip("Docker is not available.");
+            }
+
+            throw;
         }
 
         return new(container);

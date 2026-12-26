@@ -263,16 +263,18 @@ public sealed partial class ClickHouseEventStore
     /// <item><term>2 GiB, operations ranking and service map</term><description>failed (241) without batches (19 runs of 20) and with them (every run)</description></item>
     /// </list>
     /// <para>
-    /// So the divisor stays 4. At 2 GiB a server with 25.8 is at the edge of its memory for wide keys with or without
-    /// batches, a third no better than none (3 runs of 20 failed, against 2) and half worse (8 of 20); and the ranking and
-    /// the map fail there with every share, so by the rule no share above a quarter could be taken whatever the searches
-    /// did. Three earlier passes, each with one run without batches first, agreed (a third and half each failed runs of
-    /// a wide-key search whose run without batches passed). At 1 GiB every divisor measured leaves no room (half of
-    /// 921 MiB is under 512 MiB); there the seeding inserts themselves failed (241). 24.8 stopped answering mid-query (the
-    /// connection closed) in its 4 GiB service map, with or without batches, and in its first 2 GiB search (4,500 keys:
-    /// 1,470 MiB without batches, 80% of its limit), so most of its cells weren't measured; at 4 GiB its searches passed
-    /// at every divisor (10M spans: 2,203 to 2,355 MiB). Two 10M-span searches at once at 2 GiB on 25.8 (reported, not
-    /// gating): one or both failed (241) with no batches and with every share.
+    /// So the divisor stays 4, the rule's fallback: no share passed every cell. At 2 GiB a server with 25.8 is at the edge
+    /// of its memory for wide keys with or without batches, a third no better than none (3 runs of 20 failed, against 2)
+    /// and half worse (8 of 20). The ranking and the map fail there without batches too, so they tell the shares nothing
+    /// (council r3); on the 10M-span search, where nothing failed, a third ran two to four times as fast as no batches, so
+    /// a rule that set aside cells whose runs without batches fail might take a third for large searches at 2 GiB (a
+    /// possible follow-up). Three earlier passes, each with one run without batches first, agreed (a third and half each
+    /// failed runs of a wide-key search whose run without batches passed). At 1 GiB every divisor measured leaves no
+    /// room (half of 921 MiB is under 512 MiB); there the seeding inserts themselves failed (241). 24.8 stopped
+    /// answering mid-query (the connection closed) in its 4 GiB service map, with or without batches, and in its first
+    /// 2 GiB search (4,500 keys: 1,470 MiB without batches, 80% of its limit), so most of its cells weren't measured;
+    /// at 4 GiB its searches passed at every divisor (10M spans: 2,203 to 2,355 MiB). Two 10M-span searches at once at
+    /// 2 GiB on 25.8 (reported, not gating): one or both failed (241) with no batches and with every share.
     /// </para>
     /// </summary>
     internal long BatchRoom => Lowest(QueryMemoryLimit / 2, ServerRoomDivisor > 0 ? ServerMemoryLimit / ServerRoomDivisor : 0);
@@ -304,9 +306,12 @@ public sealed partial class ClickHouseEventStore
     /// the room is above it (batches until the room, council r2); else 0, as with no cap known.
     /// </summary>
     public long BatchesOnAtOrBelow =>
-        BatchRoom / 2 >= ClickHouseOptions.MinSpillBytes ? BatchRoom / 2
+        BatchRoom / BatchGrowth >= ClickHouseOptions.MinSpillBytes ? BatchRoom / BatchGrowth
         : BatchRoom > ClickHouseOptions.MinSpillBytes ? ClickHouseOptions.MinSpillBytes
         : 0;
+
+    // How far batches run past their limit, as BatchesOnAtOrBelow counts it: AggregationSpillGrowth (2), at least 2.
+    private long BatchGrowth => Math.Max(2, AggregationSpillGrowth);
 
     /// <summary>
     /// Whether the user's cap (half of <see cref="QueryMemoryLimit"/>) sets <see cref="BatchRoom"/> rather than the
@@ -392,9 +397,10 @@ public sealed partial class ClickHouseEventStore
     /// memory limit (<see cref="ServerMemoryLimit"/>; unknown to a user that may not read it, or if it fails or doesn't
     /// come within the deadline, the user's settings standing), then its cgroup's memory (<see cref="CGroupMemory"/>, a
     /// third read, of <see cref="CGroupMemoryMetric"/>: nine tenths of it caps the server's limit; unknown, leaving the
-    /// limit as read, on the same terms, and where the deadline is already spent). A server that won't show
+    /// limit as read, on the same terms, and where the deadline is already spent; read even where the user's settings
+    /// weren't). A server that won't show
     /// its settings, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what can't be read gets the
-    /// shapes that give the same results everywhere, with no cap known; a cancelled open is cancelled. Called when the
+    /// shapes that give the same results everywhere, with no cap known but its cgroup's; a cancelled open is cancelled. Called when the
     /// store opens; internal for tests.
     /// </summary>
     internal async Task ReadServerSpillingAsync(CancellationToken cancellationToken)
@@ -463,7 +469,23 @@ public sealed partial class ClickHouseEventStore
                 // that stalls past what is left of the deadline (behind a load balancer, another server): what the user's
                 // settings said stands, with the server's limit unknown.
             }
+        }
+        catch (Exception e)
+        {
+            // Such as a server that requires a grant to read system tables, a stalled answer (a store opening during
+            // ingest, for a migration's dual writes, mustn't wait on it) or a body that can't be decoded: what runs
+            // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
+            cancellationToken.ThrowIfCancellationRequested();
+            on.Clear();
+            (memory, serverMemory, executionTime, threads) = (0, 0, null, 0);
+            unread = deadline.IsCancellationRequested
+                ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
+                : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
+        }
 
+        // The cgroup's memory, on its own (council r3): whatever the settings' reads came to, while the deadline lasts.
+        if (!deadline.IsCancellationRequested)
+        {
             try
             {
                 var metric = new ClickHouseParameterCollection();
@@ -479,25 +501,16 @@ public sealed partial class ClickHouseEventStore
                 // Only an answer read to its end: one that stalls after its row is no answer (council r2).
                 cgroupMemory = read;
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception)
             {
-                // As for the server's settings: a user that may not read the server's metrics, or an answer that stalls.
-                // The server's limit stands as read.
+                // As for the server's settings: a user that may not read the server's metrics, an answer that stalls, or
+                // one that can't be decoded. The server's limit stands as read; a cancelled open is cancelled (a body
+                // read it cut short fails as I/O).
+                cancellationToken.ThrowIfCancellationRequested();
             }
         }
-        catch (Exception e)
-        {
-            // Such as a server that requires a grant to read system tables, a stalled answer (a store opening during
-            // ingest, for a migration's dual writes, mustn't wait on it) or a body that can't be decoded: what runs
-            // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
-            cancellationToken.ThrowIfCancellationRequested();
-            on.Clear();
-            (memory, serverMemory, cgroupMemory, executionTime, threads) = (0, 0, 0, null, 0);
-            unread = deadline.IsCancellationRequested
-                ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
-                : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
-        }
 
+        cancellationToken.ThrowIfCancellationRequested();
         LimitByInOrder = on.Contains(LimitByInOrderSetting);
         SpillAggregationsByKeys = !on.Contains(AggregationMemoryTrackerSetting);
         (QueryMemoryLimit, ServerMemoryLimit, CGroupMemory, ServerThreads) = (memory, ServerLimit(serverMemory, cgroupMemory), cgroupMemory, threads);

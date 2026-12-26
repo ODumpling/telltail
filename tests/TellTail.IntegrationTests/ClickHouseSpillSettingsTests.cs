@@ -843,6 +843,7 @@ public sealed class ClickHouseSpillSettingsTests
         store.ServerMemoryLimit = 1_932_735_283L;
         Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsWithoutBatches);
         Assert.Equal(1_932_735_283L / 8, store.BatchesOnAtOrBelow);
+        NamedValueTurnsBatchesOn(store);
         Assert.False(store.BatchRoomIsTheUsersCap);
         // A server with 1 GiB: neither.
         store.ServerMemoryLimit = 966_367_641L;
@@ -856,6 +857,7 @@ public sealed class ClickHouseSpillSettingsTests
         store.QueryMemoryLimit = 600L << 20;
         Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsWithoutBatches);
         Assert.Equal(150L << 20, store.BatchesOnAtOrBelow);
+        NamedValueTurnsBatchesOn(store);
         Assert.True(store.BatchRoomIsTheUsersCap);
         // A cap whose room holds twice the least limit TellTail takes (1 MiB): that.
         store.QueryMemoryLimit = 4L << 20;
@@ -865,6 +867,7 @@ public sealed class ClickHouseSpillSettingsTests
         // the room (1.5 MiB here).
         store.QueryMemoryLimit = 3L << 20;
         Assert.Equal(ClickHouseOptions.MinSpillBytes, store.BatchesOnAtOrBelow);
+        NamedValueTurnsBatchesOn(store);
         Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes), nameof(ClickHouseOptions.ServicePerformanceSpillBytes)], store.SpillLimitsWithoutBatches);
         store.TraceSpillBytes = ClickHouseOptions.MinSpillBytes;
         Assert.Equal([nameof(ClickHouseOptions.ServicePerformanceSpillBytes)], store.SpillLimitsWithoutBatches);
@@ -877,6 +880,15 @@ public sealed class ClickHouseSpillSettingsTests
         // From 26.9 the server spills aggregations by their own size: no batches to turn off.
         store.SpillAggregationsByKeys = false;
         Assert.Empty(store.SpillLimitsWithoutBatches);
+    }
+
+    // The value the warning names turns the batches on: a limit set to it sends them (council r3).
+    private static void NamedValueTurnsBatchesOn(ClickHouseEventStore store)
+    {
+        var limit = store.TraceSpillBytes;
+        store.TraceSpillBytes = store.BatchesOnAtOrBelow;
+        Assert.DoesNotContain(nameof(ClickHouseOptions.TraceSpillBytes), store.SpillLimitsWithoutBatches);
+        store.TraceSpillBytes = limit;
     }
 
     [Fact]
@@ -912,6 +924,23 @@ public sealed class ClickHouseSpillSettingsTests
         await store.ReadServerSpillingAsync(Ct);
 
         Assert.Equal((false, true, 0L, 0L, 0), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit, store.ServerThreads));
+        Assert.Contains("ACCESS_DENIED", store.ServerSpillingUnread, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_server_that_wont_show_its_settings_still_caps_its_limit_at_its_cgroup_s_memory()
+    {
+        // The cgroup's memory is read on its own (council r3 of #357): a user that may read neither the user's settings
+        // nor the server's still gets nine tenths of its container's memory as the server's limit.
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.asynchronous_metrics", StringComparison.Ordinal)
+            ? (MetricRows("2147483648"), null)
+            : (null, (497, "user: Not enough privileges. To execute this query, it's necessary to have the grant SELECT(name, value) ON system.settings. (ACCESS_DENIED)"));
+        using var store = server.Connect(new ManualTime());
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((false, true, 0L, 1_932_735_283L, 2_147_483_648L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit, store.CGroupMemory));
         Assert.Contains("ACCESS_DENIED", store.ServerSpillingUnread, StringComparison.Ordinal);
     }
 
