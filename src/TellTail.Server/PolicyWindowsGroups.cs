@@ -29,7 +29,12 @@ internal sealed class PolicyWindowsGroups(WindowsGroupSids sids, IWindowsGroupLo
         }
         catch (WindowsGroupLookupException e)
         {
-            logger.LogWarning(e, "Couldn't look up the SID of Windows group {Group} for an access policy", name);
+            if (e.InnerException is TimeoutException)
+            {
+                // A failure the lookup itself logged; a timeout, only this save knows of.
+                logger.LogWarning(e, "Couldn't look up the SID of Windows group {Group} for an access policy", name);
+            }
+
             return WindowsGroupName.Failed($"couldn't look up its SID ({failures.Of(e.InnerException ?? e)}): try again, or list the group's SID.");
         }
 

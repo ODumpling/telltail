@@ -37,6 +37,8 @@ public sealed partial class AccessControlTests
     [InlineData("s-1-5-21-1-2-3-1107", "S-1-5-21-1-2-3-1107", true)]
     [InlineData("S-1-5-21-1-2-3-1107", "S-1-5-21-1-2-3-11070", false)]
     [InlineData(" contractors ", "contractors", false)]
+    [InlineData(@"CORP\Contractors", @"corp\contractors", true)]
+    [InlineData(@"CORP\Contractors", @"CORP\Contractors2", false)]
     public void A_listed_group_names_a_stored_one_by_value_dn_group_name_or_sid(string listed, string stored, bool matches)
     {
         Assert.Equal(matches, PolicyGroups.Matches(listed, stored));
@@ -53,7 +55,9 @@ public sealed partial class AccessControlTests
         // A Windows sign-in records the SID; an identity provider sending domain-qualified names, the name.
         Assert.True(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [Sid.ToLowerInvariant()]).IsRestricted);
         Assert.True(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [@"CORP\Contractors"]).IsRestricted);
-        Assert.False(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [@"corp\contractors", "S-1-5-21-1-2-3-1108"]).IsRestricted);
+        // Ignoring case, as Windows names are: a name typed in other case than the identity provider sends still matches.
+        Assert.True(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [@"corp\contractors"]).IsRestricted);
+        Assert.False(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [@"CORP\Contractors2", @"OTHER\Contractors", "S-1-5-21-1-2-3-1108"]).IsRestricted);
 
         // Of more groups than are kept, both are kept first.
         var sent = Enumerable.Range(0, TellTailUser.MaxGroups).Select(i => $"g{i}").Append(@"CORP\Contractors").Append(Sid).ToList();

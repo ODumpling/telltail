@@ -17,7 +17,8 @@ public static partial class PolicyGroups
     /// <summary>
     /// Whether the group <paramref name="listed"/> (a policy's, or a provider's role mapping's) names the stored group
     /// <paramref name="stored"/>: the same value (ordinal); for a stored DN, the same DN or its first RDN's value (case,
-    /// escaping and spaces ignored, as LDAP role mapping compares them); or the same SID, ignoring case.
+    /// escaping and spaces ignored, as LDAP role mapping compares them); the same SID, or the same <c>DOMAIN\Group</c>
+    /// name (an identity provider's domain-qualified name, #403), ignoring case as Windows does.
     /// </summary>
     public static bool Matches(string listed, string stored)
     {
@@ -36,6 +37,7 @@ public static partial class PolicyGroups
         private readonly HashSet<string> _sids = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _dns = new(StringComparer.Ordinal);
         private readonly HashSet<string> _names = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _windowsNames = new(StringComparer.OrdinalIgnoreCase);
 
         public Stored(IEnumerable<string> groups)
         {
@@ -54,6 +56,10 @@ public static partial class PolicyGroups
                     {
                         _names.Add(name);
                     }
+                }
+                else if (IsWindowsGroupName(group))
+                {
+                    _windowsNames.Add(group.Trim());
                 }
             }
         }
@@ -77,6 +83,7 @@ public static partial class PolicyGroups
 
             return IsSid(trimmed) ? _sids.Contains(trimmed)
                 : DistinguishedNames.IsDn(trimmed) ? _dns.Contains(DistinguishedNames.NormalizeDn(trimmed))
+                : IsWindowsGroupName(trimmed) ? _windowsNames.Contains(trimmed)
                 : _names.Contains(trimmed);
         }
 
@@ -94,6 +101,7 @@ public static partial class PolicyGroups
         private readonly HashSet<string> _sids = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _dns = new(StringComparer.Ordinal);
         private readonly HashSet<string> _names = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _windowsNames = new(StringComparer.OrdinalIgnoreCase);
 
         public Listed(IEnumerable<string> listed)
         {
@@ -115,6 +123,10 @@ public static partial class PolicyGroups
                 {
                     _dns.Add(DistinguishedNames.NormalizeDn(trimmed));
                 }
+                else if (IsWindowsGroupName(trimmed))
+                {
+                    _windowsNames.Add(trimmed);
+                }
                 else
                 {
                     _names.Add(trimmed);
@@ -133,6 +145,11 @@ public static partial class PolicyGroups
             if (IsSid(stored))
             {
                 return _sids.Contains(stored.Trim());
+            }
+
+            if (IsWindowsGroupName(stored))
+            {
+                return _windowsNames.Contains(stored.Trim());
             }
 
             return DistinguishedNames.IsDn(stored)

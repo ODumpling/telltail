@@ -567,6 +567,18 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_timeout_set_far_longer_than_a_timer_waits_still_looks_policy_names_up()
+    {
+        var server = Server(("AutoProvision", "true"), ("GroupLookupTimeout", "3650.00:00:00"));
+        var admin = server.CreateAuthenticatedClient();
+        _groupLookup.Sids[@"CORP\Contractors"] = EditorsGroup;
+
+        var response = await admin.PostAsJsonAsync("/api/access-policies", new { name = "Contractors", groups = new[] { @"CORP\Contractors" } }, Ct);
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
+    [Fact]
     public async Task A_windows_name_a_sign_in_is_never_matched_by_is_refused_on_save()
     {
         var server = Server(("AutoProvision", "true"));

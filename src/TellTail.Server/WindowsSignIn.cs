@@ -307,7 +307,8 @@ internal sealed class WindowsGroupLookup : IWindowsGroupLookup
 /// fails sign-ins for <see cref="FailureBackoff"/> without asking again, so a domain controller that doesn't answer isn't
 /// asked once per sign-in, nor holds a thread per sign-in.
 /// </summary>
-internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider time, IOptions<WindowsSignInOptions> options)
+internal sealed class WindowsGroupSids(
+    IWindowsGroupLookup lookup, TimeProvider time, IOptions<WindowsSignInOptions> options, ILogger<WindowsGroupSids>? logger = null)
 {
     public static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(10);
 
@@ -374,11 +375,11 @@ internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider 
             DateTimeOffset started;
             try
             {
-                started = await running.Started.Task.WaitAsync(timeout * (Data.Access.AccessPolicy.MaxGroups / PolicyLookups), time, cancellationToken);
+                started = await running.Started.Task.WaitAsync(SlotWait(timeout), time, cancellationToken);
             }
             catch (TimeoutException)
             {
-                throw new TimeoutException($"no lookup could start within {(timeout * (Data.Access.AccessPolicy.MaxGroups / PolicyLookups)).TotalSeconds:0.###} s: earlier ones are still waiting for an answer");
+                throw new TimeoutException($"no lookup could start within {SlotWait(timeout).TotalSeconds:0.###} s: earlier ones are still waiting for an answer");
             }
 
             var left = started + timeout - time.GetUtcNow();
@@ -386,7 +387,7 @@ internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider 
             {
                 // Joined after its time was up: only an answer already there counts.
                 return left > TimeSpan.Zero || running.Found.IsCompleted
-                    ? await running.Found.WaitAsync(left > TimeSpan.Zero ? left : Timeout.InfiniteTimeSpan, time, cancellationToken)
+                    ? await running.Found.WaitAsync(left > TimeSpan.Zero ? Bounded(left) : Timeout.InfiniteTimeSpan, time, cancellationToken)
                     : throw new TimeoutException();
             }
             catch (TimeoutException)
@@ -409,6 +410,12 @@ internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider 
             state.Started.TrySetResult(time.GetUtcNow());
             return await Task.Run(() => lookup.FindAccount(name));
         }
+        catch (Exception e)
+        {
+            // Also when every save waiting for it gave up: what went wrong is in the log all the same.
+            logger?.LogWarning(e, "Couldn't look up the SID of Windows group {Group} for an access policy", name);
+            throw;
+        }
         finally
         {
             _policySlots.Release();
@@ -421,6 +428,16 @@ internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider 
             }
         }
     }
+
+    /// <summary>
+    /// How long a policy lookup may wait for a slot: as long as the most names a policy lists take, <see cref="PolicyLookups"/>
+    /// at a time (<see cref="Bounded"/>).
+    /// </summary>
+    private static TimeSpan SlotWait(TimeSpan timeout) =>
+        Bounded(TimeSpan.FromTicks((long)Math.Min(TimeSpan.MaxValue.Ticks, (double)timeout.Ticks * (Data.Access.AccessPolicy.MaxGroups / PolicyLookups))));
+
+    /// <summary>At most a day: a timeout set far longer (to turn it off, say) would be longer than a timer can wait.</summary>
+    private static TimeSpan Bounded(TimeSpan wait) => wait < TimeSpan.FromDays(1) ? wait : TimeSpan.FromDays(1);
 
     /// <summary>One name's policy lookup: when it got a slot, and what it found (done once its thread returned).</summary>
     private sealed class PolicyLookup
