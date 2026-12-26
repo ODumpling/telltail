@@ -388,24 +388,44 @@ public sealed class ClickHouseSmallServerTests
         var (store, connectionString) = seeded;
         using var other = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connectionString }, Ct);
         other.TraceSearchWindows = false;
+        if (other.ServerSpilling != store.ServerSpilling)
+        {
+            // The second store read something else at its open (a read past its deadline on a busy server, say), so the
+            // two wouldn't send the same settings (council r8): not measured.
+            File.AppendAllText(report, $"{Environment.NewLine}Two 10M-span searches at once: not measured, the second store read {other.ServerSpilling}, the first {store.ServerSpilling}{Environment.NewLine}");
+            return;
+        }
+
         var limit = store.ServerMemoryLimit;
         foreach (var divisor in divisors.Prepend(Math.Max(1, limit)))
         {
             (store.ServerRoomDivisor, other.ServerRoomDivisor) = (divisor, divisor);
             using var client = new ClickHouseClient(ClickHouseConnections.Settings(connectionString));
             var setting = divisor == limit ? "no batches" : Math.Min(2 * SpillBytes, limit / divisor) <= SpillBytes ? string.Create(CultureInfo.InvariantCulture, $"÷{divisor} (off: no batches)") : string.Create(CultureInfo.InvariantCulture, $"÷{divisor}");
-            if (!await SettleAsync(client))
+            string line;
+            try
             {
-                // Not from a server at rest (council r6): not measured, like a matrix run.
-                File.AppendAllText(report, $"{Environment.NewLine}Two 10M-span searches at once, {setting}: not measured, the server's memory still moving after 20 s{Environment.NewLine}");
+                if (!await SettleAsync(client))
+                {
+                    // Not from a server at rest (council r6): not measured, like a matrix run.
+                    File.AppendAllText(report, $"{Environment.NewLine}Two 10M-span searches at once, {setting}: not measured, the server's memory still moving after 20 s{Environment.NewLine}");
+                    continue;
+                }
+
+                var since = await WithinAsync(TimeSpan.FromSeconds(30), t => ClickHouseQueryLog.NowAsync(client, t, dispose: false));
+                var outcomes = await Task.WhenAll(Outcome(store), Outcome(other));
+                var spills = await WithinAsync(TimeSpan.FromSeconds(90), t => ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: outcomes.Count(o => o is null), t, dispose: false));
+                line = string.Create(CultureInfo.InvariantCulture,
+                    $"Two 10M-span searches at once, {setting}: {string.Join(", ", outcomes.Select(o => o ?? "finished"))}; peaks {string.Join(" and ", spills.Select(s => $"{s.MemoryBytes / MiB} MiB in {s.DurationMs} ms"))}");
+            }
+            catch (Exception e) when (!Ct.IsCancellationRequested)
+            {
+                // A harness step that failed (settling, query_log) leaves this setting unmeasured and the next ones to run
+                // (council r8), as in a matrix run.
+                File.AppendAllText(report, $"{Environment.NewLine}Two 10M-span searches at once, {setting}: not measured, {Failure(e)}{Environment.NewLine}");
                 continue;
             }
 
-            var since = await WithinAsync(TimeSpan.FromSeconds(30), t => ClickHouseQueryLog.NowAsync(client, t, dispose: false));
-            var outcomes = await Task.WhenAll(Outcome(store), Outcome(other));
-            var spills = await WithinAsync(TimeSpan.FromSeconds(90), t => ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: outcomes.Count(o => o is null), t, dispose: false));
-            var line = string.Create(CultureInfo.InvariantCulture,
-                $"Two 10M-span searches at once, {setting}: {string.Join(", ", outcomes.Select(o => o ?? "finished"))}; peaks {string.Join(" and ", spills.Select(s => $"{s.MemoryBytes / MiB} MiB in {s.DurationMs} ms"))}");
             File.AppendAllText(report, $"{Environment.NewLine}{line}{Environment.NewLine}");
             ClickHouseQueryLog.Note($"ClickHouse {await server.VersionAsync()} with 2 GiB (#357)", line);
         }
@@ -687,13 +707,17 @@ public sealed class ClickHouseSmallServerTests
         }
     }
 
-    // A seeded database dropped, where the server still answers.
+    // A seeded database dropped, or a TimeoutException where the server doesn't answer.
     private static async Task DropAsync(ClickHouseServer server, string connectionString)
     {
-        if (await server.AliveAsync())
+        if (!await server.AliveAsync())
         {
-            await server.ExecuteAsync($"DROP DATABASE IF EXISTS {new ClickHouseClientSettings(connectionString).Database} SYNC");
+            // Not dropped is not dropped (council r8): a server slow rather than gone may answer by the next data set,
+            // which would then be measured beside this one.
+            throw new TimeoutException("the server didn't answer within 10 s, so the database wasn't dropped");
         }
+
+        await server.ExecuteAsync($"DROP DATABASE IF EXISTS {new ClickHouseClientSettings(connectionString).Database} SYNC");
     }
 
     // ClickHouse in a container with memory bytes, and 4 CPUs for the matrix (the gating tests ask for none, so that a
