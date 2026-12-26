@@ -436,21 +436,44 @@ internal sealed class WindowsGroupSids(
     /// </summary>
     private async Task<WindowsAccountSid?> RunForPolicyAsync(string name, PolicyLookup state)
     {
+        bool slot;
         try
         {
+            // A slot can still come after the cancel, released before the cancelled wait's continuation ran.
             await _policySlots.WaitAsync(state.GiveUp.Token);
+            slot = true;
         }
         catch (OperationCanceledException)
         {
-            // Runs on the thread pool after the cancel, not inside Leave's lock (a save meanwhile replaces this lookup, and
-            // Forget then leaves that one be). Disposed under the lock, as Leave cancels only under it and while Started is
-            // pending: never cancelled once disposed. Its waiters see the timeout through Started; Found is read only once
-            // that succeeded.
-            lock (_lock)
+            slot = false;
+        }
+
+        // Runs on the thread pool after a cancel, not inside Leave's lock (a save meanwhile replaces this lookup, and Forget
+        // then leaves that one be). Disposed under the lock, as Leave cancels only under it and while Started is pending:
+        // never cancelled once disposed. A lookup given up never starts, slot or not: its waiters see the timeout through
+        // Started, and Found is read only once that succeeded.
+        bool givenUp;
+        lock (_lock)
+        {
+            givenUp = !slot || state.GiveUp.IsCancellationRequested;
+            if (givenUp)
             {
                 Forget(name, state);
-                state.GiveUp.Dispose();
                 state.Started.TrySetException(new TimeoutException());
+            }
+            else
+            {
+                state.Started.TrySetResult(time.GetUtcNow());
+            }
+
+            state.GiveUp.Dispose();
+        }
+
+        if (givenUp)
+        {
+            if (slot)
+            {
+                _policySlots.Release();
             }
 
             return null;
@@ -458,12 +481,6 @@ internal sealed class WindowsGroupSids(
 
         try
         {
-            lock (_lock)
-            {
-                state.Started.TrySetResult(time.GetUtcNow());
-                state.GiveUp.Dispose();
-            }
-
             return await Task.Run(() => lookup.FindAccount(name));
         }
         catch (Exception e)
