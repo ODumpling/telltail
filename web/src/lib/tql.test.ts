@@ -382,6 +382,30 @@ describe('tqlCompletions in piped queries', () => {
     expect(piped('| stats count(*) as n by @Service | sort n desc | limit 3 | stats count(*) | ‸')).toEqual(stages)
   })
 
+  it('offers a later stats time() at whole numbers of the buckets before it (#410)', () => {
+    const timeKeys = (query: string) => piped(query).filter((label) => label.startsWith('time('))
+    // The column of the time(1h) before is among the fields (offered once); then 1d, a whole number of 1h.
+    expect(timeKeys('| stats count(*) as n by @Service, time(1h) | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    // Named with as: the width before as a function, then the next round width that is a whole number of it.
+    expect(timeKeys('| stats count(*) as n by time(5m) as t | stats sum(n) by ‸')).toEqual(['time(5m)', 'time(1h)'])
+    expect(timeKeys('| stats count(*) by time(90m) as t | stats count(*) by ‸')).toEqual(['time(90m)', 'time(1d)'])
+    expect(timeKeys('| stats count(*) by time(11m) as t | stats count(*) by ‸')).toEqual(['time(11m)'])
+    expect(timeKeys('| stats count(*) by time(1d) as t | stats count(*) by ‸')).toEqual(['time(1d)', 'time(7d)'])
+    // Written in a smaller unit: offered as the server writes it.
+    expect(timeKeys('| stats count(*) by time(120s) as t | stats count(*) by ‸')).toEqual(['time(2m)', 'time(1h)'])
+    // No time key before: no time() at all.
+    expect(timeKeys('| stats count(*) as n by @Service | stats count(*) by ‸')).toEqual([])
+    expect(timeKeys('| stats count(*) as n | where n > 1 | stats count(*) by ‸')).toEqual([])
+    // The stats before keeps the time column of the one before it, with its width; a later time(1d) is the width after.
+    expect(timeKeys('| stats count(*) as n by time(1h) as t, @Service | stats sum(n) as m by t | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | stats sum(n) as m by time(1d) | stats count(*) by ‸')).toEqual(['time(1d)', 'time(7d)'])
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | stats sum(n) as m by @Service | stats count(*) by ‸')).toEqual([])
+    // Stages between stats don't change it; the first stats still offers time(5m).
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | where n > 1 | eval k = n * 2 | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    expect(timeKeys('| where Elapsed > 1 | stats count(*) by ‸')).toEqual(['time(5m)'])
+    expect(timeKeys('select count(*) group by ‸')).toEqual(['time(5m)'])
+  })
+
   it('offers the fields earlier stages give, alongside properties', () => {
     const fields = piped("| parse @Message 'user=(\\w+) took (\\d+)' as user, ms | eval kb = Elapsed / 1024 | where ‸")
     expect(fields).toEqual(expect.arrayContaining(['user', 'ms', 'kb', '@Level', 'Elapsed', 'not']))

@@ -579,7 +579,11 @@ export function tqlCompletions(
         .map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
       ...(values ? [{ label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' }] : []),
       ...(atAggregate ? aggregates.filter((label) => !havingOnly || (label !== 'first(' && label !== 'last(')).map((label) => ({ label, type: 'function' })) : []),
-      ...((select || stage === 'stats') && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),
+      // time(w) after by: of @Timestamp in a select or a first stats; of the time column of the stats before in a later one,
+      // w a whole number of its buckets (the column itself, when named time(w), is among the fields already).
+      ...(prev?.text.toLowerCase() === 'by' ? (select ? ['time(5m)'] : stage === 'stats' ? piped!.buckets : []) : [])
+        .filter((label) => !piped?.fields.some((field) => field.label === label))
+        .map((label) => ({ label, type: 'function' })),
     ]
     return { from, to, options }
   }
@@ -607,8 +611,11 @@ function leftOperand(tokens: Token[]): Token[] {
   return tokens.slice(i + 1, -1)
 }
 
-/** A piped query's stage at the cursor (undefined right after |), its tokens after its keyword, and what it can name. */
-type PipelineAt = { stage: string | undefined; tokens: Token[]; fields: Completion[]; columnsOnly: boolean }
+/**
+ * A piped query's stage at the cursor (undefined right after |), its tokens after its keyword, what it can name, and the
+ * time(...) keys a stats there can take.
+ */
+type PipelineAt = { stage: string | undefined; tokens: Token[]; fields: Completion[]; columnsOnly: boolean; buckets: string[] }
 
 /** The stage of a piped query `tokens` (before the cursor) end in; undefined for a query without |. */
 function pipelineAt(tokens: Token[]): PipelineAt | undefined {
@@ -616,19 +623,22 @@ function pipelineAt(tokens: Token[]): PipelineAt | undefined {
   const last = pipes.at(-1)
   if (last === undefined) return undefined
   const keyword = tokens[last + 1]
-  if (!keyword) return { stage: undefined, tokens: [], fields: [], columnsOnly: false }
+  if (!keyword) return { stage: undefined, tokens: [], fields: [], columnsOnly: false, buckets: [] }
   // The fields the stages before give (an eval's earlier ones too); a stats stage's rows have only its columns.
   const fields = new Map<string, string>()
   let columnsOnly = false
+  // The time key of the last stats before, if any (null: that stats has none).
+  let time: StatsTime | null | undefined
   pipes.forEach((pipe, k) => {
     const name = stageName(tokens[pipe + 1])
     const current = k === pipes.length - 1
     if (current && name !== 'eval') return
+    const stage = tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length)
     if (name === 'stats') {
       fields.clear()
       columnsOnly = true
+      time = statsTime(stage, time ?? undefined) ?? null
     }
-    const stage = tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length)
     let given = stageFields(name, stage)
     // In the eval being written, the field being defined isn't in scope in its own definition (an earlier one of its name is).
     const [defined, equals] = current ? (stageParts(name, stage).at(-1)?.tokens ?? []) : []
@@ -640,7 +650,55 @@ function pipelineAt(tokens: Token[]): PipelineAt | undefined {
     tokens: tokens.slice(last + 2),
     fields: [...fields].map(([label, detail]) => ({ label, type: 'variable', detail })),
     columnsOnly,
+    // A first stats buckets @Timestamp at any width; a later one the time column of the stats before, at a whole number
+    // of its buckets (that width, and the next of 1s, 1m, 1h, 1d or 7d that is one), and needs one (#410).
+    buckets: time === undefined ? ['time(5m)'] : time ? laterBuckets(time.width).map((w) => `time(${formatWidth(w)})`) : [],
   }
+}
+
+/** A stats stage's time key: its buckets' width in seconds, and its column's name. */
+type StatsTime = { width: number; column: string }
+
+/**
+ * The time key of a stats stage, from its tokens after its keyword, as the server's parser finds it: a time(w) key, or (in a
+ * later stats) a key that is the time column of the stats `before`, whose buckets it keeps.
+ */
+function statsTime(tokens: Token[], before: StatsTime | undefined): StatsTime | undefined {
+  for (const { tokens: written, name, keys } of stageParts('stats', tokens)) {
+    if (!keys) continue
+    const part = unwrapped(written)
+    const bucket = bucketWidth(part)
+    const kept = !!before && part.length === 1 && part[0].type === 'name' && pathKeys(part[0].text).join('.') === before.column
+    const width = bucket ?? (kept ? before.width : undefined)
+    if (width === undefined) continue
+    // Named by its as name, else by its text (a time(w) key's with its width as the server writes it).
+    const column = name ? pathKeys(name.text).join('.') : bucket !== undefined ? `time(${formatWidth(bucket)})` : before!.column
+    return { width, column }
+  }
+  return undefined
+}
+
+const units: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 }
+
+/** The width in seconds of a time(w) key's tokens (a whole number and a unit, 1s to 366d, as the server's lexer reads it). */
+function bucketWidth(part: Token[]): number | undefined {
+  const [time, open, width, close] = part
+  if (part.length !== 4 || time.type !== 'name' || time.text.toLowerCase() !== 'time' || open.text !== '(' || close.text !== ')') return undefined
+  const match = width.type === 'number' ? /^(\d+)([smhd])$/.exec(width.text) : null
+  const seconds = match ? Number(match[1]) * units[match[2]] : 0
+  return seconds >= 1 && seconds <= 366 * 86400 ? seconds : undefined
+}
+
+/** A bucket width as the server writes it: in the largest of d, h, m and s it is a whole number of. */
+function formatWidth(seconds: number): string {
+  const [unit, size] = Object.entries(units).reverse().find(([, size]) => seconds % size === 0)!
+  return `${seconds / size}${unit}`
+}
+
+/** The widths a later stats's time(w) can be offered at: the width before, then the next round one that is a whole number of it. */
+function laterBuckets(width: number): number[] {
+  const next = [1, 60, 3600, 86400, 7 * 86400].find((w) => w > width && w % width === 0)
+  return next === undefined ? [width] : [width, next]
 }
 
 /** A stage's keyword, lower case ('' for anything else: a quoted name is never one). */
