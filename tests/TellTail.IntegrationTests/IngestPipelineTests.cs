@@ -62,18 +62,18 @@ public sealed class IngestPipelineTests
         await using var server = Server(store, [], services => services.AddSingleton<ICommittedEventsListener>(listener));
         var client = server.CreateClient();
 
-        var response = PostJson(client, "acked");
-        await store.AppendStarted.Task.WaitAsync(Ct);
-        await Task.Delay(100, Ct);
-
-        Assert.False(response.IsCompleted);
-        Assert.Empty(listener.Events);
-
         // Acked while the listener holds the writer: a listener never delays the response (tests that read what one did
-        // wait for it: TellTailFactory.IngestJsonAsync).
+        // wait for it: TellTailFactory.IngestJsonAsync). Both open again whatever happens, so the server can drain.
         listener.Gate.Reset();
         try
         {
+            var response = PostJson(client, "acked");
+            await store.AppendStarted.Task.WaitAsync(Ct);
+            await Task.Delay(100, Ct);
+
+            Assert.False(response.IsCompleted);
+            Assert.Empty(listener.Events);
+
             store.Release();
             Assert.Equal(HttpStatusCode.OK, (await response.WaitAsync(TimeSpan.FromSeconds(10), Ct)).StatusCode);
             Assert.Equal(["acked"], store.Committed.Select(e => e.Message));
@@ -82,6 +82,7 @@ public sealed class IngestPipelineTests
         }
         finally
         {
+            store.Release();
             listener.Gate.Set();
         }
     }
@@ -548,7 +549,7 @@ public sealed class IngestPipelineTests
             }
 
             Notified.TrySetResult();
-            Gate.Wait(TimeSpan.FromSeconds(30));
+            Gate.Wait();
         }
     }
 }
