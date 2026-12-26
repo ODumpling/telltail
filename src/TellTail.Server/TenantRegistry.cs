@@ -443,30 +443,38 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
         if (valid)
         {
-            // With two-factor sign-in, the count goes on until the code is right too: else a known password would let
-            // anyone try codes without end, a few at a time.
-            if (!admin!.TwoFactor)
+            // With two-factor sign-in (or one to set up again with a recovery code), the count goes on until the code is
+            // right too: else a known password would let anyone try codes without end, a few at a time.
+            if (!ConsoleTwoFactor.AsksForCode(admin!))
             {
-                await ResetFailedSignInsAsync(admin.Id, cancellationToken);
+                await ResetFailedSignInsAsync(admin!.Id, cancellationToken);
             }
 
             return (SuperAdminSignIn.Succeeded, admin);
         }
 
-        await CountFailedSignInAsync(admin!.Id, cancellationToken);
+        await CountFailedSignInAsync(admin!, cancellationToken);
         return (SuperAdminSignIn.Failed, admin);
     }
 
-    /// <summary>Counts a wrong password or two-factor code of a super-admin; enough in a row lock them out for <see cref="LockoutTime"/>.</summary>
-    public async Task CountFailedSignInAsync(int id, CancellationToken cancellationToken)
+    /// <summary>
+    /// Counts a wrong password of a super-admin; enough in a row (wrong codes too) lock them out for <see cref="LockoutTime"/>.
+    /// For one who gives a code after the password, the lockout is a code lockout (<see cref="CodeLockoutTime"/>), one more
+    /// in their run: a wrong password on purpose, after wrong codes, doesn't start the run again.
+    /// </summary>
+    private async Task CountFailedSignInAsync(SuperAdmin admin, CancellationToken cancellationToken)
     {
+        var codes = ConsoleTwoFactor.AsksForCode(admin);
+        DateTimeOffset? until = time.GetUtcNow() + (codes ? CodeLockoutTime(admin.TwoFactorLockouts) : LockoutTime);
+        var run = codes ? 1 : 0;
+
         // Counted in the database: attempts at once on several nodes all count.
         await using var db = Open();
-        var rows = db.SuperAdmins.Where(a => a.Id == id);
+        var rows = db.SuperAdmins.Where(a => a.Id == admin.Id);
         await rows.ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, a => a.FailedSignIns + 1), cancellationToken);
-        DateTimeOffset? until = time.GetUtcNow() + LockoutTime;
-        await rows.Where(a => a.FailedSignIns >= MaxFailedSignIns)
-            .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, until), cancellationToken);
+        await rows.Where(a => a.FailedSignIns >= MaxFailedSignIns).ExecuteUpdateAsync(
+            s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, until).SetProperty(a => a.TwoFactorLockouts, a => a.TwoFactorLockouts + run),
+            cancellationToken);
     }
 
     /// <summary>Longest a run of two-factor lockouts (<see cref="SuperAdmin.TwoFactorLockouts"/>) grows to.</summary>

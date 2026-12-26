@@ -125,6 +125,31 @@ public sealed class ConsoleTwoFactorTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_wrong_password_after_wrong_codes_goes_on_with_the_run_of_lockouts()
+    {
+        var root = await _server.SuperAdminAsync();
+        await SetUpAsync(root);
+        var registry = _server.Services.GetRequiredService<TenantRegistry>();
+        var browser = _server.At(Tenancy.ConsoleHost);
+        for (var run = 1; run <= 3; run++)
+        {
+            for (var i = 1; i < TenantRegistry.MaxFailedSignIns; i++)
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, (await CodeAsync(browser, await ChallengeAsync(browser), "000000")).StatusCode);
+            }
+
+            // The fifth failure a wrong password: the lockout is still one of the run, and as long.
+            var wrong = await browser.PostAsJsonAsync("/api/console/session", new { userName = Tenancy.SuperAdmin, password = "not the password" }, Ct);
+            Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
+            var admin = (await registry.FindSuperAdminAsync(1, Ct))!;
+            Assert.Equal(run, admin.TwoFactorLockouts);
+            var lockout = TenantRegistry.CodeLockoutTime(run - 1);
+            Assert.InRange(admin.LockedUntil!.Value, _clock.GetUtcNow() + lockout - TimeSpan.FromSeconds(30), _clock.GetUtcNow() + lockout);
+            _clock.Advance(TenantRegistry.CodeLockoutTime(run - 1));
+        }
+    }
+
+    [Fact]
     public async Task Codes_tried_at_once_are_counted_before_they_are_checked()
     {
         await _server.SuperAdminAsync();

@@ -17,6 +17,7 @@ import {
   windowsLoginHref,
   type AuthUser,
   type ConsoleState,
+  type ConsoleChallenge,
   type ConsoleUser,
   type Credentials,
 } from '@/lib/api'
@@ -67,7 +68,7 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
   const mounted = useMounted()
   const target = redirect && isConsolePath(redirect) ? redirect : consoleHome
   // After the right password of one with two-factor sign-in: what goes back with their code.
-  const [challenge, setChallenge] = useState<string | null>(null)
+  const [challenge, setChallenge] = useState<ConsoleChallenge | null>(null)
   const [ranOut, setRanOut] = useState<string | null>(null)
   const signedIn = (user: ConsoleUser) => {
     queryClient.clear()
@@ -88,7 +89,7 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
       // The new code step starts clean: not with the error that ended the last one.
       code.reset()
       setRanOut(null)
-      setChallenge(result.challenge)
+      setChallenge(result)
     },
   })
   const code = useMutation({
@@ -107,11 +108,19 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
     const codeError =
       code.error instanceof AuthError ? code.error.message : code.error ? 'Could not reach the server.' : null
     return (
-      <AuthCard title="Two-factor sign-in" description="Enter the code your authenticator app shows for TellTail.">
+      <AuthCard
+        title="Two-factor sign-in"
+        description={
+          challenge.recoveryCodeOnly
+            ? 'Your authenticator app was reset when the console’s registry moved. Enter one of your recovery codes, then set the app up again.'
+            : 'Enter the code your authenticator app shows for TellTail.'
+        }
+      >
         <CodeForm
+          recoveryCodeOnly={challenge.recoveryCodeOnly === true}
           pending={code.isPending}
           error={codeError}
-          onSubmit={(typed) => code.mutate({ challenge, code: typed })}
+          onSubmit={(typed) => code.mutate({ challenge: challenge.challenge, code: typed })}
           onBack={() => {
             code.reset()
             mutation.reset()
@@ -373,11 +382,13 @@ function CredentialsForm({
 
 /** The second step of a sign-in with two factors: a code of the authenticator app, or a recovery code. */
 function CodeForm({
+  recoveryCodeOnly,
   pending,
   error,
   onSubmit,
   onBack,
 }: {
+  recoveryCodeOnly: boolean
   pending: boolean
   error: string | null
   onSubmit: (code: string) => void
@@ -396,7 +407,7 @@ function CodeForm({
       }}
     >
       <div className="flex flex-col gap-2">
-        <Label htmlFor={`${id}-code`}>Code</Label>
+        <Label htmlFor={`${id}-code`}>{recoveryCodeOnly ? 'Recovery code' : 'Code'}</Label>
         <Input
           id={`${id}-code`}
           autoComplete="one-time-code"
@@ -409,7 +420,7 @@ function CodeForm({
           aria-describedby={`${id}-hint`}
         />
         <p id={`${id}-hint`} className="text-xs text-muted-foreground">
-          6 digits. Lost your phone? Enter one of your recovery codes instead.
+          {recoveryCodeOnly ? 'As it was shown: xxxx-xxxx-xxxx-xxxx.' : '6 digits. Lost your phone? Enter one of your recovery codes instead.'}
         </p>
       </div>
       {error && (

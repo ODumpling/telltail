@@ -107,7 +107,7 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         Assert.True(exitCode == 0, output);
         Assert.Contains("Tenants: 1 rows", output, StringComparison.Ordinal);
         Assert.Contains("RecoveryCodes: 1 rows", output, StringComparison.Ordinal);
-        Assert.Contains("Two-factor sign-in was reset for root", output, StringComparison.Ordinal);
+        Assert.Contains("Two-factor sign-in must be set up again by root", output, StringComparison.Ordinal);
         Assert.False(File.Exists(Path.Combine(_data, "tenants", "registry.db")));
         Assert.True(File.Exists(Path.Combine(_data, "tenants", "registry.db.migrated")));
         Assert.Equal(1, (await Migrate(after, "registry", "--to", "postgres")).ExitCode);
@@ -123,8 +123,15 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         await server.ConsoleAsync();
         var setUp = server.At(Tenancy.ConsoleHost);
         var signIn = await setUp.PostAsJsonAsync("/api/console/session", new { userName = Tenancy.SuperAdmin, password = Tenancy.SuperAdminPassword }, Ct);
-        var challenge = (await signIn.JsonAsync()).GetProperty("challenge").GetString();
-        Assert.Equal(HttpStatusCode.Unauthorized, (await setUp.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code = "123456" }, Ct)).StatusCode);
+        var asked = await signIn.JsonAsync();
+        Assert.True(asked.GetProperty("recoveryCodeOnly").GetBoolean());
+        var challenge = asked.GetProperty("challenge").GetString();
+
+        // A code of the app left behind says what to do instead, and isn't counted.
+        var appCode = await setUp.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code = "123456" }, Ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, appCode.StatusCode);
+        Assert.Contains("recovery codes", (await appCode.JsonAsync()).GetProperty("detail").GetString(), StringComparison.Ordinal);
+        Assert.Equal(0, (await registry.FindSuperAdminAsync(moved.Id, Ct))!.FailedSignIns);
         var kept = await setUp.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code = "kept-kept-kept-kept" }, Ct);
         Assert.Equal(HttpStatusCode.OK, kept.StatusCode);
         Assert.True((await kept.JsonAsync()).GetProperty("twoFactorSetupRequired").GetBoolean());

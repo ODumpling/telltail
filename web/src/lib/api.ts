@@ -3748,7 +3748,8 @@ export async function deleteTenant(slug: string): Promise<void> {
 }
 
 /** After the right password of one with two-factor sign-in: send `challenge` back with their code, within `expiresInSeconds`. */
-export type ConsoleChallenge = { challenge: string; expiresInSeconds: number }
+/** `recoveryCodeOnly`: their app was left behind by a moved registry; only a recovery code signs them in. */
+export type ConsoleChallenge = { challenge: string; expiresInSeconds: number; recoveryCodeOnly?: boolean }
 
 /** Signs a super-admin in to the console with their password; with two-factor sign-in, asks for the code next. */
 export const consoleLogin = (credentials: Credentials) => postAuth<ConsoleUser | ConsoleChallenge>('/api/console/session', credentials)

@@ -62,7 +62,7 @@ internal static class ConsoleSignIn
         if (result == SuperAdminSignIn.Succeeded && ConsoleTwoFactor.AsksForCode(admin!))
         {
             // Nothing recorded yet: the code decides.
-            return TypedResults.Ok(new ChallengeDto(twoFactor.Challenge(admin!), ConsoleTwoFactor.ChallengeLifetime.TotalSeconds));
+            return TypedResults.Ok(new ChallengeDto(twoFactor.Challenge(admin!), ConsoleTwoFactor.ChallengeLifetime.TotalSeconds, RecoveryCodeOnly: !admin!.TwoFactor));
         }
 
         var secret = result == SuperAdminSignIn.Succeeded ? await registry.CreateSessionAsync(admin!, cancellationToken) : null;
@@ -108,7 +108,12 @@ internal static class ConsoleSignIn
             return TypedResults.Problem(
                 statusCode: StatusCodes.Status401Unauthorized,
                 title: InvalidCodeTitle,
-                detail: result == SecondFactor.Unreadable ? UnreadableDetail : CodeLockoutDetail);
+                detail: result switch
+                {
+                    SecondFactor.Unreadable => UnreadableDetail,
+                    SecondFactor.NoApp => NoAppDetail,
+                    _ => CodeLockoutDetail,
+                });
         }
 
         if (await registry.CreateSessionAsync(admin, cancellationToken, secondFactor: true) is not { } secret)
@@ -361,6 +366,7 @@ internal static class ConsoleSignIn
         SecondFactor.LockedOut => "Locked out after too many failed attempts",
         SecondFactor.Replayed => "A two-factor code that was used already",
         SecondFactor.Unreadable => "Their two-factor key can't be read with the console's key ring: reset it",
+        SecondFactor.NoApp => "A code of an authenticator app that was left behind when the registry moved",
         _ => "Wrong two-factor code",
     };
 
@@ -372,6 +378,10 @@ internal static class ConsoleSignIn
         string.Create(
             CultureInfo.InvariantCulture,
             $"After {TenantRegistry.MaxFailedSignIns} wrong codes a super-admin is locked out for {TenantRegistry.LockoutTime.TotalMinutes:0} minutes, twice as long each time it happens again, up to a day.");
+
+    /// <summary>They have no app here (<see cref="SecondFactor.NoApp"/>).</summary>
+    private const string NoAppDetail =
+        "Your authenticator app was reset when the console's registry moved: enter one of your recovery codes, then set the app up again.";
 
     /// <summary>Their key can't be decrypted here (<see cref="SecondFactor.Unreadable"/>).</summary>
     private const string UnreadableDetail =
@@ -396,8 +406,11 @@ internal static class ConsoleSignIn
 
     internal sealed record SignInRequest(string? UserName, string? Password);
 
-    /// <summary>The password was right; <see cref="Challenge"/> goes back with the code, within <see cref="ExpiresInSeconds"/>.</summary>
-    internal sealed record ChallengeDto(string Challenge, double ExpiresInSeconds);
+    /// <summary>
+    /// The password was right; <see cref="Challenge"/> goes back with the code, within <see cref="ExpiresInSeconds"/>.
+    /// <see cref="RecoveryCodeOnly"/>: they have no app here (a moved registry left it behind), only their recovery codes.
+    /// </summary>
+    internal sealed record ChallengeDto(string Challenge, double ExpiresInSeconds, bool RecoveryCodeOnly);
 
     /// <summary><see cref="Code"/>: of their authenticator app, or a recovery code.</summary>
     internal sealed record CodeSignInRequest(string? Challenge, string? Code);

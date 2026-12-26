@@ -74,6 +74,19 @@ describe('Super-admins’ console: two-factor sign-in', () => {
     ])
   })
 
+  it('asks for a recovery code where the app was left behind by a moved registry', async () => {
+    const user = userEvent.setup()
+    stubConsole({
+      'GET /api/auth/state': () => state(null),
+      'POST /api/console/session': () => Response.json({ challenge: 'the-challenge', expiresInSeconds: 300, recoveryCodeOnly: true }),
+    })
+    renderApp('/tenants')
+
+    await signIn(user)
+    expect(await screen.findByLabelText('Recovery code')).toBeInTheDocument()
+    expect(screen.getByText(/reset when the console’s registry moved/)).toBeInTheDocument()
+  })
+
   it('goes back to the password once the sign-in ran out', async () => {
     const user = userEvent.setup()
     stubConsole({

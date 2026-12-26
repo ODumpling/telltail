@@ -23,6 +23,12 @@ internal enum SecondFactor
     /// <summary>A code of their app that was taken already (or of an earlier time step): counted toward the lockout.</summary>
     Replayed,
 
+    /// <summary>
+    /// A code of an app, from one who has none here: theirs was left behind by a moved registry
+    /// (<see cref="SuperAdmin.MustSetUpTwoFactor"/>), so only a recovery code gets them in. Not counted: no such code can.
+    /// </summary>
+    NoApp,
+
     /// <summary>Locked out: no code is checked.</summary>
     LockedOut,
 
@@ -113,21 +119,21 @@ internal sealed class ConsoleTwoFactor(IDataProtectionProvider protection, Tenan
     /// </summary>
     public async Task<SecondFactor> VerifyAsync(SuperAdmin admin, string? code, CancellationToken cancellationToken)
     {
+        var typed = new string([.. (code ?? "").Where(c => !char.IsWhiteSpace(c) && c != '-')]).ToLowerInvariant();
+        var appCode = typed.Length == Totp.Digits && typed.All(char.IsAsciiDigit);
+        if (appCode && admin.TwoFactorSecret is null)
+        {
+            return SecondFactor.NoApp;
+        }
+
         if (!await registry.AdmitCodeAsync(admin.Id, admin.TwoFactorLockouts, cancellationToken))
         {
             return SecondFactor.LockedOut;
         }
 
-        var typed = new string([.. (code ?? "").Where(c => !char.IsWhiteSpace(c) && c != '-')]).ToLowerInvariant();
         var result = SecondFactor.Wrong;
-        if (typed.Length == Totp.Digits && typed.All(char.IsAsciiDigit))
+        if (appCode)
         {
-            // One who must set it up again has no app yet: only a recovery code.
-            if (admin.TwoFactorSecret is null)
-            {
-                return SecondFactor.Wrong;
-            }
-
             if (Unprotect(admin.TwoFactorSecret) is not { } key)
             {
                 return SecondFactor.Unreadable;
@@ -135,7 +141,7 @@ internal sealed class ConsoleTwoFactor(IDataProtectionProvider protection, Tenan
 
             if (Totp.Match(key, typed, time.GetUtcNow()) is { } step)
             {
-                result = await registry.UseTwoFactorStepAsync(admin.Id, admin.TwoFactorSecret, step, admin.TwoFactorUses, cancellationToken)
+                result = await registry.UseTwoFactorStepAsync(admin.Id, admin.TwoFactorSecret!, step, admin.TwoFactorUses, cancellationToken)
                     ? SecondFactor.App
                     : SecondFactor.Replayed;
             }
