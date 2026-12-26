@@ -145,8 +145,8 @@ public static partial class PolicyGroups
     public static bool IsSid(string value) => SidPattern().IsMatch(value.Trim());
 
     /// <summary>
-    /// Whether <paramref name="value"/> is a <c>DOMAIN\Group</c> name: a policy can't list one (its SID is looked up at
-    /// sign-in only for role mapping), but its SID or DN.
+    /// Whether <paramref name="value"/> has a <c>\</c> outside a DN: a <c>DOMAIN\Group</c> name (<see cref="IsWindowsGroupName"/>)
+    /// or something else a policy can't list.
     /// </summary>
     public static bool IsAccountName(string value)
     {
@@ -155,7 +155,20 @@ public static partial class PolicyGroups
     }
 
     /// <summary>
-    /// The groups a policy lists, from what was submitted: trimmed, distinct (ordinal), in the order given; or the errors.
+    /// Whether <paramref name="value"/> is a Windows <c>DOMAIN\Group</c> name (one <c>\</c>, with something either side
+    /// of it, and not a DN), which a policy holds as the SID it is looked up as when saved (#403).
+    /// </summary>
+    public static bool IsWindowsGroupName(string value)
+    {
+        var trimmed = value.Trim();
+        var backslash = trimmed.IndexOf('\\', StringComparison.Ordinal);
+        return backslash > 0 && backslash < trimmed.Length - 1 && trimmed.IndexOf('\\', backslash + 1) < 0 && !DistinguishedNames.IsDn(trimmed);
+    }
+
+    /// <summary>
+    /// The groups a policy lists, from what was submitted: trimmed, distinct (ordinal; a <c>DOMAIN\Group</c> name
+    /// ignoring case, as Windows does), in the order given; or the errors. A <c>DOMAIN\Group</c> name is returned as
+    /// such: the policy stores the SID it is looked up as (<see cref="AccessPolicyService"/>).
     /// </summary>
     public static (List<string> Groups, List<string> Errors) Validate(IEnumerable<string?>? submitted)
     {
@@ -170,13 +183,14 @@ public static partial class PolicyGroups
                 continue;
             }
 
-            if (IsAccountName(group))
+            var windows = IsWindowsGroupName(group);
+            if (!windows && IsAccountName(group))
             {
-                errors.Add($"{group}: use the group's SID or DN (DOMAIN\\Group names aren't looked up).");
+                errors.Add($"{group}: a value with a \\ is a Windows group's DOMAIN\\Group name (one \\, with the domain before it) or a DN.");
                 continue;
             }
 
-            if (!groups.Contains(group, StringComparer.Ordinal))
+            if (!groups.Contains(group, windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal))
             {
                 groups.Add(group);
             }

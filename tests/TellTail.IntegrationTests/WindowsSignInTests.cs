@@ -1,13 +1,17 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using TellTail.Data;
+using TellTail.Data.Access;
 using TellTail.Data.Users;
 using TellTail.Server;
 
@@ -421,6 +425,129 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         var (_, signedIn) = await SignInAsync(slow, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
         Assert.Equal("Admin", (await signedIn.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
         Assert.Equal(2, _groupLookup.Calls);
+    }
+
+    [Fact]
+    public async Task A_policy_lists_a_windows_group_by_name_holding_the_sid_looked_up_when_saved()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        _groupLookup.Sids[@"CORP\Contractors"] = EditorsGroup;
+
+        // Listed by name, by its SID again and by the same name in other case: held once, as the SID, shown as the name.
+        var created = await admin.PostAsJsonAsync(
+            "/api/access-policies",
+            new { name = "Contractors", filter = "Tenant = 'a'", groups = new[] { @"corp\contractors", EditorsGroup, "S-1-5-11", @"CORP\Contractors" } },
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var policy = (await created.Content.ReadFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>(Ct))!;
+        Assert.Equal([@"corp\contractors", "S-1-5-11"], policy.Groups);
+        Assert.Equal(new Dictionary<string, string> { [@"corp\contractors"] = EditorsGroup }, policy.GroupSids);
+        Assert.Equal(1, _groupLookup.Calls);
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            var stored = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AccessPolicies.SingleAsync(Ct);
+            Assert.Equal([EditorsGroup, "S-1-5-11"], stored.Groups);
+        }
+
+        // A sign-in matches the SID and looks nothing up: a domain controller that is down changes nothing.
+        _groupLookup.Fail = true;
+        var (_, jill) = await SignInAsync(server, new FakeWindowsAccount(@"CORP\jill", $"{Domain}-1111", [EditorsGroup]));
+        var (_, bob) = await SignInAsync(server, new FakeWindowsAccount(@"CORP\bob", $"{Domain}-1112", [AdminsGroup]));
+        Assert.Equal(["Contractors"], await PoliciesOfAsync(jill));
+        Assert.Empty(await PoliciesOfAsync(bob));
+        Assert.Equal(1, _groupLookup.Calls);
+
+        // Saved again, the name is kept as it was looked up, without asking.
+        var put = await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", new { name = "Contractors", filter = "Tenant = 'a'", groups = new[] { @"CORP\CONTRACTORS", "S-1-5-11" } }, Ct);
+        Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+        Assert.Equal(new Dictionary<string, string> { [@"CORP\CONTRACTORS"] = EditorsGroup }, (await put.Content.ReadFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>(Ct))!.GroupSids);
+        Assert.Equal(1, _groupLookup.Calls);
+
+        // Asked to look it up again, while it can't be: refused, and the policy is as it was.
+        object lookUpAgain = new { name = "Contractors", filter = "Tenant = 'a'", groups = new[] { @"CORP\Contractors" }, lookUpGroupsAgain = true };
+        var failed = await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", lookUpAgain, Ct);
+        Assert.Contains(@"CORP\Contractors: couldn't look up its SID (The trust relationship", await GroupErrorsAsync(failed), StringComparison.Ordinal);
+        Assert.Equal(["Contractors"], await PoliciesOfAsync(jill));
+
+        // The group deleted and created again (a new SID): looked up again, the policy follows it, as the audit log says.
+        _groupLookup.Fail = false;
+        _groupLookup.Sids[@"CORP\Contractors"] = AdminsGroup;
+        var again = await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", lookUpAgain, Ct);
+        Assert.Equal(HttpStatusCode.OK, again.StatusCode);
+        Assert.Equal(new Dictionary<string, string> { [@"CORP\Contractors"] = AdminsGroup }, (await again.Content.ReadFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>(Ct))!.GroupSids);
+        Assert.Empty(await PoliciesOfAsync(jill));
+        Assert.Equal(["Contractors"], await PoliciesOfAsync(bob));
+        Assert.Contains(
+            (await Audit(admin, "action=access_policy.update")).Select(e => e.Item4),
+            d => d == $@"Added groups: CORP\Contractors ({AdminsGroup}); Removed groups: CORP\CONTRACTORS ({EditorsGroup}), S-1-5-11");
+    }
+
+    [Fact]
+    public async Task A_windows_group_name_that_cant_be_looked_up_is_refused_on_save()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        Assert.Contains(
+            @"CORP\Nobody: no Windows group has this name",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"CORP\Nobody" } }),
+            StringComparison.Ordinal);
+
+        _groupLookup.Fail = true;
+        Assert.Contains(
+            @"CORP\Ops: couldn't look up its SID (The trust relationship between this workstation and the primary domain failed.): try again, or list the group's SID.",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"CORP\Ops" } }),
+            StringComparison.Ordinal);
+
+        // As off Windows: nothing to look a name up with.
+        _groupLookup.Available = false;
+        _groupLookup.Fail = false;
+        _groupLookup.Sids[@"CORP\Ops"] = EditorsGroup;
+        Assert.Contains(
+            @"CORP\Ops: DOMAIN\Group names are looked up only on a server on Windows",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"CORP\Ops" } }),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_policys_windows_group_names_are_looked_up_by_the_local_security_authority_on_windows_only()
+    {
+        var lookup = new WindowsGroupLookup();
+        var names = new PolicyWindowsGroups(
+            new WindowsGroupSids(lookup, TimeProvider.System, Options.Create(new WindowsSignInOptions())),
+            lookup,
+            new TellTail.Core.FailureText(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<PolicyWindowsGroups>.Instance);
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.StartsWith(@"DOMAIN\Group names are looked up only on a server on Windows", (await names.LookUpAsync(@"BUILTIN\Users", Ct)).Error);
+            return;
+        }
+
+        // Built-in groups every Windows has, by their well-known SIDs; names ignore case.
+        Assert.Equal(WindowsGroupName.Found("S-1-5-32-545"), await names.LookUpAsync(@"BUILTIN\Users", Ct));
+        Assert.Equal(WindowsGroupName.Found("S-1-5-32-544"), await names.LookUpAsync(@"builtin\administrators", Ct));
+        Assert.StartsWith("no Windows group has this name", (await names.LookUpAsync(@"BUILTIN\No Such Group 403", Ct)).Error);
+    }
+
+    private static async Task<string> InvalidGroupsAsync(HttpClient admin, object policy) =>
+        await GroupErrorsAsync(await admin.PostAsJsonAsync("/api/access-policies", policy, Ct));
+
+    /// <summary>The errors of the groups a refused policy save gives, one a line.</summary>
+    private static async Task<string> GroupErrorsAsync(HttpResponseMessage response)
+    {
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        return string.Join("\n", body.GetProperty("errors").GetProperty("groups").EnumerateArray().Select(e => e.GetString()));
+    }
+
+    /// <summary>The names of the access policies that restrict the signed-in <paramref name="browser"/>'s user.</summary>
+    private static async Task<List<string?>> PoliciesOfAsync(HttpClient browser)
+    {
+        var state = await browser.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct);
+        var access = state.GetProperty("user").GetProperty("access");
+        return access.ValueKind == JsonValueKind.Null ? [] : [.. access.GetProperty("policies").EnumerateArray().Select(p => p.GetString())];
     }
 
     [Fact]

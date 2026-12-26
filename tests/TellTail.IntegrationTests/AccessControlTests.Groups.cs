@@ -46,7 +46,10 @@ public sealed partial class AccessControlTests
     [Fact]
     public async Task Policy_groups_are_validated_and_their_changes_audited()
     {
-        await AssertInvalidAsync(new { name = "x", groups = new[] { @"CORP\Contractors" } }, "groups", "SID or DN");
+        // Without Windows sign-in nothing looks a DOMAIN\Group name up (#403); other values with a \ are never groups.
+        await AssertInvalidAsync(new { name = "x", groups = new[] { @"CORP\Contractors" } }, "groups", "looked up only with Windows sign-in on");
+        await AssertInvalidAsync(new { name = "x", groups = new[] { @"CORP\Ops\EU" } }, "groups", "one \\, with the domain before it");
+        await AssertInvalidAsync(new { name = "x", groups = new[] { @"\Ops" } }, "groups", "DOMAIN\\Group name");
         await AssertInvalidAsync(new { name = "x", groups = new[] { " " } }, "groups", "1–512");
         await AssertInvalidAsync(new { name = "x", groups = new[] { new string('g', 513) } }, "groups", "1–512");
         await AssertInvalidAsync(new { name = "x", groups = new[] { "a\nb" } }, "groups", "control characters");

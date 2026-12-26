@@ -181,6 +181,9 @@ internal sealed class FakeWindowsGroupLookup : IWindowsGroupLookup
 
     public int Calls;
 
+    /// <summary>False: as off Windows, where nothing can be looked up.</summary>
+    public bool Available { get; set; } = true;
+
     /// <summary>When set, each lookup waits for it first, as one asking a slow domain controller would.</summary>
     public ManualResetEventSlim? Gate { get; set; }
 

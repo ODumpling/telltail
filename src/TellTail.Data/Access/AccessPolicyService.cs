@@ -5,7 +5,11 @@ using TellTail.Query;
 
 namespace TellTail.Data.Access;
 
-/// <summary>An access policy as submitted for create or update; null lists are empty. <c>Version</c> (update): the one read, or null to overwrite.</summary>
+/// <summary>
+/// An access policy as submitted for create or update; null lists are empty. <c>Version</c> (update): the one read, or
+/// null to overwrite. <c>LookUpGroupsAgain</c>: look up the SID of every <c>DOMAIN\Group</c> name listed, also of those
+/// the policy already holds (which are otherwise kept as they were looked up, #403).
+/// </summary>
 public sealed record AccessPolicyInput(
     string? Name,
     string? Description = null,
@@ -15,13 +19,16 @@ public sealed record AccessPolicyInput(
     IReadOnlyList<string>? UserIds = null,
     IReadOnlyList<int>? ApiKeyIds = null,
     int? Version = null,
-    IReadOnlyList<string>? Groups = null);
+    IReadOnlyList<string>? Groups = null,
+    bool? LookUpGroupsAgain = null);
 
 /// <summary>
 /// Validates and stores access policies (<see cref="AccessPolicy"/>), and works out the <see cref="AccessScope"/> a
 /// caller reads through. Always read from the metadata store, so every node applies a change at once.
+/// <paramref name="windowsGroups"/> looks up the SIDs of <c>DOMAIN\Group</c> names a policy lists (Windows sign-in on
+/// only; without it, such names are refused).
 /// </summary>
-public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
+public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time, IWindowsGroupNames? windowsGroups = null)
 {
     /// <summary>The roles a policy can apply to (an Admin is never restricted).</summary>
     public static readonly IReadOnlyList<string> RestrictableRoles = [Role.Editor, Role.Viewer];
@@ -32,13 +39,65 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
     public Task<AccessPolicy?> GetAsync(int id, CancellationToken cancellationToken = default) =>
         db.AccessPolicies.AsNoTracking().SingleOrDefaultAsync(p => p.Id == id, cancellationToken);
 
-    /// <summary>The new policy, or the field errors.</summary>
-    public async Task<(AccessPolicy? Policy, Dictionary<string, string[]>? Errors)> CreateAsync(
-        AccessPolicyInput input, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Looks up the SIDs of the <c>DOMAIN\Group</c> names <paramref name="input"/> lists that the policy
+    /// <paramref name="id"/> (if any) doesn't hold yet, or all of them with <see cref="AccessPolicyInput.LookUpGroupsAgain"/>:
+    /// for <see cref="CreateAsync"/> or <see cref="UpdateAsync"/>, before their transaction (a lookup may ask a domain
+    /// controller, for up to <c>Auth:Windows:GroupLookupTimeout</c>). The names are looked up at once, side by side.
+    /// </summary>
+    public async Task<PolicyGroupLookups> LookUpGroupsAsync(AccessPolicyInput input, int? id = null, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(input);
+        var names = (input.Groups ?? [])
+            .Select(g => g?.Trim() ?? "")
+            .Where(g => g.Length <= AccessPolicy.MaxGroupLength && !g.Any(char.IsControl) && PolicyGroups.IsWindowsGroupName(g))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (names.Count == 0 || names.Count > AccessPolicy.MaxGroups)
+        {
+            // None, or more than a policy may list (refused anyway).
+            return PolicyGroupLookups.None;
+        }
+
+        if (id is { } policyId && input.LookUpGroupsAgain != true
+            && await db.AccessPolicies.AsNoTracking().Where(p => p.Id == policyId).Select(p => new { p.Groups, p.GroupNames }).SingleOrDefaultAsync(cancellationToken) is { } stored)
+        {
+            var held = new AccessPolicy { Name = "", Groups = stored.Groups, GroupNames = stored.GroupNames }.GroupSids();
+            names.RemoveAll(name => held.Keys.Contains(name, StringComparer.OrdinalIgnoreCase));
+        }
+
+        var found = new Dictionary<string, WindowsGroupName>(StringComparer.OrdinalIgnoreCase);
+        if (windowsGroups is null)
+        {
+            foreach (var name in names)
+            {
+                found[name] = WindowsGroupName.Failed(
+                    "DOMAIN\\Group names are looked up only with Windows sign-in on (Auth:Windows:Enabled), on a server on Windows: list the group's SID or DN.");
+            }
+
+            return new PolicyGroupLookups(found);
+        }
+
+        var lookups = await Task.WhenAll(names.Select(async name => (name, await windowsGroups.LookUpAsync(name, cancellationToken))));
+        foreach (var (name, result) in lookups)
+        {
+            found[name] = result;
+        }
+
+        return new PolicyGroupLookups(found);
+    }
+
+    /// <summary>
+    /// The new policy, or the field errors. <paramref name="lookups"/>: from <see cref="LookUpGroupsAsync"/>, or null to
+    /// look the <c>DOMAIN\Group</c> names up here (outside a transaction).
+    /// </summary>
+    public async Task<(AccessPolicy? Policy, Dictionary<string, string[]>? Errors)> CreateAsync(
+        AccessPolicyInput input, PolicyGroupLookups? lookups = null, CancellationToken cancellationToken = default)
+    {
+        lookups ??= await LookUpGroupsAsync(input, null, cancellationToken);
         var now = time.GetUtcNow();
         var policy = new AccessPolicy { Name = "", CreatedAt = now, UpdatedAt = now, Version = 1 };
-        if (await ApplyAsync(input, policy, cancellationToken) is { } errors)
+        if (await ApplyAsync(input, policy, lookups, cancellationToken) is { } errors)
         {
             return (null, errors);
         }
@@ -51,10 +110,12 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
     /// <summary>
     /// The policy as read for this update (for the audit entry) and as saved, or the field errors; all null if it
     /// doesn't exist. Throws <see cref="DbUpdateConcurrencyException"/> when <c>Version</c> isn't the stored one.
+    /// <paramref name="lookups"/>: as for <see cref="CreateAsync"/>.
     /// </summary>
     public async Task<(AccessPolicy? Before, AccessPolicy? Policy, Dictionary<string, string[]>? Errors)> UpdateAsync(
-        int id, AccessPolicyInput input, CancellationToken cancellationToken = default)
+        int id, AccessPolicyInput input, PolicyGroupLookups? lookups = null, CancellationToken cancellationToken = default)
     {
+        lookups ??= await LookUpGroupsAsync(input, id, cancellationToken);
         var policy = await db.AccessPolicies.SingleOrDefaultAsync(p => p.Id == id, cancellationToken);
         if (policy is null)
         {
@@ -67,7 +128,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
         }
 
         var before = Copy(policy);
-        if (await ApplyAsync(input, policy, cancellationToken) is { } errors)
+        if (await ApplyAsync(input, policy, lookups, cancellationToken) is { } errors)
         {
             return (before, null, errors);
         }
@@ -210,7 +271,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
         !reader.IsRestricted
         || (!reader.IsRefused && !other.IsRefused && other.IsRestricted && reader.PolicyIds.All(other.PolicyIds.Contains));
 
-    private async Task<Dictionary<string, string[]>?> ApplyAsync(AccessPolicyInput input, AccessPolicy policy, CancellationToken cancellationToken)
+    private async Task<Dictionary<string, string[]>?> ApplyAsync(AccessPolicyInput input, AccessPolicy policy, PolicyGroupLookups lookups, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         var name = input.Name?.Trim() ?? "";
@@ -321,7 +382,8 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
             userIds = [.. userIds.Where(known.Contains)];
         }
 
-        var (groups, groupErrors) = PolicyGroups.Validate(input.Groups);
+        var (listed, groupErrors) = PolicyGroups.Validate(input.Groups);
+        var (groups, groupNames) = GroupsToStore(listed, policy, input.LookUpGroupsAgain == true, lookups, groupErrors);
         if (groupErrors.Count > 0)
         {
             errors["groups"] = [.. groupErrors];
@@ -356,8 +418,59 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
         policy.Roles = [.. RestrictableRoles.Where(roles.Contains)];
         policy.UserIds = userIds;
         policy.Groups = groups;
+        policy.GroupNames = groupNames;
         policy.ApiKeyIds = [.. keyIds.Order()];
         return null;
+    }
+
+    /// <summary>
+    /// What a policy stores of the groups <paramref name="listed"/> (<see cref="PolicyGroups.Validate"/>): each
+    /// <c>DOMAIN\Group</c> name as its SID, which the policy already holds for it (the same name, ignoring case; unless
+    /// <paramref name="again"/>) or which <paramref name="lookups"/> found, the name kept by SID; a group listed twice
+    /// (a name and its SID, or two names of one SID) once, where it was first listed. A name that couldn't be looked up
+    /// is added to <paramref name="errors"/>.
+    /// </summary>
+    private static (List<string> Groups, Dictionary<string, string> Names) GroupsToStore(
+        List<string> listed, AccessPolicy policy, bool again, PolicyGroupLookups lookups, List<string> errors)
+    {
+        var held = again ? new Dictionary<string, string>() : new Dictionary<string, string>(policy.GroupSids(), StringComparer.OrdinalIgnoreCase);
+        var groups = new List<string>();
+        var names = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var group in listed)
+        {
+            var value = group;
+            if (PolicyGroups.IsWindowsGroupName(group))
+            {
+                if (held.TryGetValue(group, out var sid))
+                {
+                    value = sid;
+                }
+                else if (lookups.Found.TryGetValue(group, out var found) && found.Sid is { } foundSid)
+                {
+                    value = foundSid;
+                }
+                else
+                {
+                    errors.Add($"{group}: {found?.Error ?? "its SID wasn't looked up; save again."}");
+                    continue;
+                }
+            }
+
+            // SIDs ignoring case, as they are matched.
+            var sids = PolicyGroups.IsSid(value);
+            var existing = groups.FindIndex(g => sids ? string.Equals(g, value, StringComparison.OrdinalIgnoreCase) : string.Equals(g, value, StringComparison.Ordinal));
+            if (existing < 0)
+            {
+                groups.Add(value);
+            }
+
+            if (PolicyGroups.IsWindowsGroupName(group))
+            {
+                names.TryAdd(existing < 0 ? value : groups[existing], group);
+            }
+        }
+
+        return (groups, names);
     }
 
     /// <summary>
@@ -401,6 +514,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
         Roles = [.. p.Roles],
         UserIds = [.. p.UserIds],
         Groups = [.. p.Groups],
+        GroupNames = new(p.GroupNames),
         ApiKeyIds = [.. p.ApiKeyIds],
         CreatedAt = p.CreatedAt,
         UpdatedAt = p.UpdatedAt,

@@ -33,13 +33,16 @@ public static class AccessPolicyEndpoints
     private static async Task<IResult> Create(
         AccessPolicyInput request, AccessPolicyService policies, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // Group names are looked up first: a lookup may take seconds, and must not hold the store's write lock meanwhile.
+        var lookups = await policies.LookUpGroupsAsync(request, null, cancellationToken);
+
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         AccessPolicy? policy;
         Dictionary<string, string[]>? errors;
         try
         {
-            (policy, errors) = await policies.CreateAsync(request, cancellationToken);
+            (policy, errors) = await policies.CreateAsync(request, lookups, cancellationToken);
         }
         catch (DbUpdateException)
         {
@@ -60,11 +63,12 @@ public static class AccessPolicyEndpoints
     private static async Task<IResult> Update(
         int id, AccessPolicyInput request, AccessPolicyService policies, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        var lookups = await policies.LookUpGroupsAsync(request, id, cancellationToken);
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         (AccessPolicy? Before, AccessPolicy? Policy, Dictionary<string, string[]>? Errors) change;
         try
         {
-            change = await policies.UpdateAsync(id, request, cancellationToken);
+            change = await policies.UpdateAsync(id, request, lookups, cancellationToken);
         }
         catch (DbUpdateException)
         {
@@ -138,11 +142,16 @@ public static class AccessPolicyEndpoints
         List(parts, "Unhid", before.HiddenAttributes.Except(after.HiddenAttributes, StringComparer.Ordinal));
         List(parts, "Added roles", after.Roles.Except(before.Roles, StringComparer.Ordinal));
         List(parts, "Removed roles", before.Roles.Except(after.Roles, StringComparer.Ordinal));
-        Groups(parts, "Added groups", [.. after.Groups.Except(before.Groups, StringComparer.Ordinal)]);
-        Groups(parts, "Removed groups", [.. before.Groups.Except(after.Groups, StringComparer.Ordinal)]);
+        // A DOMAIN\Group name with the SID it was looked up as: one looked up again as another SID reads as replaced.
+        List<string> beforeGroups = [.. AuditedGroups(before)], afterGroups = [.. AuditedGroups(after)];
+        Groups(parts, "Added groups", [.. afterGroups.Except(beforeGroups, StringComparer.Ordinal)]);
+        Groups(parts, "Removed groups", [.. beforeGroups.Except(afterGroups, StringComparer.Ordinal)]);
         Count(parts, "users", after.UserIds.Except(before.UserIds, StringComparer.Ordinal).Count(), before.UserIds.Except(after.UserIds, StringComparer.Ordinal).Count());
         Count(parts, "API keys", after.ApiKeyIds.Except(before.ApiKeyIds).Count(), before.ApiKeyIds.Except(after.ApiKeyIds).Count());
         return parts.Count == 0 ? "No change" : string.Join("; ", parts);
+
+        static IEnumerable<string> AuditedGroups(AccessPolicy policy) =>
+            policy.Groups.Select(g => policy.GroupNames.TryGetValue(g, out var name) ? $"{name} ({g})" : g);
 
         static void List(List<string> parts, string label, IEnumerable<string> names)
         {
@@ -185,12 +194,15 @@ public static class AccessPolicyEndpoints
         policy.Roles,
         policy.UserIds,
         policy.ApiKeyIds,
-        policy.Groups,
+        policy.ListedGroups(),
+        policy.GroupSids(),
         policy.CreatedAt,
         policy.UpdatedAt,
         policy.Version,
         AccessPolicyService.Problem(policy));
 
+    /// <param name="Groups">As listed: a Windows group listed by <c>DOMAIN\Group</c> name as that name.</param>
+    /// <param name="GroupSids">The SID each <c>DOMAIN\Group</c> name of <paramref name="Groups"/> was looked up as (and is matched by), by name.</param>
     /// <param name="Problem">Why it can't be applied (its callers then read nothing); null when it can.</param>
     public sealed record AccessPolicyDto(
         int Id,
@@ -202,6 +214,7 @@ public static class AccessPolicyEndpoints
         IReadOnlyList<string> UserIds,
         IReadOnlyList<int> ApiKeyIds,
         IReadOnlyList<string> Groups,
+        IReadOnlyDictionary<string, string> GroupSids,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt,
         int Version,

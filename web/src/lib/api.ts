@@ -2132,6 +2132,8 @@ export type AccessPolicy = {
   hiddenAttributes: string[]
   roles: Role[]
   groups: string[]
+  /** The SID each Windows `DOMAIN\Group` name of `groups` was looked up as when saved (and is matched by), by name. */
+  groupSids?: Record<string, string>
   userIds: string[]
   apiKeyIds: number[]
   createdAt: string
@@ -2151,6 +2153,8 @@ export type AccessPolicyInput = {
   userIds: string[]
   apiKeyIds: number[]
   version?: number
+  /** Look up the SID of every Windows `DOMAIN\Group` name again, also of those the policy already holds. */
+  lookUpGroupsAgain?: boolean
 }
 
 export const accessPoliciesQuery = queryOptions({

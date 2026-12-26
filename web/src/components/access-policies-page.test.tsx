@@ -167,6 +167,47 @@ describe('Settings > Access policies', () => {
     await waitFor(() => expect(sent).toMatchObject({ groups: ['contractors', 'staff', 'auditors', 'temps'] }))
   })
 
+  it('shows a Windows group name with the SID it was looked up as, and can look the names up again', async () => {
+    const user = userEvent.setup()
+    const sent: unknown[] = []
+    stubApi({
+      'GET /api/access-policies': () =>
+        Response.json([policy({ groups: ['CORP\\Contractors', 'contractors'], groupSids: { 'CORP\\Contractors': 'S-1-5-21-1-2-3-1107' } })]),
+      'PUT /api/access-policies/1': (init) => {
+        sent.push(JSON.parse(String(init?.body)))
+        return Response.json(policy({}))
+      },
+    })
+
+    renderApp('/settings/access-policies')
+    await user.click(await screen.findByRole('button', { name: 'Edit Tenant A' }))
+    const form = screen.getByRole('form', { name: 'Edit Tenant A' })
+    const chips = within(within(form).getByRole('list', { name: 'Listed groups' })).getAllByRole('listitem')
+    expect(chips.map((li) => li.textContent)).toEqual(['CORP\\ContractorsS-1-5-21-1-2-3-1107', 'contractors'])
+
+    // Kept as looked up unless asked.
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(sent).toHaveLength(1))
+    expect(sent[0]).toMatchObject({ groups: ['CORP\\Contractors', 'contractors'] })
+    expect(sent[0]).not.toHaveProperty('lookUpGroupsAgain')
+
+    await user.click(await screen.findByRole('button', { name: 'Edit Tenant A' }))
+    const again = screen.getByRole('form', { name: 'Edit Tenant A' })
+    await user.click(within(again).getByRole('checkbox', { name: /Look up the Windows group names again/ }))
+    await user.click(within(again).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(sent).toHaveLength(2))
+    expect(sent[1]).toMatchObject({ lookUpGroupsAgain: true })
+  })
+
+  it('offers no new look-up for a policy without Windows group names', async () => {
+    const user = userEvent.setup()
+    stubApi({ 'GET /api/access-policies': () => Response.json([policy({ groups: ['S-1-5-21-1-2-3-1107'] })]) })
+    renderApp('/settings/access-policies')
+    await user.click(await screen.findByRole('button', { name: 'Edit Tenant A' }))
+    const form = screen.getByRole('form', { name: 'Edit Tenant A' })
+    expect(within(form).queryByRole('checkbox', { name: /Look up the Windows group names again/ })).not.toBeInTheDocument()
+  })
+
   it('saves with the version read and says when someone changed it meanwhile', async () => {
     const user = userEvent.setup()
     let sent: unknown

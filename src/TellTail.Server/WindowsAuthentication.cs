@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using TellTail.Data.Access;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
 
@@ -201,6 +202,7 @@ public static class WindowsAuthentication
 
         builder.Services.TryAddSingleton<IWindowsGroupLookup, WindowsGroupLookup>();
         builder.Services.AddSingleton<WindowsGroupSids>();
+        builder.Services.AddSingleton<IWindowsGroupNames, PolicyWindowsGroups>();
         builder.Services.AddScoped<WindowsSignIn>();
         builder.Services.AddHostedService<SettingsWarnings>();
 

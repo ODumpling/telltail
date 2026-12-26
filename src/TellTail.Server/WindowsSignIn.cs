@@ -210,6 +210,9 @@ public interface IWindowsGroupLookup
     /// the lookup itself fails (no domain controller, ...).
     /// </summary>
     string? FindSid(string name);
+
+    /// <summary>Whether names can be looked up here at all (the real lookup: only on Windows).</summary>
+    bool Available => true;
 }
 
 /// <summary>
@@ -218,6 +221,8 @@ public interface IWindowsGroupLookup
 /// </summary>
 internal sealed class WindowsGroupLookup : IWindowsGroupLookup
 {
+    public bool Available => OperatingSystem.IsWindows();
+
     public string? FindSid(string name)
     {
         if (!OperatingSystem.IsWindows())
@@ -237,7 +242,8 @@ internal sealed class WindowsGroupLookup : IWindowsGroupLookup
 }
 
 /// <summary>
-/// The SIDs of the <c>DOMAIN\Group</c> names <see cref="WindowsSignInOptions.Roles"/> maps, each looked up once per
+/// The SIDs of the <c>DOMAIN\Group</c> names <see cref="WindowsSignInOptions.Roles"/> maps (and access policies list, when
+/// saved: <see cref="PolicyWindowsGroups"/>), each looked up once per
 /// <see cref="Lifetime"/> rather than at every sign-in. The lookup blocks (it may ask a domain controller), so it runs on
 /// a thread-pool thread, one at a time per name (sign-ins meanwhile wait for that one), and is given up after
 /// <see cref="WindowsSignInOptions.GroupLookupTimeout"/>. A name that can't be looked up (unknown, failed, timed out)
@@ -255,14 +261,15 @@ internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider 
 
     /// <summary>
     /// The group's SID, or null when no group has that name; throws <see cref="WindowsGroupLookupException"/> when the
-    /// lookup failed or timed out (or did, less than <see cref="FailureBackoff"/> ago).
+    /// lookup failed or timed out (or did, less than <see cref="FailureBackoff"/> ago). <paramref name="again"/>: look it
+    /// up again rather than take an answer kept from an earlier lookup (one still running is waited for).
     /// </summary>
-    public async Task<string?> FindAsync(string name, CancellationToken cancellationToken)
+    public async Task<string?> FindAsync(string name, CancellationToken cancellationToken, bool again = false)
     {
         Task<Found> found;
         lock (_lock)
         {
-            if (!_lookups.TryGetValue(name, out var current) || current.Until <= time.GetUtcNow())
+            if (!_lookups.TryGetValue(name, out var current) || current.Until <= time.GetUtcNow() || (again && current.Found!.IsCompleted))
             {
                 current = new Lookup();
                 _lookups[name] = current;

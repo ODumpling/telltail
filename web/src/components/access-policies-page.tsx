@@ -222,6 +222,8 @@ type FormState = {
   groups: string[]
   /** A group typed and not added yet: saving adds it. */
   groupText: string
+  /** Look up the Windows `DOMAIN\Group` names again when saving, also those the policy holds already. */
+  lookUpGroupsAgain: boolean
   userIds: string[]
   apiKeyIds: number[]
 }
@@ -248,6 +250,7 @@ function knownGroups(users: User[]): string[] {
 function GroupsInput({
   id,
   groups,
+  sids,
   text,
   suggestions,
   invalid,
@@ -256,6 +259,8 @@ function GroupsInput({
 }: {
   id: string
   groups: string[]
+  /** The SIDs Windows group names were looked up as, by name. */
+  sids: Record<string, string>
   text: string
   suggestions: string[]
   invalid: boolean
@@ -273,6 +278,7 @@ function GroupsInput({
             <li key={group}>
               <Badge variant="secondary" className="max-w-full gap-1 font-mono break-all whitespace-normal">
                 {group}
+                {sids[group] && <span className="text-muted-foreground">{sids[group]}</span>}
                 <button
                   type="button"
                   className="rounded-sm opacity-70 hover:opacity-100"
@@ -341,6 +347,7 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
     roles: policy?.roles ?? [],
     groups: policy?.groups ?? [],
     groupText: '',
+    lookUpGroupsAgain: false,
     userIds: policy?.userIds ?? [],
     apiKeyIds: policy?.apiKeyIds ?? [],
   }))
@@ -384,6 +391,7 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
       groups: withGroups(form.groups, form.groupText),
       userIds: form.userIds,
       apiKeyIds: form.apiKeyIds,
+      ...(form.lookUpGroupsAgain ? { lookUpGroupsAgain: true } : {}),
       ...(policy ? { version: policy.version } : {}),
     })
   }
@@ -507,6 +515,7 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
         <GroupsInput
           id={`${id}-groups`}
           groups={form.groups}
+          sids={policy?.groupSids ?? {}}
           text={form.groupText}
           suggestions={knownGroups(users)}
           invalid={!!errors.groups}
@@ -515,9 +524,20 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
         />,
         <>
           Single sign-on and directory groups: the policy applies to Viewers and Editors their last sign-in found in one. An
-          OIDC claim or SAML attribute value, an LDAP group’s DN or name, or a Windows group’s SID (not{' '}
-          <code className="font-mono">DOMAIN\Group</code>). Suggestions are the groups users were last seen in.
+          OIDC claim or SAML attribute value, an LDAP group’s DN or name, or a Windows group’s SID or{' '}
+          <code className="font-mono">DOMAIN\Group</code> name (looked up as its SID when saved, with Windows sign-in on a
+          server on Windows; the SID is what matches). Suggestions are the groups users were last seen in.
         </>,
+      )}
+      {Object.keys(policy?.groupSids ?? {}).length > 0 && (
+        <label className="flex items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            checked={form.lookUpGroupsAgain}
+            onChange={(e) => set('lookUpGroupsAgain', e.target.checked)}
+          />
+          Look up the Windows group names again when saving (after a group was deleted and created again)
+        </label>
       )}
 
       <div className="grid gap-4 sm:grid-cols-3">
