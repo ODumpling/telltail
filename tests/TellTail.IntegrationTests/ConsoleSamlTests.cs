@@ -387,6 +387,17 @@ public sealed class ConsoleSamlTests : IAsyncDisposable
     }
 
     [Fact]
+    public void An_entity_id_a_tenant_has_by_default_doesnt_start_either()
+    {
+        // The tenant sets no entity ID: its BaseUrl gives it one, which the console can't take.
+        var configuration = Configuration(
+            ("Tenants:Settings:acme:Auth:Saml:BaseUrl", "https://acme.example.com/"),
+            ("Tenants:Console:Saml:EntityId", "https://acme.example.com/api/auth/saml/metadata"));
+        var error = Assert.Throws<InvalidOperationException>(() => TenantOptions.From(configuration).Console.Saml.Resolve(Tenancy.Domain, Path.GetTempPath(), configuration));
+        Assert.Contains("Tenants:Console:Saml:EntityId https://acme.example.com/api/auth/saml/metadata is a tenant's own", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Its_endpoints_are_the_consoles_at_its_host_by_default()
     {
         var configuration = Configuration();

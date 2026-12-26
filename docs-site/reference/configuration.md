@@ -357,7 +357,7 @@ See [Tenants](/operations/tenants). Read at startup.
 | `Tenants:Console:Saml:IdpCertificate` | — | The identity provider's signing certificate(s), PEM or base64 DER; required without metadata, trusted instead of the metadata's with it |
 | `Tenants:Console:Saml:IdpCertificateFile` | — | File holding `IdpCertificate` instead |
 | `Tenants:Console:Saml:BaseUrl` | — | The console's public URL as browsers reach it; unset, `https://admin.<BaseDomain>`. Its host must be the console's |
-| `Tenants:Console:Saml:EntityId` | — | The console's entity ID at the identity provider; unset, `{BaseUrl}/api/console/saml/metadata`. Never one a tenant's `Auth:Saml:EntityId` sets |
+| `Tenants:Console:Saml:EntityId` | — | The console's entity ID at the identity provider; unset, `{BaseUrl}/api/console/saml/metadata`. Never a tenant's (its `Auth:Saml:EntityId`, or the default its `Auth:Saml:BaseUrl` gives) |
 | `Tenants:Console:Saml:DisplayName` | `SAML single sign-on` | Sign-in button text: "Sign in with …" |
 | `Tenants:Console:Saml:NameIdFormat` | `urn:oasis:names:tc:SAML:2.0:nameid-format:persistent` | NameID format asked for, and the only one accepted (empty: any but transient), as `Auth:Saml:NameIdFormat` |
 | `Tenants:Console:Saml:AllowUnspecifiedNameIdFormat` | `false` | Also accept a NameID with no format, or the unspecified one, as `Auth:Saml:AllowUnspecifiedNameIdFormat` |

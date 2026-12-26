@@ -371,19 +371,27 @@ public sealed class ConsoleSamlOptions
         if (TenantEntityIds(configuration).FirstOrDefault(id => string.Equals(id, protocol.EntityId, StringComparison.Ordinal)) is { } taken)
         {
             throw new InvalidOperationException(
-                $"{Section}:EntityId {taken} is a tenant's own (Auth:Saml:EntityId): the console needs one of its own, or assertions meant for one could be meant for the other.");
+                $"{Section}:EntityId {taken} is a tenant's own (its Auth:Saml:EntityId, or the one its Auth:Saml:BaseUrl gives): the console needs one of its own, or assertions meant for one could be meant for the other.");
         }
 
         Protocol = protocol;
     }
 
-    /// <summary>The entity IDs tenants' SAML sign-in sets: the server's (the default tenant's), and those of <c>Tenants:Settings:&lt;slug&gt;</c>.</summary>
+    /// <summary>
+    /// The entity IDs tenants' SAML sign-in has: the server's (the default tenant's), and those of
+    /// <c>Tenants:Settings:&lt;slug&gt;</c>; each its <c>EntityId</c>, or without one the default its <c>BaseUrl</c> gives
+    /// (as <see cref="SamlOptions.Validate"/> works it out).
+    /// </summary>
     private static IEnumerable<string> TenantEntityIds(IConfiguration configuration) =>
         new[] { configuration.GetSection(SamlOptions.SectionName) }
             .Concat(configuration.GetSection("Tenants:Settings").GetChildren().Select(tenant => tenant.GetSection(SamlOptions.SectionName)))
-            .Select(saml => saml["EntityId"]?.Trim())
-            .OfType<string>()
-            .Where(id => id.Length > 0);
+            .Select(saml => saml["EntityId"]?.Trim() is { Length: > 0 } id ? id : DefaultEntityId(saml["BaseUrl"]))
+            .OfType<string>();
+
+    private static string? DefaultEntityId(string? baseUrl) =>
+        Uri.TryCreate(baseUrl?.Trim(), UriKind.Absolute, out var uri)
+            ? $"{uri.GetLeftPart(UriPartial.Path).TrimEnd('/')}{SamlAuthentication.BasePath}/metadata"
+            : null;
 
     /// <summary><see cref="SuperAdminGroups"/> without blanks.</summary>
     internal IReadOnlySet<string> Groups =>
