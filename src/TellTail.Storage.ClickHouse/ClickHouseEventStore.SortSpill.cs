@@ -125,7 +125,8 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// The setting with which ClickHouse spills the set of an IN with a subquery to disk once the query holds more than
-    /// this many bytes, while the set is built or while the query uses it (<c>max_bytes_before_external_set</c>, from
+    /// this many bytes, or would with the set's next block (its table's growth and what spilling takes), while the set is
+    /// built or while the query uses it (<c>max_bytes_before_external_set</c>, from
     /// ClickHouse 26.10; a set smaller than this or 16 MiB, whichever is less, stays in memory): a trace search's
     /// candidate trace ids (#414). Sent at half the search's cap on them (<see cref="CandidateSetSetting"/>), so a set
     /// spills before its memory reaches the cap (the query's memory, which the threshold measures, holds the set and
