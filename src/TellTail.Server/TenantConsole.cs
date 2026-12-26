@@ -179,7 +179,7 @@ internal static class TenantConsole
         // With single sign-on, someone can sign in before there is any super-admin: that makes the first.
         var anyone = user is not null || sso.Count > 0 || (await registry.ListSuperAdminsAsync(cancellationToken)).Count > 0;
         return TypedResults.Ok(new ConsoleState(
-            Enabled: true, SetupRequired: false, User: null, new ConsoleInfo(user, TenantOptions.NormalizeHost(options.BaseDomain)!, NoSuperAdmins: !anyone, sso, options.Console.RequireTwoFactor)));
+            Enabled: true, SetupRequired: false, User: null, new ConsoleInfo(user, TenantOptions.NormalizeHost(options.BaseDomain)!, NoSuperAdmins: !anyone, sso.Count > 0 ? sso : null, options.Console.RequireTwoFactor)));
     }
 
     // Super-admins and their tokens
@@ -541,11 +541,11 @@ internal static class TenantConsole
 
     /// <summary>
     /// <see cref="NoSuperAdmins"/>: nobody can sign in yet; the first super-admin is added on the server. <see cref="Sso"/>:
-    /// the ways of single sign-on that are set up (<c>Tenants:Console:Oidc</c>, then <c>Tenants:Console:Saml</c>); empty
-    /// without. <see cref="RequireTwoFactor"/>: super-admins with a password must sign in with two factors
-    /// (<c>Tenants:Console:RequireTwoFactor</c>).
+    /// the ways of single sign-on that are set up (<c>Tenants:Console:Oidc</c>, then <c>Tenants:Console:Saml</c>); null
+    /// without (not an empty list, which an older page still open would show as a button). <see cref="RequireTwoFactor"/>:
+    /// super-admins with a password must sign in with two factors (<c>Tenants:Console:RequireTwoFactor</c>).
     /// </summary>
-    internal sealed record ConsoleInfo(ConsoleSignIn.SuperAdminName? User, string BaseDomain, bool NoSuperAdmins, IReadOnlyList<SsoInfo> Sso, bool RequireTwoFactor);
+    internal sealed record ConsoleInfo(ConsoleSignIn.SuperAdminName? User, string BaseDomain, bool NoSuperAdmins, IReadOnlyList<SsoInfo>? Sso, bool RequireTwoFactor);
 
     /// <summary>Sign-in with <see cref="DisplayName"/> starts at <see cref="LoginUrl"/> (<c>?returnUrl=</c> a page of the console's).</summary>
     internal sealed record SsoInfo(string DisplayName, string LoginUrl);

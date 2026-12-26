@@ -184,8 +184,13 @@ public sealed class ConsoleSamlTests : IAsyncDisposable
             "wrong audience");
         await AssertRefusedAsync(
             server, id => _idp.Respond(Person(id, "n-dana", null, Group) with { Recipient = FakeSamlIdp.AcsUrl, Destination = FakeSamlIdp.AcsUrl }), "wrong destination");
+        // Without a destination (the identity provider leaves it out of an unsigned response), the recipient alone refuses it.
+        await AssertRefusedAsync(
+            server, id => _idp.Respond(Person(id, "n-dana", null, Group) with { Recipient = FakeSamlIdp.AcsUrl, Destination = null }), "no valid subject confirmation (wrong recipient, request or time)");
 
-        // A sign-in the tenant validated, finished at the console: its ticket can't be read there (another key ring).
+        // A sign-in the tenant validated, finished at the console: its ticket can't be read there (another key ring and
+        // purpose). A ticket read but in a browser without its state cookie would be audited as such: none is.
+        const string NotStarted = "this browser didn't start the sign-in";
         var tenantBrowser = Browser(server, "localhost");
         var start = await tenantBrowser.GetAsync("/api/auth/saml/login?redirect=/events", Ct);
         var requestId = FakeSamlIdp.ReadRequest(start.Headers.Location!).Id;
@@ -196,6 +201,7 @@ public sealed class ConsoleSamlTests : IAsyncDisposable
         var (consoleBrowser, _, _) = await StartAsync(server);
         Assert.Equal("/login?error=failed", (await consoleBrowser.GetAsync($"/api/console/saml/complete{ticket}", Ct)).Headers.Location!.OriginalString);
         Assert.Empty(await registry.ListSuperAdminsAsync(Ct));
+        Assert.DoesNotContain(await LogAsync(server), e => e.Details?.Contains(NotStarted, StringComparison.Ordinal) == true);
 
         // And the other way round: the console's ticket at the tenant's.
         var (browser, consoleRequest, _) = await StartAsync(server);
@@ -206,6 +212,8 @@ public sealed class ConsoleSamlTests : IAsyncDisposable
         Assert.Equal("/login?error=failed", (await tenantBrowser.GetAsync($"/api/auth/saml/complete{Query(consoleAcs)}", Ct)).Headers.Location!.OriginalString);
         var users = await admin.GetFromJsonAsync<JsonElement>("/api/users", Ct);
         Assert.Equal([TellTailFactory.AdminUserName], users.EnumerateArray().Select(u => u.GetProperty("userName").GetString()));
+        var tenantLog = (await admin.GetFromJsonAsync<AuditEndpoints.AuditPage>("/api/audit", Ct))!.Entries;
+        Assert.DoesNotContain(tenantLog, e => e.Details?.Contains(NotStarted, StringComparison.Ordinal) == true);
 
         // The tenant still signs its own in, and the console its own.
         Assert.Equal("/tenants", (await CompleteAsync(browser, consoleAcs)).Headers.Location!.OriginalString);

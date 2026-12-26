@@ -101,7 +101,7 @@ export type AuthState = {
 /**
  * The console's sign-in: `user`, the super-admin signed in; `baseDomain`, which tenants' host names end with;
  * `noSuperAdmins`, nobody can sign in yet (the first one is added on the server); `sso`, the console's own ways of single
- * sign-on that are set up (OIDC, then SAML), each a button; `requireTwoFactor`, super-admins with a password must sign in
+ * sign-on that are set up (OIDC, then SAML), each a button, null without; `requireTwoFactor`, super-admins with a password must sign in
  * with two factors.
  */
 export type ConsoleState = {

@@ -170,7 +170,7 @@ describe('Super-admins’ console: sign-in', () => {
           enabled: true,
           setupRequired: false,
           user: null,
-          console: { user: null, baseDomain: 'logs.example.com', noSuperAdmins: false, sso: [] },
+          console: { user: null, baseDomain: 'logs.example.com', noSuperAdmins: false, sso: null },
         }),
     })
     renderApp('/login')

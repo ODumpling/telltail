@@ -816,8 +816,15 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         }
         catch (DbUpdateException)
         {
-            // Its key is taken: used before, here or on another node.
-            return false;
+            // Its key is taken: used before, here or on another node. Anything else the store got wrong isn't a
+            // replay: it's thrown, so the sign-in fails as such (logged) instead of being audited as replayed.
+            await using var check = Open();
+            if (await check.ConsoleSamlMessages.AnyAsync(m => m.Id == key, cancellationToken))
+            {
+                return false;
+            }
+
+            throw;
         }
     }
 
