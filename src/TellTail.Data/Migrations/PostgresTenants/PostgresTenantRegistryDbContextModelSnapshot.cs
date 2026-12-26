@@ -128,11 +128,17 @@ namespace TellTail.Data.Migrations.PostgresTenants
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
 
+                    b.Property<int>("FailedCodes")
+                        .HasColumnType("integer");
+
                     b.Property<int>("FailedSignIns")
                         .HasColumnType("integer");
 
                     b.Property<DateTimeOffset?>("LockedUntil")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("MustSetUpTwoFactor")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("NormalizedName")
                         .IsRequired()
@@ -143,6 +149,22 @@ namespace TellTail.Data.Migrations.PostgresTenants
                         .IsRequired()
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
+
+                    b.Property<DateTimeOffset?>("TwoFactorEnabledAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<long>("TwoFactorLastStep")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("TwoFactorLockouts")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("TwoFactorSecret")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<long>("TwoFactorUses")
+                        .HasColumnType("bigint");
 
                     b.Property<string>("UserName")
                         .IsRequired()
@@ -158,6 +180,30 @@ namespace TellTail.Data.Migrations.PostgresTenants
                         .IsUnique();
 
                     b.ToTable("SuperAdmins", "telltail_tenants");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Tenants.SuperAdminRecoveryCode", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("CodeHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<int>("SuperAdminId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("SuperAdminId", "CodeHash")
+                        .IsUnique();
+
+                    b.ToTable("RecoveryCodes", "telltail_tenants");
                 });
 
             modelBuilder.Entity("TellTail.Data.Tenants.SuperAdminToken", b =>
@@ -183,6 +229,9 @@ namespace TellTail.Data.Migrations.PostgresTenants
                         .IsRequired()
                         .HasMaxLength(200)
                         .HasColumnType("character varying(200)");
+
+                    b.Property<bool>("SecondFactor")
+                        .HasColumnType("boolean");
 
                     b.Property<int>("SuperAdminId")
                         .HasColumnType("integer");
@@ -258,6 +307,15 @@ namespace TellTail.Data.Migrations.PostgresTenants
                         .IsUnique();
 
                     b.ToTable("Tenants", "telltail_tenants");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Tenants.SuperAdminRecoveryCode", b =>
+                {
+                    b.HasOne("TellTail.Data.Tenants.SuperAdmin", null)
+                        .WithMany()
+                        .HasForeignKey("SuperAdminId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("TellTail.Data.Tenants.SuperAdminToken", b =>

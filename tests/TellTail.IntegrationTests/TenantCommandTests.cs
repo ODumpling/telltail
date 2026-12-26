@@ -65,8 +65,24 @@ public sealed class TenantCommandTests : IDisposable
         var log = await server.Services.GetRequiredService<TenantRegistry>().AuditAsync(null, 100, Ct);
         Assert.Equal(["super_admin.create", "super_admin.password_reset"], log.Where(e => e.ActorName == "server command").Select(e => e.Action).Order());
 
+        // The way back in for one who lost their app and recovery codes: the password alone signs in again.
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        var ann = (await registry.ListSuperAdminsAsync(Ct)).Single(a => a.UserName == "ann");
+        Assert.True((await registry.EnableTwoFactorAsync(ann.Id, null, "not a key", 0, [new string('0', 64)], null, Ct)).Enabled);
+        Assert.True((await SignInBody("a second password")).TryGetProperty("challenge", out _));
+        (exitCode, output) = await Run("a third password", "tenants", "super-admin", "set-password", "ann", "--reset-two-factor");
+        Assert.True(exitCode == 0 && output.Contains("Their two-factor sign-in was reset.", StringComparison.Ordinal), output);
+        Assert.False((await SignInBody("a third password")).TryGetProperty("challenge", out _));
+        Assert.Equal(0, await registry.RecoveryCodesLeftAsync(ann.Id, Ct));
+        Assert.Contains("They had no two-factor sign-in.", (await Run("a fourth password", "tenants", "super-admin", "set-password", "ann", "--reset-two-factor")).Output, StringComparison.Ordinal);
+        log = await registry.AuditAsync(null, 100, Ct);
+        Assert.Single(log, e => e.ActorName == "server command" && e.Action == "super_admin.two_factor_reset");
+
         async Task<HttpStatusCode> SignIn(string password) =>
             (await server.At(Tenancy.ConsoleHost).PostAsJsonAsync("/api/console/session", new { userName = "ann", password }, Ct)).StatusCode;
+
+        async Task<JsonElement> SignInBody(string password) =>
+            await (await server.At(Tenancy.ConsoleHost).PostAsJsonAsync("/api/console/session", new { userName = "ann", password }, Ct)).JsonAsync();
     }
 
     [Theory]
@@ -77,6 +93,7 @@ public sealed class TenantCommandTests : IDisposable
     [InlineData("tenants super-admin add ann --password hunter2")]
     [InlineData("tenants super-admin add ann --password=hunter2:")]
     [InlineData("tenants super-admin add ann --password-file")]
+    [InlineData("tenants super-admin add ann --reset-two-factor")]
     [InlineData("tenants adopt")]
     [InlineData("tenants adopt acme --data")]
     [InlineData("tenants adopt acme --password-file x")]

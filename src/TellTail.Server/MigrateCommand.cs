@@ -806,6 +806,24 @@ public static class MigrateCommand
             {
                 await output.WriteLineAsync($"  {table.Table}: {table.Rows} rows");
             }
+
+            // The copy migrated the source first: it has the column now.
+            var twoFactor = await source.SuperAdmins.Where(a => a.TwoFactorSecret != null)
+                .Select(a => new { a.UserName, CodesLeft = source.RecoveryCodes.Count(c => c.SuperAdminId == a.Id) })
+                .ToListAsync(cancellationToken);
+
+            // Their apps' keys are encrypted with the console's key ring, which stays behind; their recovery codes come along.
+            if (twoFactor.Where(a => a.CodesLeft > 0).Select(a => a.UserName).ToList() is [_, ..] withCodes)
+            {
+                await output.WriteLineAsync(
+                    $"Two-factor sign-in must be set up again by {string.Join(", ", withCodes)}: they sign in with their password and one of their recovery codes, and set it up before anything else.");
+            }
+
+            if (twoFactor.Where(a => a.CodesLeft == 0).Select(a => a.UserName).ToList() is [_, ..] withoutCodes)
+            {
+                await output.WriteLineAsync(
+                    $"{string.Join(", ", withoutCodes)} had two-factor sign-in but no recovery codes left: another super-admin resets theirs, or run `tenants super-admin set-password <name> --reset-two-factor`.");
+            }
         }
         catch (TargetNotEmptyException)
         {

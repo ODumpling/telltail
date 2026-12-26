@@ -108,8 +108,8 @@ describe('Super-admins’ console: sign-in', () => {
     expect(await screen.findByRole('heading', { name: 'Tenants' })).toBeInTheDocument()
     expect(router.state.location.pathname).toBe('/tenants')
     const links = within(screen.getByRole('navigation', { name: 'Main' })).getAllByRole('link')
-    expect(links.map((link) => link.textContent)).toEqual(['Tenants', 'Super-admins', 'Access tokens', 'Audit log'])
-    expect(links.map((link) => link.getAttribute('aria-current'))).toEqual(['page', null, null, null])
+    expect(links.map((link) => link.textContent)).toEqual(['Tenants', 'Super-admins', 'Access tokens', 'Audit log', 'Two-factor sign-in'])
+    expect(links.map((link) => link.getAttribute('aria-current'))).toEqual(['page', null, null, null, null])
     expect(screen.queryByLabelText('Workspace')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Sign out' }))

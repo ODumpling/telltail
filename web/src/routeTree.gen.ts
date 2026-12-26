@@ -53,6 +53,7 @@ import { Route as TenantsIndexRouteImport } from './routes/tenants.index'
 import { Route as TenantsAccessTokensRouteImport } from './routes/tenants.access-tokens'
 import { Route as TenantsAuditLogRouteImport } from './routes/tenants.audit-log'
 import { Route as TenantsSuperAdminsRouteImport } from './routes/tenants.super-admins'
+import { Route as TenantsTwoFactorRouteImport } from './routes/tenants.two-factor'
 import { Route as TracesIndexRouteImport } from './routes/traces.index'
 import { Route as TracesTraceIdRouteImport } from './routes/traces.$traceId'
 import { Route as EventsEventIdContextRouteImport } from './routes/events.$eventId_.context'
@@ -277,6 +278,11 @@ const TenantsSuperAdminsRoute = TenantsSuperAdminsRouteImport.update({
   path: '/tenants/super-admins',
   getParentRoute: () => rootRouteImport,
 } as any)
+const TenantsTwoFactorRoute = TenantsTwoFactorRouteImport.update({
+  id: '/tenants/two-factor',
+  path: '/tenants/two-factor',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const TracesIndexRoute = TracesIndexRouteImport.update({
   id: '/traces/',
   path: '/traces/',
@@ -332,6 +338,7 @@ export interface FileRoutesByFullPath {
   '/tenants/access-tokens': typeof TenantsAccessTokensRoute
   '/tenants/audit-log': typeof TenantsAuditLogRoute
   '/tenants/super-admins': typeof TenantsSuperAdminsRoute
+  '/tenants/two-factor': typeof TenantsTwoFactorRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards/': typeof DashboardsIndexRoute
   '/errors/': typeof ErrorsIndexRoute
@@ -380,6 +387,7 @@ export interface FileRoutesByTo {
   '/tenants/access-tokens': typeof TenantsAccessTokensRoute
   '/tenants/audit-log': typeof TenantsAuditLogRoute
   '/tenants/super-admins': typeof TenantsSuperAdminsRoute
+  '/tenants/two-factor': typeof TenantsTwoFactorRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards': typeof DashboardsIndexRoute
   '/errors': typeof ErrorsIndexRoute
@@ -430,6 +438,7 @@ export interface FileRoutesById {
   '/tenants/access-tokens': typeof TenantsAccessTokensRoute
   '/tenants/audit-log': typeof TenantsAuditLogRoute
   '/tenants/super-admins': typeof TenantsSuperAdminsRoute
+  '/tenants/two-factor': typeof TenantsTwoFactorRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards/': typeof DashboardsIndexRoute
   '/errors/': typeof ErrorsIndexRoute
@@ -481,6 +490,7 @@ export interface FileRouteTypes {
     | '/tenants/access-tokens'
     | '/tenants/audit-log'
     | '/tenants/super-admins'
+    | '/tenants/two-factor'
     | '/traces/$traceId'
     | '/dashboards/'
     | '/errors/'
@@ -529,6 +539,7 @@ export interface FileRouteTypes {
     | '/tenants/access-tokens'
     | '/tenants/audit-log'
     | '/tenants/super-admins'
+    | '/tenants/two-factor'
     | '/traces/$traceId'
     | '/dashboards'
     | '/errors'
@@ -578,6 +589,7 @@ export interface FileRouteTypes {
     | '/tenants/access-tokens'
     | '/tenants/audit-log'
     | '/tenants/super-admins'
+    | '/tenants/two-factor'
     | '/traces/$traceId'
     | '/dashboards/'
     | '/errors/'
@@ -609,6 +621,7 @@ export interface RootRouteChildren {
   TenantsAccessTokensRoute: typeof TenantsAccessTokensRoute
   TenantsAuditLogRoute: typeof TenantsAuditLogRoute
   TenantsSuperAdminsRoute: typeof TenantsSuperAdminsRoute
+  TenantsTwoFactorRoute: typeof TenantsTwoFactorRoute
   TracesTraceIdRoute: typeof TracesTraceIdRoute
   DashboardsIndexRoute: typeof DashboardsIndexRoute
   ErrorsIndexRoute: typeof ErrorsIndexRoute
@@ -929,6 +942,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof TenantsSuperAdminsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/tenants/two-factor': {
+      id: '/tenants/two-factor'
+      path: '/tenants/two-factor'
+      fullPath: '/tenants/two-factor'
+      preLoaderRoute: typeof TenantsTwoFactorRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/traces/': {
       id: '/traces/'
       path: '/traces'
@@ -1023,6 +1043,7 @@ const rootRouteChildren: RootRouteChildren = {
   TenantsAccessTokensRoute: TenantsAccessTokensRoute,
   TenantsAuditLogRoute: TenantsAuditLogRoute,
   TenantsSuperAdminsRoute: TenantsSuperAdminsRoute,
+  TenantsTwoFactorRoute: TenantsTwoFactorRoute,
   TracesTraceIdRoute: TracesTraceIdRoute,
   DashboardsIndexRoute: DashboardsIndexRoute,
   ErrorsIndexRoute: ErrorsIndexRoute,

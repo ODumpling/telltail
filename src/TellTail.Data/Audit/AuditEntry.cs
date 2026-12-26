@@ -183,6 +183,10 @@ public static class TenantAuditActions
     public const string SuperAdminCreate = "super_admin.create";
     public const string SuperAdminDelete = "super_admin.delete";
     public const string SuperAdminPasswordReset = "super_admin.password_reset";
+    public const string SuperAdminTwoFactorEnable = "super_admin.two_factor_enable";
+    public const string SuperAdminTwoFactorDisable = "super_admin.two_factor_disable";
+    public const string SuperAdminTwoFactorReset = "super_admin.two_factor_reset";
+    public const string SuperAdminRecoveryCodes = "super_admin.recovery_codes";
     public const string TokenCreate = "super_admin_token.create";
     public const string TokenRevoke = "super_admin_token.revoke";
     public const string TenantCreate = "tenant.create";
