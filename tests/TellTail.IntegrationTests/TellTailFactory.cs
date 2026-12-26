@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using TellTail.Core.Events;
 using TellTail.Ingest.Pipelines;
 using TellTail.Server;
 
@@ -30,6 +31,7 @@ public class TellTailFactory : WebApplicationFactory<Program>
     private readonly IReadOnlyDictionary<string, string> _settings;
     private readonly TaskCompletionSource _servicesDisposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly AppError _appError = new();
+    private readonly ListenersReached _listenersReached = new();
     private IHostApplicationLifetime? _lifetime;
     private Task? _shutDownOrTimedOut;
     private bool _servicesCreated;
@@ -122,6 +124,9 @@ public class TellTailFactory : WebApplicationFactory<Program>
         {
             builder.ConfigureTestServices(TestServices);
         }
+
+        // After the app's and the test's listeners: the ingest writer hands events to them in order (see IngestJsonAsync).
+        builder.ConfigureTestServices(s => s.AddSingleton<ICommittedEventsListener>(_listenersReached));
 
         builder.ConfigureLogging(logging => logging.AddProvider(_appError));
 
@@ -282,6 +287,31 @@ public class TellTailFactory : WebApplicationFactory<Program>
     }
 
     /// <summary>
+    /// Posts <paramref name="events"/> to the JSON ingest API with <paramref name="client"/>, then waits until the
+    /// committed-events listeners (<see cref="ICommittedEventsListener"/>: the late events' hours for rollups, the live
+    /// tail, ...) have been handed them. An ingest is acknowledged once its events are stored, before the listeners run
+    /// (<see cref="BatchWriter"/>), so a test that reads what they did with an ingest's events waits for this first.
+    /// </summary>
+    /// <remarks>
+    /// Waits for as many more events as the response says were ingested: one made meanwhile, or one before it that didn't
+    /// wait, can end the wait early.
+    /// </remarks>
+    public async Task IngestJsonAsync(HttpClient client, object events)
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var before = _listenersReached.Count;
+        var response = await client.PostAsJsonAsync("/api/ingest/json", events, cancellationToken);
+        Assert.True(response.IsSuccessStatusCode, $"Ingest: {(int)response.StatusCode} {await response.Content.ReadAsStringAsync(cancellationToken)}");
+        var ingested = (await response.Content.ReadFromJsonAsync<EventEndpoints.IngestResult>(cancellationToken))!.Ingested;
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (_listenersReached.Count < before + ingested)
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"The committed-events listeners weren't handed the {ingested} events ingested.");
+            await Task.Delay(5, cancellationToken);
+        }
+    }
+
+    /// <summary>
     /// A client signed in as the admin (completing first-run setup if no user exists yet) that sends the CSRF header.
     /// Synchronous so test classes can create it in a field initializer (the in-memory server has no sync context).
     /// </summary>
@@ -397,5 +427,18 @@ public class TellTailFactory : WebApplicationFactory<Program>
         {
             throw errors.Count == 1 ? errors[0] : new AggregateException(errors);
         }
+    }
+
+    /// <summary>
+    /// The last committed-events listener: counts the events the ingest writer hands it, which it has handed to every
+    /// listener before it.
+    /// </summary>
+    private sealed class ListenersReached : ICommittedEventsListener
+    {
+        private long _count;
+
+        public long Count => Interlocked.Read(ref _count);
+
+        public void OnCommitted(IReadOnlyList<LogEvent> events) => Interlocked.Add(ref _count, events.Count);
     }
 }
