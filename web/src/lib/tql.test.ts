@@ -382,6 +382,62 @@ describe('tqlCompletions in piped queries', () => {
     expect(piped('| stats count(*) as n by @Service | sort n desc | limit 3 | stats count(*) | ‸')).toEqual(stages)
   })
 
+  it('offers a later stats time() at whole numbers of the buckets before it (#410)', () => {
+    const timeKeys = (query: string) => piped(query).filter((label) => label.startsWith('time('))
+    // The column of the time(1h) before is among the fields (offered once); then 1d, a whole number of 1h.
+    expect(timeKeys('| stats count(*) as n by @Service, time(1h) | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    // Named with as: the width before as a function, then the next round width that is a whole number of it.
+    expect(timeKeys('| stats count(*) as n by time(5m) as t | stats sum(n) by ‸')).toEqual(['time(5m)', 'time(1h)'])
+    expect(timeKeys('| stats count(*) by time(90m) as t | stats count(*) by ‸')).toEqual(['time(90m)', 'time(1d)'])
+    expect(timeKeys('| stats count(*) by time(11m) as t | stats count(*) by ‸')).toEqual(['time(11m)'])
+    expect(timeKeys('| stats count(*) by time(1d) as t | stats count(*) by ‸')).toEqual(['time(1d)', 'time(7d)'])
+    // Written in a smaller unit: offered as the server writes it.
+    expect(timeKeys('| stats count(*) by time(120s) as t | stats count(*) by ‸')).toEqual(['time(2m)', 'time(1h)'])
+    // No time key before: no time() at all.
+    expect(timeKeys('| stats count(*) as n by @Service | stats count(*) by ‸')).toEqual([])
+    expect(timeKeys('| stats count(*) as n | where n > 1 | stats count(*) by ‸')).toEqual([])
+    // The stats before keeps the time column of the one before it, with its width; a later time(1d) is the width after.
+    expect(timeKeys('| stats count(*) as n by time(1h) as t, @Service | stats sum(n) as m by t | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | stats sum(n) as m by time(1d) | stats count(*) by ‸')).toEqual(['time(1d)', 'time(7d)'])
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | stats sum(n) as m by @Service | stats count(*) by ‸')).toEqual([])
+    // Stages between stats don't change it; the first stats still offers time(5m).
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | where n > 1 | eval k = n * 2 | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    expect(timeKeys('| where Elapsed > 1 | stats count(*) by ‸')).toEqual(['time(5m)'])
+    expect(timeKeys('select count(*) group by ‸')).toEqual(['time(5m)'])
+    // A field that takes the time column's name hides it: a key of that name isn't a time key (Sol r1).
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | eval t = n | stats count(*) by t | stats count(*) by ‸')).toEqual([])
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | eval t = n | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    // Names are compared by their keys: `a.b` is one, a.b two (Sol r1).
+    expect(timeKeys('| stats count(*) by time(1h) as `a.b`, a | stats count(*) by a.b | stats count(*) by ‸')).toEqual([])
+    expect(timeKeys('| stats count(*) by time(1h) as `a.b` | stats count(*) by `a.b` | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    // A time(60m) column is named time(1h), as the server names it, and offered once (Sol r1).
+    expect(timeKeys('| stats count(*) by time(60m) | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    // fields ... as hides it too; Time(1h) and time(120s) columns are offered once, as the server names them (Opus r1).
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | fields n as t | stats sum(t) as m by t | stats count(*) by ‸')).toEqual([])
+    expect(timeKeys('| stats count(*) as n by Time(1h) | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    expect(timeKeys('| stats count(*) as n by time(120s) | stats count(*) by ‸')).toEqual(['time(2m)', 'time(1h)'])
+    // A time(w) column without as can't be named: `time(1h)` is a field of that name (Sol r2).
+    expect(timeKeys('| stats count(*) as `time(1h)` by time(1h) | stats count(*) by `time(1h)` | stats count(*) by ‸')).toEqual([])
+    // A field made of the time column is it again (Sol r2), in order within a stage.
+    const kept = (between: string) => timeKeys(`| stats count(*) as n by time(1h) as t | ${between} | stats count(*) by ‸`)
+    expect(kept('fields t as t | stats count(*) by t')).toEqual(['time(1h)', 'time(1d)'])
+    expect(kept('eval t = t | stats count(*) by t')).toEqual(['time(1h)', 'time(1d)'])
+    expect(kept('fields t as u, n | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
+    expect(kept('eval u = (t) | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
+    expect(kept('eval u = t, t = n | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
+    expect(kept('eval u = t, t = n | stats count(*) by t')).toEqual([])
+    expect(kept('eval u = t, u = n | stats count(*) by u')).toEqual([])
+    expect(kept("parse to_text(n) '(\\d)' as t | stats count(*) by t")).toEqual([])
+    // After stats, time(w) as a value is its column without as (Opus r3); with as, time(w) names no column.
+    const unnamed = (between: string) => timeKeys(`| stats count(*) as n by time(1h) | ${between} | stats count(*) by ‸`)
+    expect(unnamed('eval u = time(1h) | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
+    expect(unnamed('fields (time(60m)) as u | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
+    expect(unnamed('eval u = time(1h) + 1 | stats count(*) by u')).toEqual([])
+    expect(kept('eval u = time(1h) | stats count(*) by u')).toEqual([])
+    // A field called as right after by is a key, not the as keyword (Sol r4).
+    expect(unnamed('eval AS = time(1h) | stats count(*) by AS')).toEqual(['time(1h)', 'time(1d)'])
+  })
+
   it('offers the fields earlier stages give, alongside properties', () => {
     const fields = piped("| parse @Message 'user=(\\w+) took (\\d+)' as user, ms | eval kb = Elapsed / 1024 | where ‸")
     expect(fields).toEqual(expect.arrayContaining(['user', 'ms', 'kb', '@Level', 'Elapsed', 'not']))
