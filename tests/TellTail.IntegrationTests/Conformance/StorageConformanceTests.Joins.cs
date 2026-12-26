@@ -70,6 +70,12 @@ public abstract partial class StorageConformanceTests<TBackend>
             "| stats count(*) as n by time(1h) | join (@Level = 'Error' | stats count(*) as errors by time(1h)) on time(1h) | sort time(1h)");
         var warnings = await PipelineAsync(
             "| stats count(*) as n by time(1h) | join (@Level = 'Warning' | stats count(*) as w by time(1h)) on time(1h) | sort time(1h)");
+        // Codes 42 (a number) and '42' are groups of their own there, of the same text: they join as one (Sol r1), so each
+        // event matches one row (not 12 rows of 10 events).
+        var sameText = await PipelineAsync("| join (| stats count(*) as c by Code) on Code | stats count(*) as n, sum(c) as total");
+        // A time column that isn't a key joins as a time.
+        var hours = await PipelineAsync(
+            "| stats count(*) as n by time(1h) | join (| stats count(*) as all by time(1h) | fields time(1h), time(1h) as hour, all) on time(1h) | sort time(1h)");
         // Only the 11:00:00 and 12:00:00 events fall on an hour.
         var instants = await PipelineAsync(
             "| join inner (| stats count(*) as hour by time(1h)) on time(1h) = @Timestamp | fields @Message, hour");
@@ -80,6 +86,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(["10:00|3|2", "11:00|2|1", "12:00|5|1"], Rows(hourly));
         Assert.Equal(["10:00|3|null", "11:00|2|null", "12:00|5|1"], Rows(warnings));
         Assert.Equal(["user=bob took 15ms|5", "user=carol took 7ms|2"], Rows(instants));
+        Assert.Equal(["10|10"], Rows(sameText));
+        Assert.Equal("time", hours.GetProperty("columns")[2].GetProperty("type").GetString());
+        Assert.Equal(["10:00|3|10:00|3", "11:00|2|11:00|2", "12:00|5|12:00|5"], Rows(hours));
     }
 
     /// <summary>The joined query reads what the query joining it reads: its range, and the selected signals.</summary>

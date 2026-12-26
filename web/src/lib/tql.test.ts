@@ -448,6 +448,12 @@ describe('tqlCompletions in piped queries', () => {
     expect(piped('| eval s = lower(@Service) | join (| stats count(*) as n by @Service as s) on s = ‸')).toEqual(expect.arrayContaining(['s', '@Service', 'lower']))
     expect(piped('| join (| stats count(*) as n by @Service as s) on s = ‸')).not.toContain('has')
     expect(piped('| join (| stats count(*) as n by @Service as s) on s = @Service ‸')).toEqual([])
+    // Its columns after its fields: a key under its as name (Sol r1).
+    expect(piped('| join (| stats count(*) as n by @Service | fields @Service as svc, n) on ‸')).toEqual(['svc'])
+    const renamed = piped('| join (| stats count(*) as n, max(Elapsed) as top by @Service | fields @Service as svc, n) on svc | where ‸')
+    expect(renamed).toContain('n')
+    expect(renamed).not.toContain('svc')
+    expect(renamed).not.toContain('top')
     // Its columns but its keys are fields after it.
     const after = piped('| join (| stats count(*) as n, max(Elapsed) by @Service as s) on s | where ‸')
     expect(after).toEqual(expect.arrayContaining(['n', 'max(Elapsed)', '@Level']))

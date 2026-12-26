@@ -329,8 +329,10 @@ public sealed class ClickHouseDialect : ISqlDialect
     // A left join fills a column that isn't nullable with its type's default (join_use_nulls is off).
     public string Nullable(string value) => $"toNullable({value})";
 
-    // throwIf fails the statement where it is read (its message is the marker); 0 where it doesn't.
-    public string Fail(string condition, string marker) => $"throwIf({condition}, '{marker}') = 0";
+    // throwIf fails the statement where it is read (its message is the marker); 0 where it doesn't. Read first: and reads
+    // its other arguments only where the ones before are true.
+    public string Fail(string condition, string marker, string otherwise) =>
+        $"throwIf({condition}, '{marker}') = 0" + (otherwise == "true" ? "" : $" AND ({otherwise})");
 
     // (ClickHouse writes a common table expression out where it is used.)
     public string CommonRelation(string name, string select) => $"{name} AS ({select})";

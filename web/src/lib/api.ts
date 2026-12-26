@@ -558,10 +558,19 @@ export type Drilldown = {
 }
 
 /**
- * Same rule as the server (`TqlParser.IsPipeline`): a piped query (`filter | stage | ...`) has a `|` outside strings and
- * quoted names (a quote that isn't closed runs to the end).
+ * A piped query (`filter | stage | ...`) has a `|` outside strings, quoted names (a quote that isn't closed runs to the
+ * end) and parentheses (a joined query's are its own). The server's `TqlParser.IsPipeline` takes any `|`: they differ
+ * only for text that is no query either way.
  */
-export const isPipelineQuery = (text: string) => text.replace(/'(?:[^']|'')*(?:'|$)|"(?:[^"]|"")*(?:"|$)|`(?:[^`]|``)*(?:`|$)/g, ' ').includes('|')
+export const isPipelineQuery = (text: string) => {
+  let depth = 0
+  for (const c of text.replace(/'(?:[^']|'')*(?:'|$)|"(?:[^"]|"")*(?:"|$)|`(?:[^`]|``)*(?:`|$)/g, ' ')) {
+    if (c === '(') depth++
+    else if (c === ')') depth = Math.max(0, depth - 1)
+    else if (c === '|' && depth === 0) return true
+  }
+  return false
+}
 
 /**
  * Whether the query returns a table (runs with `POST /api/query`), as the server decides: a piped query, or `select`

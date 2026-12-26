@@ -433,11 +433,12 @@ public interface ISqlDialect
     string Nullable(string value);
 
     /// <summary>
-    /// SQL condition: true while <paramref name="condition"/> isn't; where it is, the statement fails with an error whose
-    /// message holds <paramref name="marker"/> (letters and underscores, written as it is), which the store turns into the
-    /// error it stands for (see <c>SqlTranslator.JoinRowsMarker</c>).
+    /// SQL condition: <paramref name="otherwise"/> while <paramref name="condition"/> isn't true; where it is, the statement
+    /// fails with an error whose message holds <paramref name="marker"/> (letters and underscores, written as it is), which
+    /// the store turns into the error it stands for (see <c>SqlTranslator.JoinRowsMarker</c>). The condition is read on
+    /// every row, whatever <paramref name="otherwise"/> is (so a filter on another column can't skip it).
     /// </summary>
-    string Fail(string condition, string marker);
+    string Fail(string condition, string marker, string otherwise);
 
     /// <summary>
     /// A common table expression of a <c>WITH</c> clause: <paramref name="name"/> for the rows of <paramref name="select"/>,

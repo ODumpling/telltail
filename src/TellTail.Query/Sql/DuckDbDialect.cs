@@ -121,7 +121,7 @@ public sealed class DuckDbDialect : ISqlDialect
     public string Nullable(string value) => value;
 
     // error() fails the statement where it is read (its message is the marker).
-    public string Fail(string condition, string marker) => $"CASE WHEN {condition} THEN error('{marker}') ELSE true END";
+    public string Fail(string condition, string marker, string otherwise) => $"CASE WHEN {condition} THEN error('{marker}') ELSE {otherwise} END";
 
     // NOT MATERIALIZED: each use reads the source with its own conditions pushed down, rather than all of it held once.
     public string CommonRelation(string name, string select) => $"{name} AS NOT MATERIALIZED ({select})";

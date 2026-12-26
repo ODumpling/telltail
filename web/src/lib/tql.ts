@@ -725,6 +725,13 @@ function joinedColumns(tokens: Token[]): { columns: string[]; keys: string[] } {
       columns = []
       keys = stageParts(name, stage).flatMap((part) => (part.keys ? keyName(part) : []))
     }
+    if (name === 'fields') {
+      // Its columns are the rows' now: each named by its as name, or as written; a key under another name is still one (Sol r1).
+      const parts = stageParts(name, stage).map((part) => ({ written: joined(unwrapped(part.tokens)), name: part.name?.text }))
+      columns = parts.map((part) => part.name ?? part.written)
+      keys = parts.filter((part) => keys.includes(part.written)).map((part) => part.name ?? part.written)
+      return
+    }
     columns = [...new Set([...columns, ...stageFields(name, stage).map(([label]) => label)])]
   })
   return { columns, keys }

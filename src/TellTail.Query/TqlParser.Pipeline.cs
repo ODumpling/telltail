@@ -717,12 +717,6 @@ public static partial class TqlParser
                 }
 
                 var column = joined.Columns[i];
-                if (column.Type == ColumnType.Time)
-                {
-                    throw new TqlException(
-                        $"{column.Name} is a time: join matches the joined query's times only as keys; list it in on, or leave it out with fields.",
-                        TextSpan.Between(open.Span, close.Span));
-                }
 
                 var name = PlainName(column.Name)
                     ?? throw new TqlException($"Name {column.Name} with as to join it.", TextSpan.Between(open.Span, close.Span));

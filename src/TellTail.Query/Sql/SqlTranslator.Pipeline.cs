@@ -197,12 +197,28 @@ public static partial class SqlTranslator
             var outputs = join.Keys.Select((key, i) => $"{JoinKeyValue(key.Inner)} AS {name}_k{i}")
                 .Concat(join.Values.Select((value, i) => $"{dialect.Nullable(Output(value).ToString())} AS {name}_{i}"));
             var rows = StatsQuery(pipeline.Parts, source, where, count.ToString(CultureInfo.InvariantCulture), outputs, ordered: !capped);
-            if (capped)
+
+            // Groups whose keys have the same text (the number 1 and the text '1'; numbers to_text rounds alike) are one
+            // row of them, so no row matches more than one (Sol r1). Each row numbered: one past the most fails the
+            // statement (never joins only some of them).
+            var keyed = join.Keys.Count > 0;
+            if (capped || keyed)
             {
-                // Each row numbered: one past the most fails the statement (never joins only some of them).
+                var numbers = new List<string>(2);
+                if (capped)
+                {
+                    numbers.Add($"row_number() OVER () AS {name}_n");
+                }
+
+                if (keyed)
+                {
+                    numbers.Add($"row_number() OVER (PARTITION BY {string.Join(", ", join.Keys.Select((_, i) => $"{name}_k{i}"))}) AS {name}_m");
+                }
+
+                var one = keyed ? $"{name}_m = 1" : "true";
                 var most = TqlParser.MaxJoinRows.ToString(CultureInfo.InvariantCulture);
-                rows = $"SELECT * FROM (SELECT *, row_number() OVER () AS {name}_n FROM ({rows}) AS {name}_r) AS {name}_c "
-                    + $"WHERE {dialect.Fail($"{name}_n > {most}", JoinRowsMarker)}";
+                rows = $"SELECT * FROM (SELECT *, {string.Join(", ", numbers)} FROM ({rows}) AS {name}_r) AS {name}_c "
+                    + $"WHERE {(capped ? dialect.Fail($"{name}_n > {most}", JoinRowsMarker, one) : one)}";
             }
 
             return $"({rows}) AS {name}";

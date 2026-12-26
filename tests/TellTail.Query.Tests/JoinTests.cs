@@ -90,7 +90,7 @@ public sealed class JoinTests
     [InlineData("| join (| stats count(*) as n by @Service) on", "Expected a key of the joined query after on")]
     [InlineData("| join (| stats count(*) as n by @Service) on @Service =", "Expected the value to match after =")]
     [InlineData("| stats count(*) as n by @Service | join (| stats count(*) as m by Host) on Host", "Host isn't a column of the rows stats gives")]
-    [InlineData("| join (| stats count(*) as n by time(1h) | fields n, time(1h) as t, time(1h)) on time(1h) = @Timestamp", "t is a time: join matches the joined query's times only as keys")]
+    [InlineData("| join (| stats count(*) as n by time(1h) | fields n, time(1h) as t, time(1h)) on time(1h) = @Timestamp", "")]
     [InlineData("| limit 5 | join (| stats count(*) as n)", "join can't follow limit: join the rows, then limit them.")]
     [InlineData("| join (| stats count(*) as a) | join (| stats count(*) as b) | join (| stats count(*) as c)", "Too many join stages (over 2).")]
     [InlineData("| join (| stats count(*) as n by @Service) on @Service | where @Service = deploy", "")]
@@ -163,7 +163,7 @@ public sealed class JoinTests
     }
 
     // The joined query reads the same events (the caller's conditions: the time range) with its own filter, its rows
-    // numbered: one past MaxJoinRows fails the statement; the rows' values match its keys' text.
+    // numbered: one past MaxJoinRows fails the statement, one of each key text joined; the rows' values match its keys' text.
     [Fact]
     public void Translates_a_join_on_duckdb()
     {
@@ -171,9 +171,9 @@ public sealed class JoinTests
         var statement = SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", ["timestamp >= $from"], "$limit");
         Assert.Equal(
             "SELECT tql_c0 AS tql_o0, tql_c1 AS tql_o1, tql_c2 AS tql_o2 FROM (SELECT service AS tql_c0, count(*) AS tql_c1, max(list_filter([CAST(tql_q0_0 AS DOUBLE)], lambda v: isfinite(v))[1]) AS tql_c2 "
-            + "FROM events LEFT JOIN (SELECT * FROM (SELECT *, row_number() OVER () AS tql_q0_n FROM (SELECT tql_c0 AS tql_q0_k0, tql_c1 AS tql_q0_0 FROM "
+            + "FROM events LEFT JOIN (SELECT * FROM (SELECT *, row_number() OVER () AS tql_q0_n, row_number() OVER (PARTITION BY tql_q0_k0) AS tql_q0_m FROM (SELECT tql_c0 AS tql_q0_k0, tql_c1 AS tql_q0_0 FROM "
             + "(SELECT service AS tql_c0, count(*) AS tql_c1 FROM events WHERE timestamp >= $from AND (template_hash = $tql0) GROUP BY tql_c0) AS tql_s LIMIT 100001) AS tql_q0_r) AS tql_q0_c "
-            + "WHERE CASE WHEN tql_q0_n > 100000 THEN error('TELLTAIL_JOIN_ROWS_EXCEEDED') ELSE true END) AS tql_q0 ON service = tql_q0.tql_q0_k0 "
+            + "WHERE CASE WHEN tql_q0_n > 100000 THEN error('TELLTAIL_JOIN_ROWS_EXCEEDED') ELSE tql_q0_m = 1 END) AS tql_q0 ON service = tql_q0.tql_q0_k0 "
             + "WHERE timestamp >= $from AND (level = $tql1) AND coalesce(list_filter([CAST(tql_q0_0 AS DOUBLE)], lambda v: isfinite(v))[1] > CAST($tql2 AS DOUBLE), false) GROUP BY tql_c0) AS tql_s "
             + "ORDER BY list_filter([CAST(tql_c1 AS DOUBLE)], lambda v: isfinite(v))[1] DESC NULLS LAST, tql_c0 ASC NULLS LAST LIMIT $limit",
             statement.Sql);
@@ -188,9 +188,9 @@ public sealed class JoinTests
         var statement = SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", ["timestamp >= {from:DateTime64(9)}"], "{limit:UInt32}");
         Assert.Equal(
             "SELECT tql_c0 AS tql_o0, tql_c1 AS tql_o1, tql_c2 AS tql_o2 FROM (SELECT service AS tql_c0, count(*) AS tql_c1, max(arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_q0_0))])[1]) AS tql_c2 "
-            + "FROM events LEFT JOIN (SELECT * FROM (SELECT *, row_number() OVER () AS tql_q0_n FROM (SELECT tql_c0 AS tql_q0_k0, toNullable(tql_c1) AS tql_q0_0 FROM "
+            + "FROM events LEFT JOIN (SELECT * FROM (SELECT *, row_number() OVER () AS tql_q0_n, row_number() OVER (PARTITION BY tql_q0_k0) AS tql_q0_m FROM (SELECT tql_c0 AS tql_q0_k0, toNullable(tql_c1) AS tql_q0_0 FROM "
             + "(SELECT service AS tql_c0, count(*) AS tql_c1 FROM events WHERE timestamp >= {from:DateTime64(9)} AND (template_hash = toFloat64({tql0:String})) GROUP BY tql_c0) AS tql_s LIMIT 100001) AS tql_q0_r) AS tql_q0_c "
-            + "WHERE throwIf(tql_q0_n > 100000, 'TELLTAIL_JOIN_ROWS_EXCEEDED') = 0) AS tql_q0 ON if(timestamp = timestamp, service, NULL) = tql_q0.tql_q0_k0 "
+            + "WHERE throwIf(tql_q0_n > 100000, 'TELLTAIL_JOIN_ROWS_EXCEEDED') = 0 AND (tql_q0_m = 1)) AS tql_q0 ON if(timestamp = timestamp, service, NULL) = tql_q0.tql_q0_k0 "
             + "WHERE timestamp >= {from:DateTime64(9)} AND (level = {tql1:String}) AND coalesce(arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_q0_0))])[1] > toFloat64({tql2:String}), false) GROUP BY tql_c0) AS tql_s "
             + "ORDER BY arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c1))])[1] DESC NULLS LAST, tql_c0 ASC NULLS LAST LIMIT {limit:UInt32}",
             statement.Sql);
@@ -220,7 +220,7 @@ public sealed class JoinTests
     }
 
     // A time key matches the time itself; a number (or an attribute's JSON) its text. A joined query with a limit (of at
-    // most TqlParser.MaxLimit rows) keeps its order and needs no count.
+    // most TqlParser.MaxLimit rows) keeps its order and needs no count; groups of the same key text are one row.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -233,8 +233,8 @@ public sealed class JoinTests
         Assert.Contains("AS tql_q0_k1, " + (clickHouse ? "toNullable(tql_c2)" : "tql_c2") + " AS tql_q0_0 FROM", sql, StringComparison.Ordinal);
         Assert.Contains(") AS tql_q0 ON tql_c0 = tql_q0.tql_q0_k0 AND coalesce(", sql, StringComparison.Ordinal);
         Assert.Contains("DESC NULLS LAST, tql_c0 ASC, ", sql, StringComparison.Ordinal);
-        Assert.Contains("LIMIT 10) AS tql_q0 ON", sql, StringComparison.Ordinal);
-        Assert.DoesNotContain("row_number", sql, StringComparison.Ordinal);
+        Assert.Contains("LIMIT 10) AS tql_q0_r) AS tql_q0_c WHERE tql_q0_m = 1) AS tql_q0 ON", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("tql_q0_n", sql, StringComparison.Ordinal);
     }
 
     // A source that isn't a table (the embedded store's segments and hot table) is written once, read by each query.
@@ -247,7 +247,7 @@ public sealed class JoinTests
 
         Assert.StartsWith($"WITH tql_e AS NOT MATERIALIZED (SELECT * FROM {Source}) SELECT ", sql, StringComparison.Ordinal);
         Assert.Single(sql.Split("read_parquet")[1..]);
-        Assert.Contains("FROM tql_e LEFT JOIN (SELECT * FROM (SELECT *, row_number() OVER () AS tql_q0_n FROM (SELECT tql_c0 AS tql_q0_k0, tql_c1 AS tql_q0_0 FROM (SELECT service AS tql_c0, count(*) AS tql_c1 FROM tql_e WHERE timestamp >= $from AND", sql, StringComparison.Ordinal);
+        Assert.Contains("FROM tql_e LEFT JOIN (SELECT * FROM (SELECT *, row_number() OVER () AS tql_q0_n, row_number() OVER (PARTITION BY tql_q0_k0) AS tql_q0_m FROM (SELECT tql_c0 AS tql_q0_k0, tql_c1 AS tql_q0_0 FROM (SELECT service AS tql_c0, count(*) AS tql_c1 FROM tql_e WHERE timestamp >= $from AND", sql, StringComparison.Ordinal);
         Assert.DoesNotContain("WITH", SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1").Sql, StringComparison.Ordinal);
         Assert.DoesNotContain("WITH", SqlTranslator.TranslateAggregate(TqlParser.ParseAggregate("| stats count(*)"), DuckDbDialect.Instance, Source, [], "1").Sql, StringComparison.Ordinal);
     }
