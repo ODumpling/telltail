@@ -200,7 +200,7 @@ public sealed partial class ClickHouseEventStore
     /// <summary>
     /// The metric that shows the memory of the server's cgroup (<c>CGroupMemoryTotal</c> in system.asynchronous_metrics):
     /// a container's memory limit (#357). ClickHouse 24.x in a memory-limited container may show its host's memory as its
-    /// <see cref="ServerMemorySetting"/> (24.3 capped at 2 GiB showed 13.9 GB), so the store takes the lower of that and
+    /// <see cref="ServerMemorySetting"/> (24.3 capped at 2 GiB showed 14.9 GB), so the store takes the lower of that and
     /// nine tenths of this, the share of its memory a server takes by default, as <see cref="ServerMemoryLimit"/>. Read
     /// when the store opens, in a read of its own: a release without it, a user that may not read it, or a read that
     /// fails or stalls leaves the setting as read.
@@ -244,9 +244,10 @@ public sealed partial class ClickHouseEventStore
     /// passed, until a quarter, 3 of 3.
     /// <para>
     /// The divisor (#357), measured at the default 512 MiB in containers of 4 cores (<c>ClickHouseSmallServerTests</c>,
-    /// trace search unless named; 5 runs a cell, each from a server at rest, one data set at a time; a quarter, a third
-    /// and half of the server's limit against no batches). A cell passes when every run finishes, with the result without
-    /// batches, at a peak of at most 75% of the server's limit; "off" sends no batches (the room is under the limit):
+    /// trace search unless named; each run from a server at rest, one data set at a time; a quarter, a third and half of
+    /// the server's limit against no batches). A cell passes when every run finishes, with the result without batches, at
+    /// a peak of at most 75% of the server's limit; "off" sends no batches (the room is under the limit). At 4 GiB, 5 runs
+    /// a cell after one without batches; at 2 GiB, 5 runs of each, taking turns:
     /// </para>
     /// <list type="table">
     /// <listheader><term>25.8</term><description>No batches | ÷4 | ÷3 | ÷2</description></listheader>
@@ -255,19 +256,21 @@ public sealed partial class ClickHouseEventStore
     /// <item><term>4 GiB, 10M spans</term><description>694 MiB in 8.8 s | 683 to 736 MiB in 3.3 to 4.8 s | 694 to 727 MiB in 3.0 to 3.5 s, all passed</description></item>
     /// <item><term>4 GiB, operations ranking, 1M operations with 2 KiB names</term><description>704 MiB | 628 to 819 MiB | 625 to 651 MiB, all passed</description></item>
     /// <item><term>4 GiB, service map, 10M spans</term><description>2,021 MiB in 40 s | 1,380 to 1,501 MiB in 21 to 25 s | 1,426 to 1,475 MiB, all passed</description></item>
-    /// <item><term>2 GiB, 4,500 keys of 128 KiB</term><description>882 MiB, passed | off | 4 of 5 (241, the server's total) | 4 of 5 (241)</description></item>
-    /// <item><term>2 GiB, 3,500 keys of 128 KiB</term><description>1,146 MiB, passed | off | 5 of 5, 1,066 to 1,210 MiB | 1 of 5 (241)</description></item>
-    /// <item><term>2 GiB, 10M spans</term><description>694 MiB in 10.3 s, passed | off | 694 to 731 MiB in 3.0 to 3.1 s, passed | 694 to 847 MiB in 3.0 to 3.4 s, passed</description></item>
-    /// <item><term>2 GiB, operations ranking and service map</term><description>failed (241) without batches and with them</description></item>
+    /// <item><term>2 GiB, 4,500 keys of 128 KiB</term><description>1 run of 5 failed (241, the server's total) | off | 5 of 5 passed, 855 to 890 MiB | 1 of 5 failed (241)</description></item>
+    /// <item><term>2 GiB, 3,500 keys of 128 KiB</term><description>5 of 5 passed, 1,146 to 1,210 MiB | off | 1 of 5 failed (241) | 4 of 5 failed (241)</description></item>
+    /// <item><term>2 GiB, 10M spans</term><description>694 to 748 MiB in 6.4 to 11.5 s, passed | off | 694 to 844 MiB in 3.0 to 3.5 s, passed | 694 to 728 MiB in 3.1 to 3.4 s, passed</description></item>
+    /// <item><term>2 GiB, operations ranking and service map</term><description>failed (241) without batches (4 or 5 runs of 5) and with them (every run)</description></item>
     /// </list>
     /// <para>
-    /// So a third and half failed on 25.8 at 2 GiB where no batches passed (two earlier passes agreed: 3 of 5 and 2 of 5,
-    /// then 4 of 5 and 5 of 5, for 4,500 keys), and the divisor stays 4. At 1 GiB every divisor measured leaves no room
-    /// (half of 921 MiB is under 512 MiB); there the seeding inserts themselves failed (241). 24.8 stopped answering
-    /// mid-query (the connection closed) in its 4 GiB service map, with or without batches, and in its first 2 GiB search
-    /// (4,500 keys: 1,470 MiB without batches, 80% of its limit), so most of its cells weren't measured; at 4 GiB its
-    /// searches passed at every divisor (10M spans: 2,203 to 2,355 MiB). Two 10M-span searches at once at 2 GiB on 25.8
-    /// (reported, not gating): one of the two failed (241) with no batches, ÷4 and ÷3, both with ÷2.
+    /// So the divisor stays 4: at 2 GiB a server with 25.8 is at the edge of its memory for wide keys either way (with no
+    /// batches, 1 run of 5 failed for 4,500), but half failed 4 runs of 5 for 3,500 keys where no batches passed every
+    /// run, a third failed 1 there, and the ranking and the map fail with every share. Three earlier passes agreed (a third
+    /// and half each failed runs of a wide-key search whose single run without batches passed). At 1 GiB every divisor
+    /// measured leaves no room (half of 921 MiB is under 512 MiB); there the seeding inserts themselves failed (241). 24.8
+    /// stopped answering mid-query (the connection closed) in its 4 GiB service map, with or without batches, and in its
+    /// first 2 GiB search (4,500 keys: 1,470 MiB without batches, 80% of its limit), so most of its cells weren't measured;
+    /// at 4 GiB its searches passed at every divisor (10M spans: 2,203 to 2,355 MiB). Two 10M-span searches at once at
+    /// 2 GiB on 25.8 (reported, not gating): one or both failed (241) with no batches and with every share.
     /// </para>
     /// </summary>
     internal long BatchRoom => Lowest(QueryMemoryLimit / 2, ServerRoomDivisor > 0 ? ServerMemoryLimit / ServerRoomDivisor : 0);
@@ -276,11 +279,12 @@ public sealed partial class ClickHouseEventStore
     /// The spill limits (<see cref="ClickHouseOptions"/> names) whose key batches <see cref="BatchRoom"/> turns off, as
     /// found when the store opened: on a server whose aggregations spill by the query's memory
     /// (<see cref="SpillAggregationsByKeys"/>), a limit with no room above it (#357). Their queries run as before #321:
-    /// on such a server a 10M-span trace search took about 12.5 s, against 3 to 3.8 s with batches. For the server's
-    /// startup log, with <see cref="BatchesOnAtOrBelow"/>; empty where batches run, or aren't sent.
+    /// on 25.8 with 2 GiB a 10M-span trace search took 6.4 to 11.5 s, against 3.0 to 3.5 s with batches until twice the limit. For the server's
+    /// startup log, with <see cref="BatchesOnAtOrBelow"/>; empty where batches run, or aren't sent, or where no limit
+    /// TellTail takes (at least <see cref="ClickHouseOptions.MinSpillBytes"/>) would turn them on.
     /// </summary>
     public IReadOnlyList<string> SpillLimitsWithoutBatches =>
-        SpillAggregationsByKeys && BatchRoom > 0
+        SpillAggregationsByKeys && BatchesOnAtOrBelow >= ClickHouseOptions.MinSpillBytes
             ? [.. new (string Name, long Bytes)[]
                 {
                     (nameof(ClickHouseOptions.TraceSpillBytes), TraceSpillBytes),

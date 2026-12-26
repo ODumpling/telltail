@@ -58,7 +58,7 @@ public sealed class ClickHouseSmallServerTests
     [InlineData(Release258)]
     public async Task A_server_capped_at_2_GiB_has_a_limit_of_at_most_2_GiB_whatever_memory_its_host_has(string image)
     {
-        // 24.3 in a container capped at 2 GiB showed the host's memory as max_server_memory_usage (13.9 GB): the store
+        // 24.3 in a container capped at 2 GiB showed the host's memory as max_server_memory_usage (14.9 GB): the store
         // takes nine tenths of the cgroup's memory where that is lower.
         await using var server = await StartAsync(image, 2 * GiB);
         using var store = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = server.ConnectionString("d" + Guid.NewGuid().ToString("N")) }, Ct);
@@ -178,11 +178,11 @@ public sealed class ClickHouseSmallServerTests
     [Fact]
     public async Task The_server_s_room_for_key_batches_is_measured()
     {
-        // Per release and server size, each shape once without batches (the store's shape where the room leaves none),
-        // then 5 times per divisor whose room sends batches (a divisor whose threshold another already ran shares its
-        // runs). A cell passes when every run finishes, without MEMORY_LIMIT_EXCEEDED (241), with the result of the run
-        // without batches, and at a peak of at most 75% of the server's limit; a divisor whose room sends no batches at a
-        // size is the run without them there.
+        // Per release and server size, each shape 5 times without batches (the store's shape where the room leaves none)
+        // and 5 times per divisor whose room sends batches (a divisor whose threshold another already ran shares its
+        // runs), taking turns. A cell passes when every run finishes, without MEMORY_LIMIT_EXCEEDED (241), with the
+        // result of the runs without batches, and at a peak of at most 75% of the server's limit; a divisor whose room
+        // sends no batches at a size is the runs without them there.
         if (Environment.GetEnvironmentVariable(MatrixVariable) is null)
         {
             Assert.Skip($"Set {MatrixVariable} to run the matrix (about an hour).");
@@ -237,22 +237,46 @@ public sealed class ClickHouseSmallServerTests
 
                     using var seededStore = seeded.Store;
                     var limit = seeded.Store.ServerMemoryLimit;
+                    if (limit <= 0)
+                    {
+                        // No limit read: a room of 0 would send batches until twice the limit, not none.
+                        Report($"| {version} | {size / GiB} GiB | | {data}: the server's memory limit wasn't read, not measured |");
+                        continue;
+                    }
+
                     foreach (var shape in Shapes.Where(s => s.Data == data))
                     {
                         var (store, connectionString) = seeded;
-                        var cells = new List<string>();
-                        store.ServerRoomDivisor = Math.Max(1, limit);
-                        var free = await RunAsync(connectionString, store, shape);
-                        if (free.Result is { } result)
-                        {
-                            expected.TryAdd(shape.Name, result);
-                        }
-
-                        cells.Add(Cell([free], limit, expected.GetValueOrDefault(shape.Name)));
-                        var byThreshold = new Dictionary<long, string>();
+                        // No batches first, then each threshold a divisor sends (a divisor whose threshold another sends
+                        // shares its runs), taking turns run by run so that no setting always runs first or last.
+                        var settings = new List<(long Divisor, long? Threshold, List<Run> Results)> { (Math.Max(1, limit), null, []) };
                         foreach (var divisor in divisors)
                         {
-                            store.ServerRoomDivisor = divisor;
+                            var threshold = Math.Min(2 * SpillBytes, limit / divisor);
+                            if (threshold > SpillBytes && settings.All(s => s.Threshold != threshold))
+                            {
+                                settings.Add((divisor, threshold, []));
+                            }
+                        }
+
+                        for (var i = 0; i < runs; i++)
+                        {
+                            foreach (var (divisor, _, results) in settings)
+                            {
+                                store.ServerRoomDivisor = divisor;
+                                var run = await RunAsync(connectionString, store, shape);
+                                results.Add(run);
+                                if (divisor == settings[0].Divisor && run.Result is { } result)
+                                {
+                                    expected.TryAdd(shape.Name, result);
+                                }
+                            }
+                        }
+
+                        var reference = expected.GetValueOrDefault(shape.Name);
+                        var cells = new List<string> { Cell(settings[0].Results, limit, reference) };
+                        foreach (var divisor in divisors)
+                        {
                             var threshold = Math.Min(2 * SpillBytes, limit / divisor);
                             if (threshold <= SpillBytes)
                             {
@@ -260,23 +284,10 @@ public sealed class ClickHouseSmallServerTests
                                 continue;
                             }
 
-                            if (byThreshold.TryGetValue(threshold, out var same))
-                            {
-                                cells.Add(same);
-                                continue;
-                            }
-
-                            var results = new List<Run>();
-                            for (var i = 0; i < runs; i++)
-                            {
-                                results.Add(await RunAsync(connectionString, store, shape));
-                            }
-
+                            var results = settings.Single(s => s.Threshold == threshold).Results;
                             Assert.All(results.Where(r => r.Spill is not null), r => Assert.Equal(threshold, r.Spill!.Value.AggregationKeyBytes));
-                            var cell = Cell(results, limit, expected.GetValueOrDefault(shape.Name), threshold);
-                            byThreshold[threshold] = cell;
-                            cells.Add(cell);
-                            if (!Passes(results, limit, expected.GetValueOrDefault(shape.Name)))
+                            cells.Add(Cell(results, limit, reference, threshold));
+                            if (!Passes(results, limit, reference))
                             {
                                 failed.Add($"{version}, {size / GiB} GiB, {shape.Name}, ÷{divisor}");
                             }

@@ -756,7 +756,7 @@ public sealed class ClickHouseSpillSettingsTests
     }
 
     [Theory]
-    // 24.x in a container capped at 2 GiB shows its host's memory as its limit (24.3: 13.9 GB): nine tenths of the
+    // 24.x in a container capped at 2 GiB shows its host's memory as its limit (24.3: 14.9 GB): nine tenths of the
     // cgroup's memory, as the server would take of its own (#357).
     [InlineData("13900000000", "2147483648", 1_932_735_283L, 2_147_483_648L)]
     // A fraction, as the metric is a Float64.
@@ -852,6 +852,14 @@ public sealed class ClickHouseSpillSettingsTests
         store.QueryMemoryLimit = 600L << 20;
         Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsWithoutBatches);
         Assert.Equal(150L << 20, store.BatchesOnAtOrBelow);
+        // A cap so low that no limit TellTail takes (at least 1 MiB) would turn them on: nothing to name.
+        store.QueryMemoryLimit = (4L << 20) - 1;
+        Assert.True(store.BatchesOnAtOrBelow < ClickHouseOptions.MinSpillBytes);
+        Assert.Empty(store.SpillLimitsWithoutBatches);
+        store.QueryMemoryLimit = 4L << 20;
+        Assert.Equal(ClickHouseOptions.MinSpillBytes, store.BatchesOnAtOrBelow);
+        Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes), nameof(ClickHouseOptions.ServicePerformanceSpillBytes)], store.SpillLimitsWithoutBatches);
+        store.QueryMemoryLimit = 600L << 20;
         // From 26.9 the server spills aggregations by their own size: no batches to turn off.
         store.SpillAggregationsByKeys = false;
         Assert.Empty(store.SpillLimitsWithoutBatches);
