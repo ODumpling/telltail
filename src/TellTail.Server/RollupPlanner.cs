@@ -140,7 +140,7 @@ public sealed partial class RollupPlanner(
             // As the scoped reads do (ScopedEventQuery).
             access.Demand(AccessNeed.Scoped);
             access.CheckReads(aggregation.Query);
-            aggregation = aggregation with { Query = aggregation.Query with { Where = access.RestrictEvents(aggregation.Query.Where) } };
+            aggregation = aggregation with { Query = aggregation.Query.WithEventFilter(access.RestrictEvents) };
         }
 
         string? name = null;

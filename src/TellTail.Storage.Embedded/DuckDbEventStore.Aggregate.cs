@@ -24,10 +24,14 @@ public sealed partial class DuckDbEventStore
 
         var segments = await ListSegmentsToSearchAsync(
             connection, new EventSearch { From = aggregation.From, To = aggregation.To }, cancellationToken, ranges: aggregation.Ranges);
-        // A piped query's where stages before stats too: ANDed with its filter, they rule segments out as it does.
-        if (await BloomCheckAsync(connection, aggregation.Query.EventCondition, cancellationToken) is { } mayMatch)
+        // A piped query's where stages before stats too: ANDed with its filter, they rule segments out as it does. Not
+        // with a join: its joined query reads the same segments under a filter of its own.
+        if (aggregation.Query.Pipeline is not { } pipeline || !pipeline.Joins.Any())
         {
-            segments = [.. segments.Where(s => mayMatch(s.Path))];
+            if (await BloomCheckAsync(connection, aggregation.Query.EventCondition, cancellationToken) is { } mayMatch)
+            {
+                segments = [.. segments.Where(s => mayMatch(s.Path))];
+            }
         }
 
         segments = await FetchAsync(segments, cancellationToken);
@@ -74,8 +78,22 @@ public sealed partial class DuckDbEventStore
         return await ReadAggregateAsync(command, aggregation.Query.Columns, aggregation.Limit, cancellationToken);
     }
 
-    // An aggregate query's rows, in column order, at most limit (more mark the result truncated).
+    // An aggregate query's rows, in column order, at most limit (more mark the result truncated). A joined query past
+    // its cap stops the query with error()'s message, the translator's marker (not another error quoting the statement: Opus r1).
     private static async Task<AggregateResult> ReadAggregateAsync(
+        DuckDBCommand command, IReadOnlyList<ResultColumn> columns, int limit, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await ReadAggregateRowsAsync(command, columns, limit, cancellationToken);
+        }
+        catch (DuckDBException e) when (e.Message.StartsWith("Invalid Input Error: " + SqlTranslator.JoinRowsMarker, StringComparison.Ordinal))
+        {
+            throw new QueryTooLargeException(SqlTranslator.JoinRowsMessage);
+        }
+    }
+
+    private static async Task<AggregateResult> ReadAggregateRowsAsync(
         DuckDBCommand command, IReadOnlyList<ResultColumn> columns, int limit, CancellationToken cancellationToken)
     {
         var rows = new List<object?[]>();

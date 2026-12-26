@@ -78,9 +78,9 @@ public sealed class ScopedEventQuery(IEventQuery inner, IAccessScopeSource sourc
 
         scope.Demand(AccessNeed.Scoped);
         scope.CheckReads(aggregation.Query);
-        // The query's where is its filter, on the events before any stage: the scope's own properties, parsed apart, are
-        // never a piped query's field of the same name.
-        var query = aggregation.Query with { Where = scope.RestrictEvents(aggregation.Query.Where) };
+        // The query's where is its filter, on the events before any stage (and each joined query's, on the events it reads):
+        // the scope's own properties, parsed apart, are never a piped query's field of the same name.
+        var query = aggregation.Query.WithEventFilter(scope.RestrictEvents);
         return await inner.AggregateAsync(aggregation with { Query = query }, cancellationToken);
     }
 

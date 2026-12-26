@@ -81,6 +81,10 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("tenant != 'a' or @Level = 'Information' | stats count(*) as n by tenant", "a|2")]
     [InlineData("| parse @Message '(\\w+) (\\w+)' as first, second | stats count(*) as n by first | sort first", "order|1;page|1")]
     [InlineData("| eval t = tenant | stats count(*) as n by t", "a|2")]
+    // A joined query reads only allowed rows too (#341): api 1 and web 1 of tenant a, none of tenant b.
+    [InlineData("| join (| stats count(*) as all by @Service) on @Service | stats count(*) as n by @Service, all", "api|1|1;web|1|1")]
+    [InlineData("| join (tenant = 'b' or @Level = 'Information' | stats count(*) as b by tenant) on tenant | stats count(*) as n by b", "2|2")]
+    [InlineData("| stats count(*) as n | join (tenant != 'a' | stats count(*) as others)", "2|0")]
     public async Task Scoped_aggregates_and_piped_queries_count_only_allowed_rows(string query, string expected)
     {
         var data = await Backend.DatasetAsync("access", AccessData());
@@ -101,6 +105,11 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("| parse email '(.*)@' as local | stats count(*) by local")]
     [InlineData("| sort email | limit 1")]
     [InlineData("| fields email")]
+    [InlineData("| join (| stats count(*) as n by email) on email = tenant")]
+    [InlineData("| join (has(email) | stats count(*) as n)")]
+    [InlineData("| join (| stats count(distinct @Resource.host) as hosts)")]
+    [InlineData("| join (| eval e = email | stats count(*) as n by e) on e = @Service")]
+    [InlineData("| join (| stats count(*) as n by @Service) on @Service = email")]
     public async Task Scoped_aggregates_refuse_queries_reading_hidden_attributes(string query)
     {
         var data = await Backend.DatasetAsync("access", AccessData());

@@ -86,7 +86,7 @@ public sealed class DocsReferenceTests
 
         // TqlNames.Keywords is what the lexer treats as reserved words.
         var keywords = (string[])typeof(TqlNames).GetField("Keywords", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "search", "in", "has", "if", "then", "else", "select", "where", "group", "by", "time", "distinct", "having", "order", "asc", "desc", "limit", .. TqlParser.PipeStages, "as", "on"]))
+        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "search", "in", "has", "if", "then", "else", "select", "where", "group", "by", "time", "distinct", "having", "order", "asc", "desc", "limit", .. TqlParser.PipeStages, "as", "on", "left", "inner"]))
         {
             Assert.True(Reference.Contains($"`{keyword}`", StringComparison.Ordinal), $"{Page}: keyword `{keyword}` isn't mentioned.");
         }
@@ -122,6 +122,8 @@ public sealed class DocsReferenceTests
         Assert.Equal($"{TqlParser.MaxParseGroups}", limits["Capturing groups of a `parse` stage's regular expression"]);
         Assert.Equal($"{TqlParser.MaxStats}", limits["`stats` stages in one query"]);
         Assert.Equal($"{QueryLookups.MaxLookups}", limits["`lookup` stages in one query"]);
+        Assert.Equal($"{TqlParser.MaxJoins}", limits["`join` stages in one query"]);
+        Assert.Equal($"{TqlParser.MaxJoinRows}", limits["Rows of a joined query (more fail the query)"]);
         Assert.Equal($"{QueryLookups.MaxRows}", limits["Rows of a table a query looks up"]);
         Assert.Equal($"{QueryLookups.MaxTableBytes / 1024 / 1024} MB", limits["Size of a table a query looks up (as uploaded)"]);
         Assert.Equal($"{QueryLookups.MaxLength / 1024} KB", limits["Lookup table rows one query sends"]);
