@@ -455,6 +455,13 @@ describe('tqlCompletions in piped queries', () => {
     expect(piped('| join (| stats count(*) as total by @Service, Code | fields @Service, @Service as svc, Code, total) on ‸')).toEqual(['@Service', 'svc', 'Code'])
     const aliased = piped('| join (| stats count(*) as total by @Service, Code | fields @Service, @Service as svc, Code, total) on @Service, Code | where ‸')
     expect(aliased).toEqual(expect.arrayContaining(['svc', 'total']))
+    // A key's eval name, kept by fields; a key written quoted or in parentheses is the key (Sol r3).
+    expect(piped('| join (| stats count(*) as n by @Service | eval svc = @Service | fields svc, n) ‸')).toEqual(['on'])
+    expect(piped('| join (| stats count(*) as n by @Service | eval svc = @Service | fields svc, n) on ‸')).toEqual(['svc'])
+    expect(piped('| join (| stats count(*) as n by @Service | eval svc = 1 | fields svc, n) on ‸')).toEqual([])
+    expect(piped('| join (| stats count(*) as n by @Service as svc, Host) on `svc` = @Service, ‸')).toEqual(['Host'])
+    expect(piped('| join (| stats count(*) as n by @Service, Host) on (@Service), ‸')).toEqual(['Host'])
+    expect(piped('| join (| stats count(*) as n by @Service as svc, Host) on `svc` = @Service, Host | where ‸')).not.toContain('svc')
     // Its columns after its fields: a key under its as name (Sol r1).
     expect(piped('| join (| stats count(*) as n by @Service | fields @Service as svc, n) on ‸')).toEqual(['svc'])
     const renamed = piped('| join (| stats count(*) as n, max(Elapsed) as top by @Service | fields @Service as svc, n) on svc | where ‸')

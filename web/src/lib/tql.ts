@@ -715,29 +715,49 @@ function joinedQuery(stage: Token[]): { tokens: Token[]; rest: Token[] } | undef
 
 /**
  * A joined query's columns (its fields after its last stage), and of those its last stats' keys: each column's name → the
- * key it holds (its name in that stats), so two names of one key are one key (Sol r2).
+ * key it holds (its name in that stats), so two names of one key are one key (Sol r2), through eval and fields (Sol r3).
  */
 function joinedColumns(tokens: Token[]): { columns: string[]; keys: Map<string, string> } {
   let columns: string[] = []
-  let keys = new Map<string, string>()
+  // Every name of a key so far (an eval's too), whether a column or not.
+  let aliases = new Map<string, string>()
+  const keyOfName = (text: string) => [...aliases].find(([label]) => sameName(label, text))?.[1]
   const pipes = pipesOf(tokens)
   pipes.forEach((pipe, k) => {
     const name = stageName(tokens[pipe + 1])
     const stage = tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length)
     if (name === 'stats') {
       columns = []
-      keys = new Map(stageParts(name, stage).flatMap((part) => (part.keys ? keyName(part) : [])).map((key) => [key, key]))
+      aliases = new Map(stageParts(name, stage).flatMap((part) => (part.keys ? keyName(part) : [])).map((key) => [key, key]))
+    }
+    if (name === 'eval') {
+      // name = <a key's name>: another name of it; a name given anything else is no longer one.
+      for (const { tokens: [defined, equals, ...value] } of stageParts(name, stage)) {
+        if (defined?.type !== 'name' || equals?.text !== '=') continue
+        for (const label of [...aliases.keys()]) if (sameName(label, defined.text)) aliases.delete(label)
+        const key = keyOfName(joined(unwrapped(value)))
+        if (key !== undefined) aliases.set(defined.text, key)
+      }
     }
     if (name === 'fields') {
       // Its columns are the rows' now: each named by its as name, or as written; a key under another name is still one (Sol r1).
       const parts = stageParts(name, stage).map((part) => ({ written: joined(unwrapped(part.tokens)), name: part.name?.text }))
       columns = parts.map((part) => part.name ?? part.written)
-      keys = new Map(parts.flatMap((part) => (keys.has(part.written) ? [[part.name ?? part.written, keys.get(part.written)!] as const] : [])))
+      aliases = new Map(parts.flatMap((part) => {
+        const key = keyOfName(part.written)
+        return key === undefined ? [] : [[part.name ?? part.written, key] as const]
+      }))
       return
     }
     columns = [...new Set([...columns, ...stageFields(name, stage).map(([label]) => label)])]
   })
-  return { columns, keys }
+  return { columns, keys: new Map([...aliases].filter(([label]) => columns.some((column) => sameName(column, label)))) }
+}
+
+/** Whether two names, as written, are one: a name quoted with backticks is the name (`svc` is svc). */
+function sameName(a: string, b: string): boolean {
+  const bare = (text: string) => (/^`(?:[^`]|``)*`$/.test(text) ? text.slice(1, -1).replaceAll('``', '`') : text)
+  return bare(a) === bare(b)
 }
 
 /** A join's on, split at the commas outside parentheses: each key [= value]; [] without on. */
@@ -828,8 +848,8 @@ function stageFields(stage: string, tokens: Token[]): [label: string, detail: st
       const query = joinedQuery(tokens)
       if (!query) return []
       const { columns } = joinedColumns(query.tokens)
-      const matched = new Set(joinOn(query.rest).map((part) => joined(keyOf(part))))
-      return columns.filter((label) => !matched.has(label)).map((label) => [label, 'field'] as [string, string])
+      const matched = joinOn(query.rest).map((part) => joined(unwrapped(keyOf(part))))
+      return columns.filter((label) => !matched.some((key) => sameName(label, key))).map((label) => [label, 'field'] as [string, string])
     }
     default:
       return []
@@ -940,7 +960,7 @@ function joinSlot(tokens: Token[], text: string): ReturnType<typeof stageSlot> {
   const part = parts.at(-1)!
   if (part.length === 0) {
     // The keys not yet matched, by any of their names.
-    const used = new Set(parts.slice(0, -1).map((p) => keys.get(joined(keyOf(p)))))
+    const used = new Set(parts.slice(0, -1).map((p) => [...keys].find(([label]) => sameName(label, joined(unwrapped(keyOf(p)))))?.[1]))
     return [...keys].filter(([, key]) => !used.has(key)).map(([label]) => label)
   }
   const equals = keyOf(part).length
