@@ -178,7 +178,7 @@ internal sealed partial class TenantRedisUsers(
                 {
                     await SweepAsync(stoppingToken);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                 {
                     // Whatever a node (or a proxy before it) answers: never the host's end, the next sweep tries again.
                     LogSweepCrashed(ex);
