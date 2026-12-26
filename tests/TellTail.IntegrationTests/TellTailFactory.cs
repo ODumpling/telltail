@@ -287,14 +287,16 @@ public class TellTailFactory : WebApplicationFactory<Program>
     }
 
     /// <summary>
-    /// Posts <paramref name="events"/> to the JSON ingest API with <paramref name="client"/>, then waits until the
-    /// committed-events listeners (<see cref="ICommittedEventsListener"/>: the late events' hours for rollups, the live
-    /// tail, ...) have been handed them. An ingest is acknowledged once its events are stored, before the listeners run
-    /// (<see cref="BatchWriter"/>), so a test that reads what they did with an ingest's events waits for this first.
+    /// Posts <paramref name="events"/> to the JSON ingest API with <paramref name="client"/>, then waits until every
+    /// committed-events listener's <see cref="ICommittedEventsListener.OnCommitted"/> has returned for them. An ingest is
+    /// acknowledged once its events are stored, before the listeners run (<see cref="BatchWriter"/>), so a test that reads
+    /// what a listener does there (the late events' hours for rollups: <see cref="RollupLateEvents"/>) waits for this
+    /// first. A listener that queues its work on (error groups, forwarding, the live tail) needs its own wait too.
     /// </summary>
     /// <remarks>
     /// Waits for as many more events as the response says were ingested: one made meanwhile, or one before it that didn't
-    /// wait, can end the wait early.
+    /// wait, can end the wait early. Every event must be stored: not for ingest filters or pipelines that drop events, nor
+    /// a tenant's host (its app has no such listener).
     /// </remarks>
     public async Task IngestJsonAsync(HttpClient client, object events)
     {
