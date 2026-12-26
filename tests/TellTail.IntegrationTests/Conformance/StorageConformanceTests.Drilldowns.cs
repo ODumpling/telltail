@@ -356,7 +356,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             filters = new[] { new { property = "Name", @operator = "=", value = "O'Brien" } },
         });
         var where = result.GetProperty("drilldown").GetProperty("where").GetString();
-        Assert.Equal("(@Service in ['api', 'web']) and (Name = 'O''Brien')", where);
+        Assert.Equal("@Service in ['api', 'web'] and Name = 'O''Brien'", where);
         Assert.Equal("[[500,2]]", result.GetProperty("rows").GetRawText());
         var drilled = await DrilldownQueryAsync(data, new { query = $"select count(*) where {where} and Status = 500" });
         Assert.Equal("[[2]]", drilled.GetProperty("rows").GetRawText());

@@ -32,21 +32,21 @@ public abstract partial class StorageConformanceTests<TBackend>
     [Theory]
     // v set to All (null): the comparisons on it are left out, whatever the operator, under not too.
     [InlineData("select count(*) where not (@Service = {{v}})", null, "select count(*)", "[[5]]")]
-    [InlineData("select count(*) where @Service != {{v}} and @Level = 'Error'", null, "select count(*) where (@Level = 'Error')", "[[2]]")]
-    [InlineData("select count(*) where not (@Service = {{v}} or @Level = 'Error')", null, "select count(*) where (not (@Level = 'Error'))", "[[3]]")]
+    [InlineData("select count(*) where @Service != {{v}} and @Level = 'Error'", null, "select count(*) where @Level = 'Error'", "[[2]]")]
+    [InlineData("select count(*) where not (@Service = {{v}} or @Level = 'Error')", null, "select count(*) where not @Level = 'Error'", "[[3]]")]
     [InlineData("select sum(if @Service = {{v}} then Elapsed else 0)", null, "select sum(Elapsed + 0)", "[[470]]")]
-    [InlineData("select count(*) where (if @Service = {{v}} then Elapsed else 0) > 60", null, "select count(*) where ((Elapsed + 0) > 60)", "[[2]]")]
+    [InlineData("select count(*) where (if @Service = {{v}} then Elapsed else 0) > 60", null, "select count(*) where Elapsed + 0 > 60", "[[2]]")]
     [InlineData("select count(*) group by if @Service = {{v}} then @Service else 'other'", null, "select count(*) group by @Service", null)]
     [InlineData("select count(*) group by if @Service = {{v}} then Elapsed else 0", null, "select count(*) group by Elapsed + 0", null)]
     // With a value.
-    [InlineData("select sum(if @Service = {{v}} then Elapsed else 0)", "api", "select sum(if (@Service = 'api') then Elapsed else 0)", "[[400]]")]
+    [InlineData("select sum(if @Service = {{v}} then Elapsed else 0)", "api", "select sum(if @Service = 'api' then Elapsed else 0)", "[[400]]")]
     [InlineData("select count(*) where not (@Service = {{v}} or @Level = 'Error')", "api", null, "[[2]]")]
     [InlineData("select count(*) where @Service != {{v}}", "api", null, "[[3]]")]
     // A value that reads as a number matches the number and the text; a text one only text.
-    [InlineData("select count(*) where Status = {{v}}", "500", "select count(*) where (Status in [500, '500'])", "[[2]]")]
-    [InlineData("select count(*) where Status in {{v}}", "404x", "select count(*) where (Status in ['404x'])", "[[1]]")]
+    [InlineData("select count(*) where Status = {{v}}", "500", "select count(*) where Status in [500, '500']", "[[2]]")]
+    [InlineData("select count(*) where Status in {{v}}", "404x", "select count(*) where Status in ['404x']", "[[1]]")]
     [InlineData("select count(*) where Status != {{v}}", "500", null, "[[3]]")]
-    [InlineData("select count(*) where Status >= {{v}}", "404", "select count(*) where (Status >= 404)", "[[2]]")]
+    [InlineData("select count(*) where Status >= {{v}}", "404", "select count(*) where Status >= 404", "[[2]]")]
     // An order by key that is the group key holding a variable: with All folded, with one value and with several (the
     // same in list in both clauses).
     [InlineData("select count(*) group by if @Service = {{v}} then @Service else 'other' order by if @Service = {{v}} then @Service else 'other'", null, "select count(*) group by @Service order by @Service", null)]
@@ -113,7 +113,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("""[["a",2],["b",3]]""", bound.GetProperty("rows").GetRawText());
 
         var text = bound.GetProperty("query").GetString();
-        Assert.Equal("select count(*) group by if (@Level = 'Error') then 'a' else 'b' order by if (@Level = 'Error') then 'a' else 'b'", text);
+        Assert.Equal("select count(*) group by if @Level = 'Error' then 'a' else 'b' order by if @Level = 'Error' then 'a' else 'b'", text);
         Assert.Equal(bound.GetProperty("rows").GetRawText(), (await VariableQueryAsync(new { query = text })).GetProperty("rows").GetRawText());
     }
 
@@ -131,7 +131,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("[[2]]", bound.GetProperty("rows").GetRawText());
 
         var text = bound.GetProperty("query").GetString()!;
-        Assert.StartsWith("select count(*) where ((if ((@Level = 'Error') and (Status != 1000) and (Status != 1001) and ", text, StringComparison.Ordinal);
+        Assert.StartsWith("select count(*) where if @Level = 'Error' and Status != 1000 and Status != 1001 and ", text, StringComparison.Ordinal);
         Assert.Equal("[[2]]", (await VariableQueryAsync(new { query = text })).GetProperty("rows").GetRawText());
     }
 

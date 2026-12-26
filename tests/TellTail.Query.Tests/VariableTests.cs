@@ -71,14 +71,14 @@ public sealed class VariableTests
     [Theory]
     [InlineData("select count(*) where not (@Service = {{v}})", "select count(*)")]
     [InlineData("select sum(if @Service = {{v}} then Elapsed else 0)", "select sum(Elapsed + 0)")]
-    [InlineData("select sum(if @Service = {{v}} and @Level = 'Error' then 1 else 0)", "select sum(if (@Level = 'Error') then 1 else 0)")]
+    [InlineData("select sum(if @Service = {{v}} and @Level = 'Error' then 1 else 0)", "select sum(if @Level = 'Error' then 1 else 0)")]
     [InlineData("select sum(if not (@Service = {{v}}) then Elapsed else 0)", "select sum(Elapsed + 0)")]
-    [InlineData("select count(*) where (if @Service = {{v}} then Elapsed else 0) > 5", "select count(*) where ((Elapsed + 0) > 5)")]
-    [InlineData("select count(*) where (if @Service = {{v}} then @EventType else 0) > 5", "select count(*) where (@EventType > 5)")]
+    [InlineData("select count(*) where (if @Service = {{v}} then Elapsed else 0) > 5", "select count(*) where Elapsed + 0 > 5")]
+    [InlineData("select count(*) where (if @Service = {{v}} then @EventType else 0) > 5", "select count(*) where @EventType > 5")]
     [InlineData("select count(*) group by if @Service = {{v}} then @Service else 'other'", "select count(*) group by @Service")]
     [InlineData("select count(*) group by if Name = {{v}} then Name else 'other'", "select count(*) group by substring(Name, 0)")]
     [InlineData("select count(*) group by @Service order by sum(if @Service = {{v}} then Elapsed else 0) desc", "select count(*) group by @Service order by sum(Elapsed + 0) desc")]
-    [InlineData("select count(*) group by @Service having count(*) > 1 and not (count(*) = {{v}})", "select count(*) group by @Service having (count(*) > 1)")]
+    [InlineData("select count(*) group by @Service having count(*) > 1 and not (count(*) = {{v}})", "select count(*) group by @Service having count(*) > 1")]
     [InlineData("select max(Elapsed * (if @Service = {{v}} then 2 else 1))", "select max(Elapsed * 2)")]
     public void All_prints_a_query_that_parses_again(string query, string expected)
     {
@@ -266,12 +266,12 @@ public sealed class VariableTests
         var parsed = TqlParser.ParseAggregate(query, variables: Vars(("v", ["api"])));
         var printed = parsed.ToQueryText();
         Assert.Equal(printed, TqlParser.ParseAggregate(printed).ToQueryText());
-        Assert.StartsWith("select count(*) where ((@Service = 'api') and (@Service = 'api') and", printed, StringComparison.Ordinal);
+        Assert.StartsWith("select count(*) where @Service = 'api' and @Service = 'api' and", printed, StringComparison.Ordinal);
         Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(parsed.ToString()));
 
         Assert.Equal("(((a = 1) and (b = 2)) and (c = 3))", TqlParser.Parse("a = 1 and b = 2 and c = 3").ToString());
-        Assert.Equal("((a = 1) and (b = 2) and (c = 3))", TqlParser.Parse("a = 1 and b = 2 and c = 3").ToQueryText());
-        Assert.Equal("((a = 1) or ((b = 2) and (c = 3) and (d = 4)) or (e = 5))", TqlParser.Parse("a = 1 or b = 2 and c = 3 and d = 4 or e = 5").ToQueryText());
+        Assert.Equal("a = 1 and b = 2 and c = 3", TqlParser.Parse("a = 1 and b = 2 and c = 3").ToQueryText());
+        Assert.Equal("a = 1 or b = 2 and c = 3 and d = 4 or e = 5", TqlParser.Parse("a = 1 or b = 2 and c = 3 and d = 4 or e = 5").ToQueryText());
     }
 
     [Fact]
@@ -519,7 +519,7 @@ public sealed class VariableTests
     {
         var query = TqlParser.ParseAggregate("select sum(if @Service = {{v}} and @Level = 'Error' then 1 else 0)", variables: Vars(("v", null)));
         Assert.Equal("sum(if ((@Service = {{v}}) and (@Level = 'Error')) then 1 else 0)", query.Columns[0].Name);
-        Assert.Equal("select sum(if (@Level = 'Error') then 1 else 0)", query.ToQueryText());
+        Assert.Equal("select sum(if @Level = 'Error' then 1 else 0)", query.ToQueryText());
 
         // Outside an if, the part on All is left out as before.
         Assert.Equal("(@Level = 'Error')", Where("select count(*) where @Service = {{v}} and @Level = 'Error'", Vars(("v", null))));
@@ -597,7 +597,7 @@ public sealed class VariableTests
         var withoutAll = $"select count(*) where (if {string.Join($" {op} ", terms.Where(t => t != "a = {{v}}"))} then 1 else 0) = 1";
         var expected = TqlParser.ParseAggregate(withoutAll);
         Assert.Equal(expected.ToQueryText(), parsed.ToQueryText());
-        Assert.Equal(4, Depth(parsed.ToQueryText()));
+        Assert.Equal(1, Depth(parsed.ToQueryText())); // the if's, as a side of =
         _ = TqlParser.ParseAggregate(parsed.ToQueryText());
 
         var expectedCondition = Assert.IsType<Conditional>(Assert.IsType<ValueComparison>(expected.Where).Left).Condition;
@@ -631,7 +631,7 @@ public sealed class VariableTests
     [InlineData("a = 1 or a = {{v}} and a = 2", "a = 1 or a = 2")]
     [InlineData("(a = 1 or a = {{v}}) and a = 2", "a = 1 and a = 2")]
     [InlineData("(a = 1 and a = {{v}}) or (a = 2 and a = 3)", "a = 1 or (a = 2 and a = 3)")]
-    [InlineData("a = 0 and (a = {{v}} or (a = 1 and a = 2))", "a = 0 and a = 1 and a = 2")]
+    [InlineData("a = 0 and (a = {{v}} or (a = 1 and a = 2))", "a = 0 and (a = 1 and a = 2)")]
     public void A_rest_keeps_its_precedence(string condition, string runs)
     {
         var parsed = TqlParser.ParseAggregate($"select sum(if {condition} then 1 else 0)", variables: Vars(("v", null)));
