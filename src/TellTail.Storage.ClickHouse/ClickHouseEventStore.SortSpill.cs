@@ -114,9 +114,10 @@ public sealed partial class ClickHouseEventStore
     /// its range: at 512 MiB, about 6 million candidate traces in memory on ClickHouse 26.11 (where it can't spill them)
     /// and 10 million on 25.8 (87 and 52 bytes a trace id, in a set of 120,000). It counts the set's memory while it is
     /// in memory: from ClickHouse 26.10 the set spills to disk before it reaches the cap (<see cref="ExternalSetSetting"/>),
-    /// and a spilled set still counts 16 bytes an id against the cap as it merges its parts back (an accounting of ids on
-    /// disk, not memory the query holds), so the cap refuses one of about 5 times as many. A server whose profile rejects
-    /// either gets the query again without both, as for the spill settings.
+    /// and a set spilled while it is built still counts 16 bytes an id against the cap as it merges its parts back (an
+    /// accounting of ids on disk, not memory the query holds), so the cap refuses one of about 5 times as many (one
+    /// spilled once built already fit, and isn't checked again). A server whose profile rejects either gets the query
+    /// again without both, as for the spill settings.
     /// </summary>
     internal const string CandidateSetSetting = "max_bytes_in_set";
 
@@ -125,8 +126,9 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// The setting with which ClickHouse spills the set of an IN with a subquery to disk once the query holds more than
-    /// this many bytes, or would with the set's next block (its table's growth and what spilling takes), while the set is
-    /// built or while the query uses it (<c>max_bytes_before_external_set</c>, from
+    /// this many bytes, or would: while the set is built, with its next block (its table's growth and what spilling
+    /// takes); once built, while the query uses it, with what the set takes on disk (its Bloom filter and index)
+    /// (<c>max_bytes_before_external_set</c>, from
     /// ClickHouse 26.10; a set smaller than this or 16 MiB, whichever is less, stays in memory): a trace search's
     /// candidate trace ids (#414). Sent at half the search's cap on them (<see cref="CandidateSetSetting"/>), so a set
     /// spills before its memory reaches the cap (the query's memory, which the threshold measures, holds the set and
@@ -134,13 +136,13 @@ public sealed partial class ClickHouseEventStore
     /// blocks (<see cref="ExternalSetCacheSetting"/>) a spilled set keeps in memory: at the default 512 MiB, those two at
     /// ClickHouse's own 128 MiB. A spilled set is slower to look up: over a day of 10 million spans (a million candidate
     /// traces of ten, of 20 million spans read) on 26.11, 0.8 to 1.1 s against 0.3 to 0.45 s in memory, at 215 to 275 MiB
-    /// against 385 to 411. A spilled set still counts 16 bytes an id against the cap (a 128-bit key; below 8 MiB, a
-    /// block of distinct ids may pass it before the set spills): on 26.11, at a 64 MiB cap, 4 million trace ids passed
-    /// and 5 million were refused (under a million in memory); at 8 MiB, 500,000 and 700,000 (60,000 and 70,000); at
-    /// 1 MiB, 50,000 and 80,000 (8,000 and 9,000). The budgets are limits,
-    /// not allocations: 2 GiB each peaked as 8 MiB did. ClickHouse 25.8 and 26.9 don't know the settings
-    /// (UNKNOWN_SETTING, naming the first), and a settings profile may forbid them: such a server gets the query again
-    /// without all three, as for the spill settings, and the cap refuses a search whose set passes it.
+    /// against 385 to 411. A set spilled while it is built still counts 16 bytes an id against the cap (a 128-bit key;
+    /// below 8 MiB, a block of distinct ids may pass it before the set spills): on 26.11, at a 64 MiB cap, 4 million
+    /// trace ids passed and 5 million were refused (under a million in memory); at 8 MiB, 500,000 and 700,000 (60,000
+    /// and 70,000); at 1 MiB, 50,000 and 80,000 (8,000 and 9,000). The budgets are limits, not allocations: 2 GiB each
+    /// peaked as 8 MiB did. ClickHouse 25.8 and 26.9 don't know the settings (UNKNOWN_SETTING, naming the first), and a
+    /// settings profile may forbid them: such a server gets the query again without all three, as for the spill
+    /// settings, and the cap refuses a search whose set passes it.
     /// </summary>
     internal const string ExternalSetSetting = "max_bytes_before_external_set";
 

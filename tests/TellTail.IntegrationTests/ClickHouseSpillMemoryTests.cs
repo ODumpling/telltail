@@ -272,7 +272,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
             }
         }
 
-        // A spilled set still counts 16 bytes an id against the cap (council r1, r2): at the
+        // A set spilled while it is built still counts 16 bytes an id against the cap (council r1, r2): at the
         // 1 MiB minimum, spilling at 512 KiB, these 120,000 traces are still refused, the same 400 (26.11 took 50,000 and
         // refused 80,000 so, against 8,000 and 9,000 in memory), after the set spilled (council r3: its parts, in the
         // failed query's row).
