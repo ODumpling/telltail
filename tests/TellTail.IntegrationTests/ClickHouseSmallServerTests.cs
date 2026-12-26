@@ -227,7 +227,7 @@ public sealed class ClickHouseSmallServerTests
                     }
                     catch (Exception e) when (!Ct.IsCancellationRequested && e is ClickHouseServerException or HttpRequestException or OperationCanceledException or TimeoutException or IOException)
                     {
-                        return Failure(e);
+                        return e is TimeoutException ? e.Message : Failure(e);
                     }
                 }
 
@@ -235,16 +235,18 @@ public sealed class ClickHouseSmallServerTests
                 // caches, the pages jemalloc keeps) is no part of a run.
                 foreach (var data in Shapes.Select(s => s.Data).Distinct())
                 {
-                    if (dropFailed is not null)
+                    if (!await server.AliveAsync())
                     {
-                        Report($"| {version} | {size / GiB} GiB | | {data}: not measured, the data set before it wasn't dropped ({dropFailed}) |");
+                        Report($"| {version} | {size / GiB} GiB | | {data}: the server stopped (killed or crashed) |");
                         unmeasured.Add($"{version}, {size / GiB} GiB, {data}");
                         continue;
                     }
 
-                    if (!await server.AliveAsync())
+                    // After the liveness check (council r9): a server that stopped is reported as stopped, not as a failed
+                    // drop.
+                    if (dropFailed is not null)
                     {
-                        Report($"| {version} | {size / GiB} GiB | | {data}: the server stopped (killed or crashed) |");
+                        Report($"| {version} | {size / GiB} GiB | | {data}: not measured, the data set before it wasn't dropped ({dropFailed}) |");
                         unmeasured.Add($"{version}, {size / GiB} GiB, {data}");
                         continue;
                     }
@@ -360,7 +362,7 @@ public sealed class ClickHouseSmallServerTests
                     {
                         try
                         {
-                            await ConcurrentSearchesAsync(server, seeded, divisors, report);
+                            await ConcurrentSearchesAsync(version, seeded, divisors, report);
                         }
                         catch (Exception e) when (!Ct.IsCancellationRequested)
                         {
@@ -383,7 +385,7 @@ public sealed class ClickHouseSmallServerTests
 
     // Two 10M-span searches at once on a server with 2 GiB, from two stores (one heavy search at a time per node), per
     // divisor whose room sends batches there: reported, not gating.
-    private static async Task ConcurrentSearchesAsync(ClickHouseServer server, Seeded seeded, long[] divisors, string report)
+    private static async Task ConcurrentSearchesAsync(string version, Seeded seeded, long[] divisors, string report)
     {
         var (store, connectionString) = seeded;
         using var other = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connectionString }, Ct);
@@ -427,7 +429,7 @@ public sealed class ClickHouseSmallServerTests
             }
 
             File.AppendAllText(report, $"{Environment.NewLine}{line}{Environment.NewLine}");
-            ClickHouseQueryLog.Note($"ClickHouse {await server.VersionAsync()} with 2 GiB (#357)", line);
+            ClickHouseQueryLog.Note($"ClickHouse {version} with 2 GiB (#357)", line);
         }
 
         static async Task<string?> Outcome(ClickHouseEventStore store)
@@ -700,7 +702,7 @@ public sealed class ClickHouseSmallServerTests
             }
             catch (Exception drop) when (!Ct.IsCancellationRequested && drop is ClickHouseServerException or HttpRequestException or OperationCanceledException or TimeoutException or IOException)
             {
-                throw new SeedingLeftBehindException(Failure(drop), e);
+                throw new SeedingLeftBehindException(drop is TimeoutException ? drop.Message : Failure(drop), e);
             }
 
             throw;
@@ -714,7 +716,7 @@ public sealed class ClickHouseSmallServerTests
         {
             // Not dropped is not dropped (council r8): a server slow rather than gone may answer by the next data set,
             // which would then be measured beside this one.
-            throw new TimeoutException("the server didn't answer within 10 s, so the database wasn't dropped");
+            throw new TimeoutException("the server didn't answer, so the database wasn't dropped");
         }
 
         await server.ExecuteAsync($"DROP DATABASE IF EXISTS {new ClickHouseClientSettings(connectionString).Database} SYNC");
