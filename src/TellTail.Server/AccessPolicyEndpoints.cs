@@ -142,16 +142,21 @@ public static class AccessPolicyEndpoints
         List(parts, "Unhid", before.HiddenAttributes.Except(after.HiddenAttributes, StringComparer.Ordinal));
         List(parts, "Added roles", after.Roles.Except(before.Roles, StringComparer.Ordinal));
         List(parts, "Removed roles", before.Roles.Except(after.Roles, StringComparer.Ordinal));
-        // A DOMAIN\Group name with the SID it was looked up as: one looked up again as another SID reads as replaced.
-        List<string> beforeGroups = [.. AuditedGroups(before)], afterGroups = [.. AuditedGroups(after)];
-        Groups(parts, "Added groups", [.. afterGroups.Except(beforeGroups, StringComparer.Ordinal)]);
-        Groups(parts, "Removed groups", [.. beforeGroups.Except(afterGroups, StringComparer.Ordinal)]);
+        // By what is stored (a SID for a DOMAIN\Group name, shown with it: one looked up again as another SID reads as
+        // replaced); a name changed for the same SID (other than in case) as renamed.
+        Groups(parts, "Added groups", [.. after.Groups.Except(before.Groups, StringComparer.Ordinal).Select(g => Audited(after, g))]);
+        Groups(parts, "Removed groups", [.. before.Groups.Except(after.Groups, StringComparer.Ordinal).Select(g => Audited(before, g))]);
+        Groups(parts, "Renamed groups", [.. after.Groups.Intersect(before.Groups, StringComparer.Ordinal)
+            .Where(g => !string.Equals(Shown(before, g), Shown(after, g), StringComparison.OrdinalIgnoreCase))
+            .Select(g => $"{Shown(before, g)} to {Shown(after, g)} ({g})")]);
         Count(parts, "users", after.UserIds.Except(before.UserIds, StringComparer.Ordinal).Count(), before.UserIds.Except(after.UserIds, StringComparer.Ordinal).Count());
         Count(parts, "API keys", after.ApiKeyIds.Except(before.ApiKeyIds).Count(), before.ApiKeyIds.Except(after.ApiKeyIds).Count());
         return parts.Count == 0 ? "No change" : string.Join("; ", parts);
 
-        static IEnumerable<string> AuditedGroups(AccessPolicy policy) =>
-            policy.Groups.Select(g => policy.GroupNames.TryGetValue(g, out var name) ? $"{name} ({g})" : g);
+        static string Shown(AccessPolicy policy, string group) => policy.GroupNames.GetValueOrDefault(group, group);
+
+        static string Audited(AccessPolicy policy, string group) =>
+            policy.GroupNames.TryGetValue(group, out var name) ? $"{name} ({group})" : group;
 
         static void List(List<string> parts, string label, IEnumerable<string> names)
         {

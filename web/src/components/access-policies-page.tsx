@@ -237,6 +237,12 @@ function withGroups(groups: string[], text: string): string[] {
   return added.length > 0 ? [...groups, ...new Set(added)] : groups
 }
 
+/** The SID a Windows `DOMAIN\Group` name was looked up as, ignoring case as Windows (and the server, keeping it) does. */
+function sidOf(sids: Record<string, string>, group: string): string | undefined {
+  const name = group.toLowerCase()
+  return Object.entries(sids).find(([listed]) => listed.toLowerCase() === name)?.[1]
+}
+
 /** The distinct groups users were last recorded in, for suggestions. */
 function knownGroups(users: User[]): string[] {
   return [...new Set(users.flatMap((u) => u.groups ?? []))].sort((a, b) => a.localeCompare(b))
@@ -278,7 +284,7 @@ function GroupsInput({
             <li key={group}>
               <Badge variant="secondary" className="max-w-full gap-1 font-mono break-all whitespace-normal">
                 {group}
-                {sids[group] && <span className="text-muted-foreground">{sids[group]}</span>}
+                {sidOf(sids, group) && <span className="text-muted-foreground">{sidOf(sids, group)}</span>}
                 <button
                   type="button"
                   className="rounded-sm opacity-70 hover:opacity-100"

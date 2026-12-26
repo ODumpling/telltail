@@ -184,11 +184,18 @@ describe('Settings > Access policies', () => {
     const form = screen.getByRole('form', { name: 'Edit Tenant A' })
     const chips = within(within(form).getByRole('list', { name: 'Listed groups' })).getAllByRole('listitem')
     expect(chips.map((li) => li.textContent)).toEqual(['CORP\\ContractorsS-1-5-21-1-2-3-1107', 'contractors'])
+    // Added again in other case: the server keeps the SID it holds, and so is it shown.
+    await user.click(within(form).getByRole('button', { name: 'Remove group CORP\\Contractors' }))
+    await user.type(within(form).getByLabelText('Groups (optional)'), 'corp\\contractors{enter}')
+    expect(within(within(form).getByRole('list', { name: 'Listed groups' })).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+      'contractors',
+      'corp\\contractorsS-1-5-21-1-2-3-1107',
+    ])
 
     // Kept as looked up unless asked.
     await user.click(within(form).getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(sent).toHaveLength(1))
-    expect(sent[0]).toMatchObject({ groups: ['CORP\\Contractors', 'contractors'] })
+    expect(sent[0]).toMatchObject({ groups: ['contractors', 'corp\\contractors'] })
     expect(sent[0]).not.toHaveProperty('lookUpGroupsAgain')
 
     await user.click(await screen.findByRole('button', { name: 'Edit Tenant A' }))

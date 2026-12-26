@@ -43,27 +43,36 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
     /// Looks up the SIDs of the <c>DOMAIN\Group</c> names <paramref name="input"/> lists that the policy
     /// <paramref name="id"/> (if any) doesn't hold yet, or all of them with <see cref="AccessPolicyInput.LookUpGroupsAgain"/>:
     /// for <see cref="CreateAsync"/> or <see cref="UpdateAsync"/>, before their transaction (a lookup may ask a domain
-    /// controller, for up to <c>Auth:Windows:GroupLookupTimeout</c>). The names are looked up at once, side by side.
+    /// controller, for up to <c>Auth:Windows:GroupLookupTimeout</c>). The names are looked up side by side (the lookup
+    /// bounds how many at once). Nothing is looked up for a save that fails anyway: more groups than a policy may list, a
+    /// policy that doesn't exist, or a <c>Version</c> that isn't the stored one.
     /// </summary>
     public async Task<PolicyGroupLookups> LookUpGroupsAsync(AccessPolicyInput input, int? id = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(input);
-        var names = (input.Groups ?? [])
-            .Select(g => g?.Trim() ?? "")
-            .Where(g => g.Length <= AccessPolicy.MaxGroupLength && !g.Any(char.IsControl) && PolicyGroups.IsWindowsGroupName(g))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (names.Count == 0 || names.Count > AccessPolicy.MaxGroups)
+        var (listed, _) = PolicyGroups.Validate(input.Groups);
+        var names = listed.Where(PolicyGroups.IsWindowsGroupName).ToList();
+        if (names.Count == 0 || listed.Count > AccessPolicy.MaxGroups)
         {
-            // None, or more than a policy may list (refused anyway).
             return PolicyGroupLookups.None;
         }
 
-        if (id is { } policyId && input.LookUpGroupsAgain != true
-            && await db.AccessPolicies.AsNoTracking().Where(p => p.Id == policyId).Select(p => new { p.Groups, p.GroupNames }).SingleOrDefaultAsync(cancellationToken) is { } stored)
+        if (id is { } policyId)
         {
-            var held = new AccessPolicy { Name = "", Groups = stored.Groups, GroupNames = stored.GroupNames }.GroupSids();
-            names.RemoveAll(name => held.Keys.Contains(name, StringComparer.OrdinalIgnoreCase));
+            var stored = await db.AccessPolicies.AsNoTracking()
+                .Where(p => p.Id == policyId)
+                .Select(p => new { p.Groups, p.GroupNames, p.Version })
+                .SingleOrDefaultAsync(cancellationToken);
+            if (stored is null || (input.Version is { } version && version != stored.Version))
+            {
+                return PolicyGroupLookups.None;
+            }
+
+            if (input.LookUpGroupsAgain != true)
+            {
+                var held = new AccessPolicy { Name = "", Groups = stored.Groups, GroupNames = stored.GroupNames }.GroupSids();
+                names.RemoveAll(name => held.Keys.Contains(name, StringComparer.OrdinalIgnoreCase));
+            }
         }
 
         var found = new Dictionary<string, WindowsGroupName>(StringComparer.OrdinalIgnoreCase);
@@ -433,9 +442,15 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
     private static (List<string> Groups, Dictionary<string, string> Names) GroupsToStore(
         List<string> listed, AccessPolicy policy, bool again, PolicyGroupLookups lookups, List<string> errors)
     {
-        var held = again ? new Dictionary<string, string>() : new Dictionary<string, string>(policy.GroupSids(), StringComparer.OrdinalIgnoreCase);
         var groups = new List<string>();
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (listed.Count > AccessPolicy.MaxGroups)
+        {
+            // Refused for that already (Validate), and nothing was looked up.
+            return (groups, names);
+        }
+
+        var held = again ? new Dictionary<string, string>() : new Dictionary<string, string>(policy.GroupSids(), StringComparer.OrdinalIgnoreCase);
         foreach (var group in listed)
         {
             var value = group;

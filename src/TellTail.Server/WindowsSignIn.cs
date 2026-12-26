@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Claims;
 using System.Security.Principal;
 using System.Text;
@@ -211,9 +212,19 @@ public interface IWindowsGroupLookup
     /// </summary>
     string? FindSid(string name);
 
+    /// <summary>
+    /// The SID of the account named <paramref name="name"/> and whether it is a group (a domain or local group, an alias
+    /// such as <c>BUILTIN\Users</c>, or a well-known group), not a user's or computer's; null when nothing has that name.
+    /// Throws as <see cref="FindSid"/> does.
+    /// </summary>
+    WindowsAccountSid? FindAccount(string name) => FindSid(name) is { } sid ? new WindowsAccountSid(sid, IsGroup: true) : null;
+
     /// <summary>Whether names can be looked up here at all (the real lookup: only on Windows).</summary>
     bool Available => true;
 }
+
+/// <summary>What <see cref="IWindowsGroupLookup.FindAccount"/> found: a SID, and whether a group has it.</summary>
+public sealed record WindowsAccountSid(string Sid, bool IsGroup);
 
 /// <summary>
 /// <see cref="IWindowsGroupLookup"/> through the local security authority (which may ask a domain controller). Off
@@ -221,6 +232,9 @@ public interface IWindowsGroupLookup
 /// </summary>
 internal sealed class WindowsGroupLookup : IWindowsGroupLookup
 {
+    private const int NoneMapped = 1332;
+    private const int InsufficientBuffer = 122;
+
     public bool Available => OperatingSystem.IsWindows();
 
     public string? FindSid(string name)
@@ -239,6 +253,49 @@ internal sealed class WindowsGroupLookup : IWindowsGroupLookup
             return null;
         }
     }
+
+    public WindowsAccountSid? FindAccount(string name)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new PlatformNotSupportedException("DOMAIN\\Group names are looked up only on Windows.");
+        }
+
+        // First the sizes of the SID and of the domain's name, then the account.
+        uint sidSize = 0;
+        uint domainSize = 0;
+        if (!LookupAccountName(null, name, null, ref sidSize, null, ref domainSize, out _))
+        {
+            var error = Marshal.GetLastPInvokeError();
+            if (error == NoneMapped)
+            {
+                return null;
+            }
+
+            if (error != InsufficientBuffer)
+            {
+                throw new System.ComponentModel.Win32Exception(error);
+            }
+        }
+
+        var sid = new byte[sidSize];
+        var domain = new char[domainSize];
+        if (!LookupAccountName(null, name, sid, ref sidSize, domain, ref domainSize, out var use))
+        {
+            var error = Marshal.GetLastPInvokeError();
+            return error == NoneMapped ? null : throw new System.ComponentModel.Win32Exception(error);
+        }
+
+        // SID_NAME_USE: SidTypeGroup (2), SidTypeAlias (4), SidTypeWellKnownGroup (5); users, computers, domains are others.
+        return new WindowsAccountSid(new SecurityIdentifier(sid, 0).Value, IsGroup: use is 2 or 4 or 5);
+    }
+
+#pragma warning disable SYSLIB1054 // Strings and arrays the classic marshaller copies: DllImport needs no generated marshalling (or unsafe code).
+    [DllImport("advapi32.dll", EntryPoint = "LookupAccountNameW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool LookupAccountName(
+        string? systemName, string accountName, byte[]? sid, ref uint sidSize, char[]? domain, ref uint domainSize, out int use);
+#pragma warning restore SYSLIB1054
 }
 
 /// <summary>
@@ -256,20 +313,24 @@ internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider 
 
     public static readonly TimeSpan FailureBackoff = TimeSpan.FromSeconds(30);
 
+    /// <summary>Most policy lookups (<see cref="FindForPolicyAsync"/>) holding a thread at once.</summary>
+    internal const int PolicyLookups = 4;
+
     private readonly Lock _lock = new();
     private readonly Dictionary<string, Lookup> _lookups = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _policySlots = new(PolicyLookups);
+    private readonly Dictionary<string, Task<WindowsAccountSid?>> _policyLookups = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// The group's SID, or null when no group has that name; throws <see cref="WindowsGroupLookupException"/> when the
-    /// lookup failed or timed out (or did, less than <see cref="FailureBackoff"/> ago). <paramref name="again"/>: look it
-    /// up again rather than take an answer kept from an earlier lookup (one still running is waited for).
+    /// lookup failed or timed out (or did, less than <see cref="FailureBackoff"/> ago).
     /// </summary>
-    public async Task<string?> FindAsync(string name, CancellationToken cancellationToken, bool again = false)
+    public async Task<string?> FindAsync(string name, CancellationToken cancellationToken)
     {
         Task<Found> found;
         lock (_lock)
         {
-            if (!_lookups.TryGetValue(name, out var current) || current.Until <= time.GetUtcNow() || (again && current.Found!.IsCompleted))
+            if (!_lookups.TryGetValue(name, out var current) || current.Until <= time.GetUtcNow())
             {
                 current = new Lookup();
                 _lookups[name] = current;
@@ -282,6 +343,69 @@ internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider 
         // A sign-in that gives up waiting leaves the lookup to the others.
         var (sid, failure) = await found.WaitAsync(cancellationToken);
         return failure is null ? sid : throw new WindowsGroupLookupException($"couldn't look up the SID of {name}", failure);
+    }
+
+    /// <summary>
+    /// The account named <paramref name="name"/>, looked up for an access policy being saved (#403): afresh, and apart from
+    /// what sign-ins keep (<see cref="FindAsync"/>), so a save never replaces an answer they rely on, nor makes them wait for
+    /// a domain controller or refuses them when it fails. At most <see cref="PolicyLookups"/> run at once, and a name is
+    /// never asked again while an earlier lookup of it still holds a thread (a save after a timeout waits on that one). Null
+    /// when nothing has the name; throws <see cref="WindowsGroupLookupException"/> when the lookup failed or timed out.
+    /// </summary>
+    public async Task<WindowsAccountSid?> FindForPolicyAsync(string name, CancellationToken cancellationToken)
+    {
+        Task<WindowsAccountSid?> running;
+        lock (_lock)
+        {
+            if (!_policyLookups.TryGetValue(name, out running!))
+            {
+                running = RunForPolicyAsync(name);
+                _policyLookups[name] = running;
+                _ = running.ContinueWith(
+                    done =>
+                    {
+                        lock (_lock)
+                        {
+                            if (_policyLookups.TryGetValue(name, out var current) && current == done)
+                            {
+                                _policyLookups.Remove(name);
+                            }
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+        }
+
+        var timeout = options.Value.GroupLookupTimeout;
+        try
+        {
+            return await running.WaitAsync(timeout, time, cancellationToken);
+        }
+        catch (TimeoutException)
+        {
+            throw new WindowsGroupLookupException(
+                $"couldn't look up the SID of {name}",
+                new TimeoutException($"no answer within {timeout.TotalSeconds:0.###} s ({WindowsSignInOptions.SectionName}:GroupLookupTimeout)"));
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            throw new WindowsGroupLookupException($"couldn't look up the SID of {name}", e);
+        }
+    }
+
+    private async Task<WindowsAccountSid?> RunForPolicyAsync(string name)
+    {
+        await _policySlots.WaitAsync();
+        try
+        {
+            return await Task.Run(() => lookup.FindAccount(name));
+        }
+        finally
+        {
+            _policySlots.Release();
+        }
     }
 
     /// <summary>Looks the name up, and keeps the answer for <see cref="Lifetime"/> (a SID) or <see cref="FailureBackoff"/>.</summary>

@@ -463,8 +463,26 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, put.StatusCode);
         Assert.Equal(new Dictionary<string, string> { [@"CORP\CONTRACTORS"] = EditorsGroup }, (await put.Content.ReadFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>(Ct))!.GroupSids);
         Assert.Equal(1, _groupLookup.Calls);
+        // Only the name's case changed: no change of groups.
+        Assert.Equal("No change", (await Audit(admin, "action=access_policy.update"))[0].Item4);
+
+        // The group renamed: its new name is looked up as the same SID, and the audit log says it was renamed.
+        _groupLookup.Fail = false;
+        _groupLookup.Sids[@"CORP\Temps"] = EditorsGroup;
+        (await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", new { name = "Contractors", filter = "Tenant = 'a'", groups = new[] { @"CORP\Temps", "S-1-5-11" } }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(2, _groupLookup.Calls);
+        Assert.Equal($@"Renamed groups: CORP\CONTRACTORS to CORP\Temps ({EditorsGroup})", (await Audit(admin, "action=access_policy.update"))[0].Item4);
+        Assert.Equal(["Contractors"], await PoliciesOfAsync(jill));
+
+        // A save that fails anyway looks nothing up: a policy that doesn't exist, or one changed since it was read.
+        Assert.Equal(HttpStatusCode.NotFound, (await admin.PutAsJsonAsync("/api/access-policies/999", new { name = "x", groups = new[] { @"CORP\Ops" } }, Ct)).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Conflict,
+            (await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", new { name = "Contractors", groups = new[] { @"CORP\Ops" }, version = 1 }, Ct)).StatusCode);
+        Assert.Equal(2, _groupLookup.Calls);
 
         // Asked to look it up again, while it can't be: refused, and the policy is as it was.
+        _groupLookup.Fail = true;
         object lookUpAgain = new { name = "Contractors", filter = "Tenant = 'a'", groups = new[] { @"CORP\Contractors" }, lookUpGroupsAgain = true };
         var failed = await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", lookUpAgain, Ct);
         Assert.Contains(@"CORP\Contractors: couldn't look up its SID (The trust relationship", await GroupErrorsAsync(failed), StringComparison.Ordinal);
@@ -480,7 +498,60 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.Equal(["Contractors"], await PoliciesOfAsync(bob));
         Assert.Contains(
             (await Audit(admin, "action=access_policy.update")).Select(e => e.Item4),
-            d => d == $@"Added groups: CORP\Contractors ({AdminsGroup}); Removed groups: CORP\CONTRACTORS ({EditorsGroup}), S-1-5-11");
+            d => d == $@"Added groups: CORP\Contractors ({AdminsGroup}); Removed groups: CORP\Temps ({EditorsGroup}), S-1-5-11");
+    }
+
+    [Fact]
+    public async Task A_policy_save_never_replaces_the_sids_sign_in_keeps_nor_makes_sign_ins_wait_for_or_fail_on_a_lookup()
+    {
+        var server = Server(("AutoProvision", "true"), ("Roles:Admin:0", @"CORP\TellTail Admins"));
+        var admin = server.CreateAuthenticatedClient();
+        _groupLookup.Sids[@"CORP\TellTail Admins"] = AdminsGroup;
+        await SignInAsync(server, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal(1, _groupLookup.Calls);
+
+        // The domain controller fails: a policy listing the role mapping's name is refused, and asked afresh to find out.
+        _groupLookup.Fail = true;
+        Assert.Contains(
+            @"CORP\TellTail Admins: couldn't look up its SID",
+            await InvalidGroupsAsync(admin, new { name = "Admins", groups = new[] { @"CORP\TellTail Admins" } }),
+            StringComparison.Ordinal);
+        Assert.Equal(2, _groupLookup.Calls);
+
+        // Sign-ins go on with the SID they kept: no lookup, no refusal.
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+        Assert.Equal(2, _groupLookup.Calls);
+        Assert.Equal("Admin", (await Users(admin)).Single(u => u.UserName == "alice").Role);
+    }
+
+    [Fact]
+    public async Task A_windows_name_a_sign_in_is_never_matched_by_is_refused_on_save()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        // A user's account: its SID is the user's own, never one of their token's groups.
+        _groupLookup.Sids[@"CORP\alice"] = AliceSid;
+        _groupLookup.NotGroups[@"CORP\alice"] = true;
+        Assert.Contains(
+            @"CORP\alice: a user's or computer's account, not a group",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"CORP\alice" } }),
+            StringComparison.Ordinal);
+
+        // A group that says how a user logged on: not recorded as a group.
+        _groupLookup.Sids[@"NT AUTHORITY\NETWORK"] = "S-1-5-2";
+        Assert.Contains(
+            @"NT AUTHORITY\NETWORK: says how a user logged on",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"NT AUTHORITY\NETWORK" } }),
+            StringComparison.Ordinal);
+
+        // More groups than a policy may list: that alone is said, and nothing is looked up.
+        var calls = _groupLookup.Calls;
+        Assert.Equal(
+            "List at most 100 groups.",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = Enumerable.Range(0, 101).Select(i => $@"CORP\Group {i}").ToArray() }));
+        Assert.Equal(calls, _groupLookup.Calls);
     }
 
     [Fact]
@@ -529,6 +600,9 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.Equal(WindowsGroupName.Found("S-1-5-32-545"), await names.LookUpAsync(@"BUILTIN\Users", Ct));
         Assert.Equal(WindowsGroupName.Found("S-1-5-32-544"), await names.LookUpAsync(@"builtin\administrators", Ct));
         Assert.StartsWith("no Windows group has this name", (await names.LookUpAsync(@"BUILTIN\No Such Group 403", Ct)).Error);
+        // The account running the tests is a user, and NETWORK says how a user logged on: neither is a group a sign-in has.
+        Assert.StartsWith("a user's or computer's account", (await names.LookUpAsync($@"{Environment.UserDomainName}\{Environment.UserName}", Ct)).Error);
+        Assert.StartsWith("says how a user logged on", (await names.LookUpAsync(@"NT AUTHORITY\NETWORK", Ct)).Error);
     }
 
     private static async Task<string> InvalidGroupsAsync(HttpClient admin, object policy) =>
