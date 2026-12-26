@@ -404,6 +404,14 @@ describe('tqlCompletions in piped queries', () => {
     expect(timeKeys('| stats count(*) as n by time(1h) as t | where n > 1 | eval k = n * 2 | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
     expect(timeKeys('| where Elapsed > 1 | stats count(*) by ‸')).toEqual(['time(5m)'])
     expect(timeKeys('select count(*) group by ‸')).toEqual(['time(5m)'])
+    // A field that takes the time column's name hides it: a key of that name isn't a time key (Sol r1).
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | eval t = n | stats count(*) by t | stats count(*) by ‸')).toEqual([])
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | eval t = n | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    // Names are compared by their keys: `a.b` is one, a.b two (Sol r1).
+    expect(timeKeys('| stats count(*) by time(1h) as `a.b`, a | stats count(*) by a.b | stats count(*) by ‸')).toEqual([])
+    expect(timeKeys('| stats count(*) by time(1h) as `a.b` | stats count(*) by `a.b` | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    // A time(60m) column is named time(1h), as the server names it, and offered once (Sol r1).
+    expect(timeKeys('| stats count(*) by time(60m) | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
   })
 
   it('offers the fields earlier stages give, alongside properties', () => {

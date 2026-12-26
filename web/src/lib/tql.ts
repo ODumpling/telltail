@@ -640,6 +640,9 @@ function pipelineAt(tokens: Token[]): PipelineAt | undefined {
       time = statsTime(stage, time ?? undefined) ?? null
     }
     let given = stageFields(name, stage)
+    // A field of the time column's name hides it (a key of that name is the field), though time(w) still buckets it.
+    const column = time?.column
+    if (name !== 'stats' && time && column && given.some(([label]) => columnName(label) === column)) time = { width: time.width }
     // In the eval being written, the field being defined isn't in scope in its own definition (an earlier one of its name is).
     const [defined, equals] = current ? (stageParts(name, stage).at(-1)?.tokens ?? []) : []
     if (defined?.type === 'name' && equals?.text === '=') given = given.slice(0, -1)
@@ -656,8 +659,11 @@ function pipelineAt(tokens: Token[]): PipelineAt | undefined {
   }
 }
 
-/** A stats stage's time key: its buckets' width in seconds, and its column's name. */
-type StatsTime = { width: number; column: string }
+/** A stats stage's time key: its buckets' width in seconds, and its column's name (undefined: a field hides it). */
+type StatsTime = { width: number; column?: string }
+
+/** A field's or column's name as the server compares them: by its keys (`` `a.b` `` is one, a.b two). */
+const columnName = (text: string) => JSON.stringify(pathKeys(text))
 
 /**
  * The time key of a stats stage, from its tokens after its keyword, as the server's parser finds it: a time(w) key, or (in a
@@ -668,11 +674,11 @@ function statsTime(tokens: Token[], before: StatsTime | undefined): StatsTime | 
     if (!keys) continue
     const part = unwrapped(written)
     const bucket = bucketWidth(part)
-    const kept = !!before && part.length === 1 && part[0].type === 'name' && pathKeys(part[0].text).join('.') === before.column
-    const width = bucket ?? (kept ? before.width : undefined)
+    const kept = !!before?.column && part.length === 1 && part[0].type === 'name' && columnName(part[0].text) === before.column
+    const width = bucket ?? (kept ? before!.width : undefined)
     if (width === undefined) continue
     // Named by its as name, else by its text (a time(w) key's with its width as the server writes it).
-    const column = name ? pathKeys(name.text).join('.') : bucket !== undefined ? `time(${formatWidth(bucket)})` : before!.column
+    const column = name ? columnName(name.text) : bucket !== undefined ? JSON.stringify([`time(${formatWidth(bucket)})`]) : before!.column
     return { width, column }
   }
   return undefined
@@ -756,8 +762,12 @@ function stageFields(stage: string, tokens: Token[]): [label: string, detail: st
       return stageParts(stage, tokens).flatMap(({ tokens: written, name, keys }) => {
         // A key in parentheses is named without them: by (Http.Status) gives Http.Status.
         const part = keys ? unwrapped(written) : written
+        // A time(w) key is named with its width as the server writes it (time(60m) is time(1h)).
+        const bucket = keys && !name ? bucketWidth(part) : undefined
         return name
           ? [[name.text, 'column']]
+          : bucket !== undefined
+            ? [[`time(${formatWidth(bucket)})`, 'column'] as [string, string]]
           : part.length > 0 && (!keys || isNamedKey(part))
             ? [[joined(part), 'column'] as [string, string]]
             : []
