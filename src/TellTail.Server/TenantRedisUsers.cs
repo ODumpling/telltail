@@ -77,17 +77,18 @@ internal sealed partial class TenantRedisUsers(
         }
 
         var user = UserOf(tenant, cluster);
-        var made = false;
         foreach (var server in Servers(redis, connected: true))
         {
             try
             {
                 await SetAsync(server, user).WaitAsync(cancellationToken);
-                made = true;
+
+                // At once: a node after this one that answers as one without users is then a failure, not Redis without them.
+                Interlocked.CompareExchange(ref _state, Supported, Unknown);
             }
-            catch (Exception ex) when (ex is RedisConnectionException or TimeoutException)
+            catch (Exception ex) when (Unavailable(ex))
             {
-                // Lost since it was listed: as for one that wasn't reached, the sweep makes it there.
+                // Lost since it was listed, or loading after a restart: as for one that wasn't reached, the sweep makes it there.
                 LogSkipped(ex, user.Name, Name(server));
             }
             catch (Exception ex) when (NotSupported(ex) is { } reason && MarkUnsupported(Name(server), ex, reason))
@@ -102,11 +103,6 @@ internal sealed partial class TenantRedisUsers(
             }
         }
 
-        if (made)
-        {
-            Interlocked.CompareExchange(ref _state, Supported, Unknown);
-        }
-
         // With no Redis node reached, it is made by the sweep once one is.
         _running[tenant.Id] = user;
 
@@ -117,7 +113,7 @@ internal sealed partial class TenantRedisUsers(
             return null;
         }
 
-        return ConnectionString(cluster.Redis!, user.Name, storage.RedisPasswordOf(tenant));
+        return ConnectionString(cluster.Redis!, user.Name, storage.RedisPasswordOf(tenant), cluster.TenantChannel(tenant.Id));
     }
 
     /// <summary>The tenant stopped on this node, or didn't start: its user isn't swept here any more (it stays, for the other nodes).</summary>
@@ -262,7 +258,15 @@ internal sealed partial class TenantRedisUsers(
     /// (<c>#</c>), never itself.
     /// </summary>
     private static Task<RedisResult> SetAsync(IServer server, RedisUser user) =>
-        server.ExecuteAsync("ACL", ["SETUSER", user.Name, "reset", "on", "#" + user.PasswordHash, "resetchannels", "&" + user.Channel, .. Commands]);
+        server.ExecuteAsync("ACL", ["SETUSER", user.Name, "reset", "on", "#" + user.PasswordHash, "resetchannels", "&" + user.Channel, "&" + ConfigurationChannel(user.Channel), .. Commands]);
+
+    /// <summary>Whether <paramref name="exception"/> says the node can't answer now (rather than refusing): left to the sweep.</summary>
+    internal static bool Unavailable(Exception exception) => exception switch
+    {
+        RedisConnectionException or TimeoutException => true,
+        RedisServerException e => e.Message.StartsWith("LOADING", StringComparison.Ordinal) || e.Message.StartsWith("MASTERDOWN", StringComparison.Ordinal),
+        _ => false,
+    };
 
     /// <summary>Why <paramref name="exception"/> says Redis won't make users at all (rather than failing to now), or null.</summary>
     internal static string? NotSupported(Exception exception) => exception switch
@@ -282,21 +286,31 @@ internal sealed partial class TenantRedisUsers(
     private RedisUser UserOf(Tenant tenant, ClusterOptions cluster) => new(
         tenant.DatabaseName,
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(storage.RedisPasswordOf(tenant)))),
-        cluster.TenantChannel(tenant.Id));
+        // As the client names it on the wire: after the channel prefix of Cluster:Redis, if it has one.
+        ConfigurationOptions.Parse(cluster.Redis!).ChannelPrefix + cluster.TenantChannel(tenant.Id));
+
+    /// <summary>
+    /// The configuration channel of the tenant's clients, next to its own: the client subscribes to one as it connects (and with
+    /// none it can't tell the primary from replicas steadily, sending publishes where the other nodes' subscriptions aren't).
+    /// Of its own, so a tenant reaches only its own clients through it, never the server's or another tenant's.
+    /// </summary>
+    internal static string ConfigurationChannel(string channel) => channel + ":config";
 
     /// <summary>
     /// <c>Cluster:Redis</c> as the tenant's user, without what of the client's it may not run, so it doesn't fill Redis's ACL log
-    /// with refusals: its tie-breaker key and configuration channel (it doesn't announce changes of primaries), its library
-    /// (<c>CLIENT SETINFO</c>, which Redis 7.0 doesn't have, so it can't be granted there) and <c>CONFIG</c>. Not <c>INFO</c>:
-    /// the client tells the primary from replicas only when it may ask it (refused, it goes by <c>HELLO</c> and <c>ROLE</c>), so
-    /// that refusal is in the log, once for each user. Appended as text: the client's own string leaves empty values out.
+    /// with refusals: its tie-breaker key, its library (<c>CLIENT SETINFO</c>, which Redis 7.0 doesn't have, so it can't be
+    /// granted there), <c>CONFIG</c> and <c>INFO</c>, which it asks again every minute (it tells the primary from replicas by
+    /// <c>HELLO</c> and <c>ROLE</c>); its configuration channel is the tenant's own. Appended as text: the client's own string
+    /// leaves empty values out.
     /// </summary>
-    internal static string ConnectionString(string redis, string user, string password)
+    /// <param name="channel">The tenant's channel as the server names it: the client puts the channel prefix before it, and before this one.</param>
+    internal static string ConnectionString(string redis, string user, string password, string channel)
     {
         var options = ConfigurationOptions.Parse(redis);
         options.User = user;
         options.Password = password;
-        return options.ToString(includePassword: true) + ",tiebreaker=,configChannel=,setlib=false,$CONFIG=";
+        options.ConfigurationChannel = ConfigurationChannel(channel);
+        return options.ToString(includePassword: true) + ",tiebreaker=,setlib=false,$CONFIG=,$INFO=";
     }
 
     private sealed record RedisUser(string Name, string PasswordHash, string Channel);

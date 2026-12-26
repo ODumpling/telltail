@@ -210,22 +210,37 @@ public sealed class TenantRedisUserTests(RedisAclFixture redis) : IClassFixture<
         Assert.DoesNotContain(acme.DatabaseName, await AclUsersAsync(redis.Primary));
     }
 
-    [Fact]
-    public async Task Users_are_made_on_every_node_the_server_reaches_replicas_too()
+    [Theory]
+    [InlineData("")]
+    [InlineData(",channelPrefix=prefix:")]
+    public async Task Users_are_made_on_every_node_the_server_reaches_replicas_too(string options)
     {
-        await using var server = await RedisProcess.ConnectAsync(redis.PrimaryAndReplica);
+        await using var server = await RedisProcess.ConnectAsync(redis.PrimaryAndReplica + options);
         var acme = NewTenant("acme");
         var connection = (await server.Users.EnsureAsync(acme, Ct))!;
         Assert.Contains(acme.DatabaseName, await AclUsersAsync(redis.Primary));
         Assert.Contains(acme.DatabaseName, await AclUsersAsync(redis.Replica));
+        await AdminAsync(redis.Primary, "ACL", "LOG", "RESET");
+        await AdminAsync(redis.Replica, "ACL", "LOG", "RESET");
 
-        // The tenant's client finds the primary among them (by ROLE), and publishes there.
-        await using var tenant = await ConnectionMultiplexer.ConnectAsync(connection);
+        // As two TellTail nodes, again and again: each client finds the primary, so what one publishes reaches the other.
         var own = RedisChannel.Literal(server.Cluster.TenantChannel(acme.Id));
-        var subscriber = tenant.GetSubscriber();
-        await subscriber.SubscribeAsync(own, (_, _) => { });
-        Assert.Equal(redis.Primary.Split(':')[^1], subscriber.SubscribedEndpoint(own)!.ToString()!.Split(':')[^1]);
-        Assert.Equal(1, await subscriber.PublishAsync(own, "hello"));
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            await using var listening = await ConnectionMultiplexer.ConnectAsync(connection);
+            await using var publishing = await ConnectionMultiplexer.ConnectAsync(connection);
+            var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await listening.GetSubscriber().SubscribeAsync(own, (_, message) => received.TrySetResult(message!));
+            Assert.Equal(1, await publishing.GetSubscriber().PublishAsync(own, "hello"));
+            Assert.Equal("hello", await received.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        }
+
+        // Nothing refused on either node: not the channel (the prefix is in its rule), nor the configuration channel.
+        foreach (var node in new[] { redis.Primary, redis.Replica })
+        {
+            var log = (RedisResult[])(await AdminAsync(node, "ACL", "LOG"))!;
+            Assert.True(log.Length == 0, string.Join(" | ", log.Select(e => string.Join(",", ((RedisResult[])e!).Select(x => x.ToString())))));
+        }
 
         await server.Users.DropAsync(acme, Ct);
         Assert.DoesNotContain(acme.DatabaseName, await AclUsersAsync(redis.Primary));
@@ -320,7 +335,8 @@ public sealed class TenantRedisUserTests(RedisAclFixture redis) : IClassFixture<
         Assert.NotNull(connection);
         await AdminAsync(endpoint, "ACL", "LOG", "RESET");
 
-        await using (var tenant = await ConnectionMultiplexer.ConnectAsync(connection))
+        // Checking its configuration every second, as it does every minute.
+        await using (var tenant = await ConnectionMultiplexer.ConnectAsync(connection + ",configCheckSeconds=1"))
         {
             var own = RedisChannel.Literal(server.Cluster.TenantChannel(acme.Id));
             var subscriber = tenant.GetSubscriber();
@@ -328,15 +344,12 @@ public sealed class TenantRedisUserTests(RedisAclFixture redis) : IClassFixture<
             await subscriber.SubscribeAsync(own, (_, message) => received.TrySetResult(message!));
             Assert.Equal(1, await subscriber.PublishAsync(own, "hello"));
             Assert.Equal("hello", await received.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            await Task.Delay(TimeSpan.FromSeconds(3), Ct);
         }
 
-        // Redis logs every refusal: of the tenant's own client, only INFO, which it asks to tell primaries from replicas (refused,
-        // it goes by HELLO and ROLE), so the log shows what a tenant did that it may not.
-        var refused = ((RedisResult[])(await AdminAsync(endpoint, "ACL", "LOG"))!)
-            .Select(e => ((RedisResult[])e!).Select(x => x.ToString()).ToList())
-            .Select(e => e[e.IndexOf("object") + 1])
-            .ToList();
-        Assert.All(refused, o => Assert.Equal("info", o));
+        // Redis logs every refusal: the tenant's own client causes none, so the log shows only what a tenant did that it may not.
+        var log = (RedisResult[])(await AdminAsync(endpoint, "ACL", "LOG"))!;
+        Assert.True(log.Length == 0, string.Join(" | ", log.Select(e => string.Join(",", ((RedisResult[])e!).Select(x => x.ToString())))));
     }
 
     [Fact]
@@ -410,6 +423,14 @@ public sealed class TenantRedisUserTests(RedisAclFixture redis) : IClassFixture<
     [InlineData("LOADING Redis is loading the dataset in memory", false)]
     public void Only_a_Redis_without_ACLs_is_taken_as_not_supporting_them(string error, bool unsupported) =>
         Assert.Equal(unsupported, TenantRedisUsers.NotSupported(new RedisServerException(RedisErrorKind.Unknown, CommandFlags.None, error)) is not null);
+
+    [Theory]
+    [InlineData("LOADING Redis is loading the dataset in memory", true)]
+    [InlineData("MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.", true)]
+    [InlineData("NOPERM User x has no permissions to run the 'acl|setuser' command", false)]
+    [InlineData("ERR max number of clients reached", false)]
+    public void A_node_that_cant_answer_now_is_left_to_the_sweep(string error, bool unavailable) =>
+        Assert.Equal(unavailable, TenantRedisUsers.Unavailable(new RedisServerException(RedisErrorKind.Unknown, CommandFlags.None, error)));
 
     private static Tenant NewTenant(string slug)
     {
