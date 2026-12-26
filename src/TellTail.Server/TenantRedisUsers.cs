@@ -151,11 +151,11 @@ internal sealed partial class TenantRedisUsers(
                 {
                     await server.ExecuteAsync("ACL", "DELUSER", tenant.DatabaseName).WaitAsync(cancellationToken);
                 }
-                catch (Exception ex) when (NotSupported(ex) is not null)
+                catch (Exception ex) when (NotSupported(ex) is not null && Volatile.Read(ref _state) != Supported)
                 {
-                    // No users there: none to drop.
+                    // No users there: none to drop. (Once users were made, a refusal leaves one behind: said below.)
                 }
-                catch (Exception ex) when (ex is RedisException or TimeoutException)
+                catch (Exception ex) when (ex is RedisException or TimeoutException || NotSupported(ex) is not null)
                 {
                     LogDropFailed(ex, tenant.DatabaseName, Name(server));
                 }
@@ -174,7 +174,15 @@ internal sealed partial class TenantRedisUsers(
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                await SweepAsync(stoppingToken);
+                try
+                {
+                    await SweepAsync(stoppingToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // Whatever a node (or a proxy before it) answers: never the host's end, the next sweep tries again.
+                    LogSweepCrashed(ex);
+                }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -342,4 +350,7 @@ internal sealed partial class TenantRedisUsers(
 
     [LoggerMessage(LogLevel.Warning, "Couldn't check tenants' Redis users on {EndPoint}")]
     private partial void LogSweepFailed(Exception exception, string endPoint);
+
+    [LoggerMessage(LogLevel.Warning, "Couldn't check tenants' Redis users; trying again in 10 seconds")]
+    private partial void LogSweepCrashed(Exception exception);
 }
