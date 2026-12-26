@@ -100,9 +100,9 @@ internal static partial class QueryText
     internal static string If(Conditional node)
     {
         var condition = In(node.Condition, Anywhere);
-        if (Ambiguous().Match(condition) is { Success: true } match && (match.Groups[1].Length == 0 || match.Groups[2].Value.Equals("in", StringComparison.OrdinalIgnoreCase)))
+        if (Ambiguous().Match(condition) is { Success: true } match && (match.Groups[1].Length == 0 || match.Groups["word"].Value.Equals("in", StringComparison.OrdinalIgnoreCase)))
         {
-            condition = match.Groups[1].Value + "`" + match.Groups[2].Value + "`" + condition[match.Length..];
+            condition = match.Groups[1].Value + "`" + match.Groups["word"].Value + "`" + condition[match.Length..];
         }
 
         var text = $"if {condition} then {In(node.Then, Anywhere)} else {In(node.Else, Anywhere)}";
@@ -110,8 +110,9 @@ internal static partial class QueryText
     }
 
     // A first word after if that doesn't start its condition (TqlParser.StartsCondition): a bare name of one segment that
-    // is then, else, in or a text operator, or in after not.
-    [GeneratedRegex(@"^(not )?(then|else|in|like|ci_contains|matches|search)(?![\w.`])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    // is then, else, in or a text operator, or in after not. (A path is one token, then.x or then[?], but for in: in[ is
+    // the operator and a list.)
+    [GeneratedRegex(@"^(not )?(?:(?<word>in)(?![\w.`])|(?<word>then|else|like|ci_contains|matches|search)(?![\w.`[]))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Ambiguous();
 
     /// <summary>

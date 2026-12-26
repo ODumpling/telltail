@@ -51,6 +51,7 @@ public sealed partial class QueryTextTests
     [InlineData("select sum((1 + (if a = 1 then 1 else 2)) * 2), sum(1 + (2 + (if a = 1 then 1 else 2)))", "select sum((1 + if a = 1 then 1 else 2) * 2), sum(1 + (2 + if a = 1 then 1 else 2))")]
     [InlineData("select count(*) where (if a = 1 then 1 else 0) > 0 and @Timestamp > now() - 1h", "select count(*) where if a = 1 then 1 else 0 > 0 and @Timestamp > now() - 1h")]
     [InlineData("select sum(if (then = 1) then 1 else 0), sum(if (`else`.x = 1) then 1 else 0), sum(if (not `in` = 1) then 1 else 0), sum(if (Like = 'a') then 1 else 0)", "select sum(if `then` = 1 then 1 else 0), sum(if else.x = 1 then 1 else 0), sum(if not `in` = 1 then 1 else 0), sum(if `Like` = 'a' then 1 else 0)")]
+    [InlineData("select sum(if then[?] = 'a' then 1 else 0), sum(if not `in`[0] = 1 then 1 else 0)", "select sum(if then[?] = 'a' then 1 else 0), sum(if not in.`0` = 1 then 1 else 0)")]
     [InlineData("select count(*) group by lower(if a = 1 then @Service else @Environment), Bytes / 1024", "select count(*) group by lower(if a = 1 then @Service else @Environment), Bytes / 1024")]
     [InlineData("select count(*) where Tags[?] = 'a' or not Items[*].Qty > 0", "select count(*) where Tags[?] = 'a' or not Items[*].Qty > 0")]
     public void Prints_only_the_parentheses_it_needs(string tql, string printed)
