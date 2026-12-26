@@ -406,6 +406,25 @@ public sealed class TenantRedisUserTests(RedisAclFixture redis) : IClassFixture<
     }
 
     [Fact]
+    public async Task With_the_setting_off_a_node_that_cant_be_reached_is_named_only_if_the_user_was_found_elsewhere()
+    {
+        await using var server = await RedisProcess.ConnectAsync($"{redis.Primary},127.0.0.1:1,connectTimeout=500", enabled: false);
+
+        // Never made (the default): nothing to say.
+        await server.Users.DropAsync(NewTenant("acme"), Ct);
+        Assert.DoesNotContain(server.Log.Messages, m => m.Level == LogLevel.Warning);
+
+        // Made while the setting was on, and found: the node it couldn't reach may keep it too.
+        var globex = NewTenant("globex");
+        await AdminAsync(redis.Primary, "ACL", "SETUSER", globex.DatabaseName, "on", "nopass");
+        await server.Users.DropAsync(globex, Ct);
+        Assert.DoesNotContain(globex.DatabaseName, await AclUsersAsync(redis.Primary));
+        var warning = Assert.Single(server.Log.Messages, m => m.Level == LogLevel.Warning).Text;
+        Assert.Contains("127.0.0.1:1", warning, StringComparison.Ordinal);
+        Assert.Contains(globex.DatabaseName, warning, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Through_Sentinel_tenants_keep_the_servers_credentials()
     {
         // Its client would sign in to the Sentinels as the tenant's user too, which aren't given one.

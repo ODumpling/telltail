@@ -135,21 +135,19 @@ internal sealed partial class TenantRedisUsers(
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            var unreachable = new List<string>();
+            var found = false;
             foreach (var server in Servers(redis, connected: false))
             {
                 if (!server.IsConnected)
                 {
-                    if (Volatile.Read(ref _state) != Unsupported)
-                    {
-                        LogDropFailed(null, tenant.DatabaseName, Name(server));
-                    }
-
+                    unreachable.Add(Name(server));
                     continue;
                 }
 
                 try
                 {
-                    await server.ExecuteAsync("ACL", "DELUSER", tenant.DatabaseName).WaitAsync(cancellationToken);
+                    found |= (long)await server.ExecuteAsync("ACL", "DELUSER", tenant.DatabaseName).WaitAsync(cancellationToken) > 0;
                 }
                 catch (Exception ex) when (NotSupported(ex) is not null && Volatile.Read(ref _state) != Supported)
                 {
@@ -158,6 +156,17 @@ internal sealed partial class TenantRedisUsers(
                 catch (Exception ex) when (ex is RedisException or TimeoutException || NotSupported(ex) is not null)
                 {
                     LogDropFailed(ex, tenant.DatabaseName, Name(server));
+                }
+            }
+
+            // Where it may have been made: with the setting on, once users were made, or found on a node that was reached. Not for
+            // every tenant deleted where users never were (the default).
+            var state = Volatile.Read(ref _state);
+            if (found || state == Supported || (storage.RedisUsers && state != Unsupported))
+            {
+                foreach (var name in unreachable)
+                {
+                    LogDropFailed(null, tenant.DatabaseName, name);
                 }
             }
         }
@@ -342,7 +351,7 @@ internal sealed partial class TenantRedisUsers(
     [LoggerMessage(LogLevel.Warning, "The Redis user {User} of a deleted tenant may be left on {EndPoint}, which couldn't be reached or refused: drop it there with ACL DELUSER")]
     private partial void LogDropFailed(Exception? exception, string user, string endPoint);
 
-    [LoggerMessage(LogLevel.Warning, "The tenant's Redis user {User} couldn't be made on {EndPoint}, which was lost meanwhile: it is made there once it answers")]
+    [LoggerMessage(LogLevel.Warning, "The tenant's Redis user {User} couldn't be made on {EndPoint}, which couldn't answer now (lost, loading or slow): it is made there once it answers")]
     private partial void LogSkipped(Exception exception, string user, string endPoint);
 
     [LoggerMessage(LogLevel.Information, "Made the tenant's Redis user {User} on {EndPoint}, which didn't have it")]
