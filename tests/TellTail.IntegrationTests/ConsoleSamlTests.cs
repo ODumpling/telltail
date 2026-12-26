@@ -376,6 +376,7 @@ public sealed class ConsoleSamlTests : IAsyncDisposable
     [Theory]
     [InlineData("Auth:Saml:EntityId", "urn:telltail:console", "Tenants:Console:Saml:EntityId urn:telltail:console is a tenant's own")]
     [InlineData("Tenants:Settings:acme:Auth:Saml:EntityId", "urn:telltail:console", "Tenants:Console:Saml:EntityId urn:telltail:console is a tenant's own")]
+    [InlineData("Tenants:Settings:console:Auth:Saml:EntityId", "urn:telltail:{tenant}", "Tenants:Console:Saml:EntityId urn:telltail:console is a tenant's own")]
     [InlineData("Tenants:Console:Saml:IdpCertificate", "", "Tenants:Console:Saml:IdpCertificate or Tenants:Console:Saml:IdpCertificateFile is required")]
     public void An_entity_id_of_a_tenants_or_settings_the_protocol_refuses_dont_start(string key, string value, string problem)
     {
@@ -386,15 +387,15 @@ public sealed class ConsoleSamlTests : IAsyncDisposable
         Assert.Contains(problem, error.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void An_entity_id_a_tenant_has_by_default_doesnt_start_either()
+    [Theory]
+    [InlineData("acme", "https://acme.example.com/", "https://acme.example.com/api/auth/saml/metadata")]
+    [InlineData("my_team", "https://{tenant}.example.com/", "https://my-team.example.com/api/auth/saml/metadata")] // as the tenant gets it
+    public void An_entity_id_a_tenant_has_by_default_doesnt_start_either(string tenant, string baseUrl, string entityId)
     {
         // The tenant sets no entity ID: its BaseUrl gives it one, which the console can't take.
-        var configuration = Configuration(
-            ("Tenants:Settings:acme:Auth:Saml:BaseUrl", "https://acme.example.com/"),
-            ("Tenants:Console:Saml:EntityId", "https://acme.example.com/api/auth/saml/metadata"));
+        var configuration = Configuration(($"Tenants:Settings:{tenant}:Auth:Saml:BaseUrl", baseUrl), ("Tenants:Console:Saml:EntityId", entityId));
         var error = Assert.Throws<InvalidOperationException>(() => TenantOptions.From(configuration).Console.Saml.Resolve(Tenancy.Domain, Path.GetTempPath(), configuration));
-        Assert.Contains("Tenants:Console:Saml:EntityId https://acme.example.com/api/auth/saml/metadata is a tenant's own", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"Tenants:Console:Saml:EntityId {entityId} is a tenant's own", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

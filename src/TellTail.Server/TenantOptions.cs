@@ -380,12 +380,19 @@ public sealed class ConsoleSamlOptions
     /// <summary>
     /// The entity IDs tenants' SAML sign-in has: the server's (the default tenant's), and those of
     /// <c>Tenants:Settings:&lt;slug&gt;</c>; each its <c>EntityId</c>, or without one the default its <c>BaseUrl</c> gives
-    /// (as <see cref="SamlOptions.Validate"/> works it out).
+    /// (as <see cref="SamlOptions.Validate"/> works it out), with <see cref="TenantConfiguration.SlugPlaceholder"/> the
+    /// tenant's slug, as <see cref="TenantConfiguration"/> gives it them.
     /// </summary>
     private static IEnumerable<string> TenantEntityIds(IConfiguration configuration) =>
-        new[] { configuration.GetSection(SamlOptions.SectionName) }
-            .Concat(configuration.GetSection("Tenants:Settings").GetChildren().Select(tenant => tenant.GetSection(SamlOptions.SectionName)))
-            .Select(saml => saml["EntityId"]?.Trim() is { Length: > 0 } id ? id : DefaultEntityId(saml["BaseUrl"]))
+        new[] { (Slug: (string?)null, Saml: configuration.GetSection(SamlOptions.SectionName)) }
+            .Concat(configuration.GetSection("Tenants:Settings").GetChildren()
+                .Select(tenant => (Slug: (string?)tenant.Key.Replace('_', '-'), Saml: tenant.GetSection(SamlOptions.SectionName))))
+            .Select(t =>
+            {
+                string? Setting(string key) =>
+                    t.Slug is null ? t.Saml[key] : t.Saml[key]?.Replace(TenantConfiguration.SlugPlaceholder, t.Slug, StringComparison.Ordinal);
+                return Setting("EntityId")?.Trim() is { Length: > 0 } id ? id : DefaultEntityId(Setting("BaseUrl"));
+            })
             .OfType<string>();
 
     private static string? DefaultEntityId(string? baseUrl) =>
