@@ -111,7 +111,7 @@ public sealed partial class ClickHouseEventStore
     /// default): a trace search's candidate trace ids (#349). Sent at <see cref="TraceSpillBytes"/> (none at 0) with
     /// <see cref="CandidateSetOverflowSetting"/> at <c>throw</c>, so a search with more candidates than fit in memory fails
     /// with SET_SIZE_LIMIT_EXCEEDED, refused as too large (a 400), rather than holding a set that grows with the traces in
-    /// its range: at 512 MiB, about 6 million candidate traces on ClickHouse 26.11 and 10 million on 25.8 (87 and 52 bytes
+    /// its range: at 512 MiB, about 6 million candidate traces in memory on ClickHouse 26.11 (where it can't spill them) and 10 million on 25.8 (87 and 52 bytes
     /// a trace id, in a set of 120,000). It counts the set's memory alone: from ClickHouse 26.10 the set spills to disk
     /// before it reaches the cap (<see cref="ExternalSetSetting"/>), and a spilled set of any size passes. A server whose
     /// profile rejects either gets the query again without both, as for the spill settings.
@@ -130,8 +130,8 @@ public sealed partial class ClickHouseEventStore
     /// more), with a quarter each for the Bloom filter (<see cref="ExternalSetBloomFilterSetting"/>) and the cache of
     /// blocks (<see cref="ExternalSetCacheSetting"/>) a spilled set keeps in memory: at the default 512 MiB, those two at
     /// ClickHouse's own 128 MiB. A spilled set is slower to look up: over a day of 10 million spans (a million candidate
-    /// traces of ten, of 20 million spans read) on 26.11, 0.8 to 1 s against 0.3 to 0.45 s in memory, at 220 to 275 MiB
-    /// against 385 to 410. A spilled set is merged back from its parts holding about 1 MiB of each, which the cap does
+    /// traces of ten, of 20 million spans read) on 26.11, 0.8 to 1.1 s against 0.3 to 0.45 s in memory, at 215 to 275 MiB
+    /// against 385 to 411. A spilled set is merged back from its parts holding about 1 MiB of each, which the cap does
     /// count: past some 500 parts at the default it is refused all the same (at an 8 MiB cap, 700,000 trace ids were,
     /// where 500,000 passed; 60,000 in memory). ClickHouse 25.8 and 26.9 don't know the settings (UNKNOWN_SETTING, naming the first), and a
     /// settings profile may forbid them: such a server gets the query again without all three, as for the spill settings,
