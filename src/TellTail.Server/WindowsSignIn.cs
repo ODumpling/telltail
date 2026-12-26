@@ -358,18 +358,20 @@ internal sealed class WindowsGroupSids(
     /// </summary>
     public async Task<WindowsAccountSid?> FindForPolicyAsync(string name, CancellationToken cancellationToken)
     {
+        var timeout = options.Value.GroupLookupTimeout;
         PolicyLookup running;
         lock (_lock)
         {
             if (!_policyLookups.TryGetValue(name, out running!))
             {
-                running = new PolicyLookup();
+                running = new PolicyLookup(new CancellationTokenSource(SlotWait(timeout), time));
                 _policyLookups[name] = running;
-                running.Found = RunForPolicyAsync(name, running, options.Value.GroupLookupTimeout);
+                running.Found = RunForPolicyAsync(name, running);
             }
+
+            running.Waiting++;
         }
 
-        var timeout = options.Value.GroupLookupTimeout;
         try
         {
             DateTimeOffset started;
@@ -377,9 +379,10 @@ internal sealed class WindowsGroupSids(
             {
                 started = await running.Started.Task.WaitAsync(SlotWait(timeout), time, cancellationToken);
             }
-            catch (TimeoutException)
+            catch (Exception)
             {
-                throw new TimeoutException($"no lookup could start within {SlotWait(timeout).TotalSeconds:0.###} s: earlier ones are still waiting for an answer");
+                Leave(running);
+                throw;
             }
 
             var left = started + timeout - time.GetUtcNow();
@@ -395,6 +398,12 @@ internal sealed class WindowsGroupSids(
                 throw new TimeoutException($"no answer within {timeout.TotalSeconds:0.###} s ({WindowsSignInOptions.SectionName}:GroupLookupTimeout)");
             }
         }
+        catch (TimeoutException e) when (!running.Started.Task.IsCompletedSuccessfully)
+        {
+            throw new WindowsGroupLookupException(
+                $"couldn't look up the SID of {name}",
+                new TimeoutException($"no lookup could start within {SlotWait(timeout).TotalSeconds:0.###} s: earlier ones are still waiting for an answer", e));
+        }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             throw new WindowsGroupLookupException($"couldn't look up the SID of {name}", e);
@@ -402,30 +411,54 @@ internal sealed class WindowsGroupSids(
     }
 
     /// <summary>
-    /// Waits for a slot, says when it started, looks the name up, and forgets it once its thread returned. Stops waiting for a
-    /// slot when the save that started it would have (<see cref="SlotWait"/>), so no lookup runs that nobody waits for, and a
-    /// later save of the name starts one of its own rather than queueing behind it.
+    /// A save stopped waiting for a lookup that hasn't started: the last one to leave (timed out or cancelled, the request cut
+    /// off by a proxy, say) stops its wait for a slot, so no lookup runs that nobody waits for, and a later save of the name
+    /// starts one of its own rather than queueing behind it.
     /// </summary>
-    private async Task<WindowsAccountSid?> RunForPolicyAsync(string name, PolicyLookup state, TimeSpan timeout)
+    private void Leave(PolicyLookup state)
     {
-        using (var giveUp = new CancellationTokenSource(SlotWait(timeout), time))
+        lock (_lock)
         {
-            try
+            if (--state.Waiting == 0 && !state.Started.Task.IsCompleted)
             {
-                await _policySlots.WaitAsync(giveUp.Token);
+                state.GiveUp.Cancel();
             }
-            catch (OperationCanceledException)
+        }
+    }
+
+    /// <summary>
+    /// Waits for a slot, says when it started, looks the name up, and forgets it once its thread returned. Stops waiting for a
+    /// slot when the saves waiting for it have left (<see cref="Leave"/>), or when the one that started it would have
+    /// (<see cref="SlotWait"/>).
+    /// </summary>
+    private async Task<WindowsAccountSid?> RunForPolicyAsync(string name, PolicyLookup state)
+    {
+        try
+        {
+            await _policySlots.WaitAsync(state.GiveUp.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Under the lock, as Leave cancels under it: never cancelled once disposed. Its waiters see the timeout through
+            // Started; Found is read only once that succeeded.
+            lock (_lock)
             {
-                // Its waiters see the timeout through Started; Found is read only once that succeeded.
                 Forget(name, state);
+                state.GiveUp.Dispose();
                 state.Started.TrySetException(new TimeoutException());
-                return null;
             }
+
+            return null;
         }
 
         try
         {
-            state.Started.TrySetResult(time.GetUtcNow());
+            lock (_lock)
+            {
+                state.Started.TrySetResult(time.GetUtcNow());
+                state.GiveUp.Dispose();
+            }
+
             return await Task.Run(() => lookup.FindAccount(name));
         }
         catch (Exception e)
@@ -458,12 +491,19 @@ internal sealed class WindowsGroupSids(
     /// </summary>
     private static TimeSpan SlotWait(TimeSpan timeout) => timeout * (Data.Access.AccessPolicy.MaxGroups / PolicyLookups);
 
-    /// <summary>One name's policy lookup: when it got a slot, and what it found (done once its thread returned).</summary>
-    private sealed class PolicyLookup
+    /// <summary>
+    /// One name's policy lookup: when it got a slot, and what it found (done once its thread returned). The saves still
+    /// waiting for it to start, and what stops its wait for a slot, both under the lock.
+    /// </summary>
+    private sealed class PolicyLookup(CancellationTokenSource giveUp)
     {
         public TaskCompletionSource<DateTimeOffset> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task<WindowsAccountSid?> Found { get; set; } = null!;
+
+        public CancellationTokenSource GiveUp { get; } = giveUp;
+
+        public int Waiting { get; set; }
     }
 
     /// <summary>Looks the name up, and keeps the answer for <see cref="Lifetime"/> (a SID) or <see cref="FailureBackoff"/>.</summary>

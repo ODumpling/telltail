@@ -602,6 +602,46 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_policy_lookup_whose_saves_were_all_cut_off_before_it_started_is_never_run()
+    {
+        // 10 s each, so only the save going away stops the fifth's wait for a slot (250 s) in time.
+        var server = Server(("AutoProvision", "true"), ("GroupLookupTimeout", "00:00:10"));
+        var admin = server.CreateAuthenticatedClient();
+        var names = Enumerable.Range(1, 5).Select(i => $@"CORP\Shift {i}").ToArray();
+        for (var i = 0; i < names.Length; i++)
+        {
+            _groupLookup.Sids[names[i]] = $"{Domain}-{3201 + i}";
+        }
+
+        using var gate = new ManualResetEventSlim(false);
+        _groupLookup.Gate = gate;
+        var held = admin.PostAsJsonAsync("/api/access-policies", new { name = "Held", groups = names[..4] }, Ct);
+        while (_groupLookup.Calls < 4)
+        {
+            await Task.Delay(20, Ct);
+        }
+
+        // A save of a fifth name waits for a slot, and is cut off (a proxy's timeout, a closed tab).
+        using (var cutOff = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        {
+            var fifth = admin.PostAsJsonAsync("/api/access-policies", new { name = "Fifth", groups = new[] { names[4] } }, cutOff.Token);
+            await Task.Delay(300, Ct);
+            await cutOff.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fifth);
+        }
+
+        await Task.Delay(300, Ct);
+        gate.Set();
+        Assert.Equal(HttpStatusCode.Created, (await held).StatusCode);
+        await Task.Delay(500, Ct);
+        Assert.Equal(4, _groupLookup.Calls);
+
+        var saved = await admin.PostAsJsonAsync("/api/access-policies", new { name = "Fifth", groups = new[] { names[4] } }, Ct);
+        Assert.Equal(HttpStatusCode.Created, saved.StatusCode);
+        Assert.Equal(5, _groupLookup.Calls);
+    }
+
+    [Fact]
     public async Task A_windows_name_a_sign_in_is_never_matched_by_is_refused_on_save()
     {
         var server = Server(("AutoProvision", "true"));
