@@ -141,6 +141,18 @@ public sealed class JoinTests
         Assert.Equal(["t", "total"], plain.Pipeline!.Joins.Single().Fields.Select(f => f.Name));
     }
 
+    // What the editor offers after on (Sol r4): a built-in's name in any case, a key named by an eval of itself, a time
+    // key matched by @Timestamp; a key a parse names anew is no longer one, and a column needs a plain name to join.
+    [Fact]
+    public void Joins_the_editor_offers_parse()
+    {
+        Assert.Equal(2, TqlParser.ParseAggregate("| join (| stats count(*) as n by @Service, Host) on @service, Host").Pipeline!.Joins.Single().Keys.Count);
+        Assert.Single(TqlParser.ParseAggregate("| join (| stats count(*) as n by svc | eval svc = svc) on svc").Pipeline!.Joins);
+        Assert.Single(TqlParser.ParseAggregate("| join (| stats count(*) as n by time(1h) as t) on t = @Timestamp").Pipeline!.Joins);
+        Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| join (| stats count(*) as n by time(1h)) on time(1h) = @Service"));
+        Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| join (| stats count(*) as n, max(Elapsed) by @Service) on @Service"));
+    }
+
     [Fact]
     public void A_joined_query_has_its_own_scope()
     {

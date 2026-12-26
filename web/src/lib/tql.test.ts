@@ -470,10 +470,22 @@ describe('tqlCompletions in piped queries', () => {
     expect(renamed).toContain('n')
     expect(renamed).not.toContain('svc')
     expect(renamed).not.toContain('top')
-    // Its columns but its keys are fields after it.
-    const after = piped('| join (| stats count(*) as n, max(Elapsed) by @Service as s) on s | where ‸')
-    expect(after).toEqual(expect.arrayContaining(['n', 'max(Elapsed)', '@Level']))
+    // Its columns with a plain name but its keys are fields after it: max(Elapsed) needs as to be one (Sol r4).
+    const after = piped('| join (| stats count(*) as n, max(Elapsed) as top by @Service as s) on s | where ‸')
+    expect(after).toEqual(expect.arrayContaining(['n', 'top', '@Level']))
     expect(after).not.toContain('s')
+    expect(piped('| join (| stats count(*) as n, max(Elapsed) by @Service) on @Service | where ‸')).not.toContain('max(Elapsed)')
+    // A time key's value is a time (Sol r4): @Timestamp, or after stats a column of these rows.
+    expect(piped('| join (| stats count(*) as n by time(1h)) on time(1h) = ‸')).toEqual(['@Timestamp'])
+    expect(piped('| join (| stats count(*) as n by time(1h) as t) on t = ‸')).toEqual(['@Timestamp'])
+    expect(piped('| stats count(*) as c by time(1h) | join (| stats count(*) as n by time(1h)) on time(1h) = ‸')).toContain('time(1h)')
+    expect(piped('| join (| stats count(*) as n by @Service) on @Service = ‸')).toContain('@Service')
+    // A key named by an eval of itself stays the key; one parse names anew isn't (Sol r4).
+    expect(piped('| join (| stats count(*) as n by svc | eval svc = svc) on ‸')).toEqual(['svc'])
+    expect(piped("| join (| stats count(*) as n by svc | parse Host as '*' as svc) on ‸")).toEqual([])
+    // A built-in's name in any case is the built-in; a quoted attribute named like one isn't (Sol r4).
+    expect(piped('| join (| stats count(*) as n by @Service, Host) on @service, ‸')).toEqual(['Host'])
+    expect(piped('| join (| stats count(*) as n by `@Service`, @Service) on `@Service`, ‸')).toEqual(['@Service'])
     const columns = piped('| stats count(*) as c by @Service | join (| stats count(*) as all) | where ‸')
     expect(columns).toEqual(expect.arrayContaining(['c', 'all']))
     expect(columns).not.toContain('@Level')

@@ -462,7 +462,12 @@ export function tqlCompletions(
     }
     const stage = piped?.stage
     // Where a stage takes a name of its own (eval x =, as x, lookup's table and columns) or a number (limit): nothing to offer.
-    const slot = stage !== undefined ? stageSlot(stage, before, text) : undefined
+    const stageAt = stage !== undefined ? stageSlot(stage, before, text) : undefined
+    // A joined time key's value is a time (Sol r4): @Timestamp, or after stats one of these rows' columns.
+    if (stageAt === 'time' && !piped?.columnsOnly) {
+      return typing || context.explicit ? { from, to, options: [{ label: '@Timestamp', type: 'constant' }] } : null
+    }
+    const slot = stageAt === 'time' ? 'value' : stageAt
     if (slot === 'none') return null
     if (slot && typeof slot === 'object') {
       if (!typing && !context.explicit) return null
@@ -717,10 +722,12 @@ function joinedQuery(stage: Token[]): { tokens: Token[]; rest: Token[] } | undef
  * A joined query's columns (its fields after its last stage), and of those its last stats' keys: each column's name → the
  * key it holds (its name in that stats), so two names of one key are one key (Sol r2), through eval and fields (Sol r3).
  */
-function joinedColumns(tokens: Token[]): { columns: string[]; keys: Map<string, string> } {
+function joinedColumns(tokens: Token[]): { columns: string[]; keys: Map<string, string>; times: Set<string> } {
   let columns: string[] = []
   // Every name of a key so far (an eval's too), whether a column or not.
   let aliases = new Map<string, string>()
+  // The keys that are times (time(1h), @Timestamp), by their names in that stats: matched only by a time (Sol r4).
+  let times = new Set<string>()
   const keyOfName = (text: string) => [...aliases].find(([label]) => sameName(label, text))?.[1]
   const pipes = pipesOf(tokens)
   pipes.forEach((pipe, k) => {
@@ -728,16 +735,23 @@ function joinedColumns(tokens: Token[]): { columns: string[]; keys: Map<string, 
     const stage = tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length)
     if (name === 'stats') {
       columns = []
-      aliases = new Map(stageParts(name, stage).flatMap((part) => (part.keys ? keyName(part) : [])).map((key) => [key, key]))
+      const keyed = stageParts(name, stage).filter((part) => part.keys)
+      aliases = new Map(keyed.flatMap(keyName).map((key) => [key, key]))
+      times = new Set(keyed.filter((part) => isTimeKey(unwrapped(part.tokens))).flatMap(keyName))
     }
     if (name === 'eval') {
-      // name = <a key's name>: another name of it; a name given anything else is no longer one.
+      // name = <a key's name>: another name of it; a name given anything else is no longer one. The value is read
+      // before the name is given (eval svc = svc keeps svc the key: Sol r4).
       for (const { tokens: [defined, equals, ...value] } of stageParts(name, stage)) {
         if (defined?.type !== 'name' || equals?.text !== '=') continue
-        for (const label of [...aliases.keys()]) if (sameName(label, defined.text)) aliases.delete(label)
         const key = keyOfName(joined(unwrapped(value)))
+        for (const label of [...aliases.keys()]) if (sameName(label, defined.text)) aliases.delete(label)
         if (key !== undefined) aliases.set(defined.text, key)
       }
+    }
+    if (name === 'parse') {
+      // parse's names are new fields: a key's name it gives is no longer the key's (Sol r4).
+      for (const [defined] of stageFields(name, stage)) for (const label of [...aliases.keys()]) if (sameName(label, defined)) aliases.delete(label)
     }
     if (name === 'fields') {
       // Its columns are the rows' now: each named by its as name, or as written; a key under another name is still one (Sol r1).
@@ -751,12 +765,24 @@ function joinedColumns(tokens: Token[]): { columns: string[]; keys: Map<string, 
     }
     columns = [...new Set([...columns, ...stageFields(name, stage).map(([label]) => label)])]
   })
-  return { columns, keys: new Map([...aliases].filter(([label]) => columns.some((column) => sameName(column, label)))) }
+  return { columns, keys: new Map([...aliases].filter(([label]) => columns.some((column) => sameName(column, label)))), times }
 }
 
-/** Whether two names, as written, are one: a name quoted with backticks is the name (`svc` is svc). */
+/** Whether a stats key, as its tokens, is a time: time(...) or @Timestamp. */
+function isTimeKey(part: Token[]): boolean {
+  return (part.length === 1 && part[0].type === 'builtin' && part[0].text.toLowerCase() === '@timestamp') || (part.length > 1 && isNamedKey(part))
+}
+
+/**
+ * Whether two names, as written, are one: a name quoted with backticks is the name (`svc` is svc), a built-in's is in
+ * any case (@service is @Service), and a quoted attribute named like a built-in (`@Service`) isn't the built-in (Sol r4).
+ */
 function sameName(a: string, b: string): boolean {
-  const bare = (text: string) => (/^`(?:[^`]|``)*`$/.test(text) ? text.slice(1, -1).replaceAll('``', '`') : text)
+  const bare = (text: string) => {
+    if (!/^`(?:[^`]|``)*`$/.test(text)) return text.startsWith('@') ? text.toLowerCase() : text
+    const name = text.slice(1, -1).replaceAll('``', '`')
+    return name.startsWith('@') ? `\`${name}` : name
+  }
   return bare(a) === bare(b)
 }
 
@@ -844,17 +870,15 @@ function stageFields(stage: string, tokens: Token[]): [label: string, detail: st
     case 'fields':
       return stageParts(stage, tokens).flatMap(({ name }) => (name ? [[name.text, 'field'] as [string, string]] : []))
     case 'join': {
-      // The joined query's columns but those on matches (another name of a key is a field: Sol r2).
+      // The joined query's columns but those on matches (another name of a key is a field: Sol r2). Only a plain name
+      // can be a field's: the server leaves out a matched key's other names that aren't (@Service: Opus r4) and refuses
+      // any other column without one (max(Elapsed) needs as: Sol r4).
       const query = joinedQuery(tokens)
       if (!query) return []
-      const { columns, keys } = joinedColumns(query.tokens)
+      const { columns } = joinedColumns(query.tokens)
       const matched = joinOn(query.rest).map((part) => joined(unwrapped(keyOf(part))))
-      const matchedKeys = new Set(matched.map((written) => [...keys].find(([label]) => sameName(label, written))?.[1]))
-      // Another name of a matched key that can't be a field's (@Service, time(1h)) is left out, as the server does (Opus r4).
       const plain = (label: string) => /^(?:[\p{L}_][\p{L}\p{N}_]*|`(?:[^`]|``)*`)$/u.test(label)
-      return columns
-        .filter((label) => !matched.some((key) => sameName(label, key)) && (plain(label) || !matchedKeys.has(keys.get(label))))
-        .map((label) => [label, 'field'] as [string, string])
+      return columns.filter((label) => plain(label) && !matched.some((key) => sameName(label, key))).map((label) => [label, 'field'] as [string, string])
     }
     default:
       return []
@@ -902,10 +926,10 @@ function joined(part: Token[]): string {
 /**
  * What goes at the cursor in a piped query's stage, from its tokens after its keyword: nothing to offer ('none': a name of
  * its own, lookup's table or columns, limit's number), the keywords that may follow a value (`as`, `by`, `asc`, ...),
- * an aggregate, a key or value (stats', sort's, fields', an eval's, parse's text, lookup's value; never a condition), or
- * undefined where the usual rules apply (a where's condition, inside a value).
+ * an aggregate, a key or value (stats', sort's, fields', an eval's, parse's text, lookup's value; never a condition), a time
+ * (a join's time key's value), or undefined where the usual rules apply (a where's condition, inside a value).
  */
-function stageSlot(stage: string, tokens: Token[], text: string): 'none' | 'aggregate' | 'key' | 'value' | readonly string[] | undefined {
+function stageSlot(stage: string, tokens: Token[], text: string): 'none' | 'aggregate' | 'key' | 'value' | 'time' | readonly string[] | undefined {
   if (stage === 'where') return undefined
   if (stage === 'limit' || !stageNames.has(stage)) return 'none'
   if (stage === 'lookup') {
@@ -957,7 +981,9 @@ function stageSlot(stage: string, tokens: Token[], text: string): 'none' | 'aggr
 function joinSlot(tokens: Token[], text: string): ReturnType<typeof stageSlot> {
   const query = joinedQuery(tokens)
   if (!query) return tokens.length === 0 ? ['left', 'inner'] : 'none'
-  const { keys } = joinedColumns(query.tokens)
+  const { keys, times } = joinedColumns(query.tokens)
+  // The key an on part matches, by any of its names.
+  const keyMatched = (part: Token[]) => [...keys].find(([label]) => sameName(label, joined(unwrapped(keyOf(part)))))?.[1]
   // on only when its last stats has keys (without, its one row joins every row: Sol r2).
   if (query.rest.length === 0) return keys.size > 0 ? ['on'] : []
   const parts = joinOn(query.rest)
@@ -965,13 +991,13 @@ function joinSlot(tokens: Token[], text: string): ReturnType<typeof stageSlot> {
   const part = parts.at(-1)!
   if (part.length === 0) {
     // The keys not yet matched, by any of their names.
-    const used = new Set(parts.slice(0, -1).map((p) => [...keys].find(([label]) => sameName(label, joined(unwrapped(keyOf(p)))))?.[1]))
+    const used = new Set(parts.slice(0, -1).map(keyMatched))
     return [...keys].filter(([, key]) => !used.has(key)).map(([label]) => label)
   }
   const equals = keyOf(part).length
   if (equals === part.length) return []
   const value = part.slice(equals + 1)
-  if (value.length === 0) return 'value'
+  if (value.length === 0) return times.has(keyMatched(part) ?? '') ? 'time' : 'value'
   const { keywords, pending } = conditionalKeywords(text, value)
   const prev = value.at(-1)!
   const open = value.reduce((d, t) => d + (t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0), 0) > 0
