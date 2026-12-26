@@ -21,7 +21,7 @@ internal static partial class QueryText
 {
     // Binding strengths, loosest first, as the parser's precedences. A node stands in a slot without parentheses where
     // its strength is at least the slot's. An if (Conditional) stands anywhere but before arithmetic (its else takes the
-    // arithmetic after it: Followed).
+    // arithmetic after it: _followed, Trails).
     internal const int Anywhere = 0;
     internal const int Or = 1;
     internal const int And = 2;

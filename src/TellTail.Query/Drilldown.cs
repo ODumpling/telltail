@@ -32,7 +32,7 @@ public sealed record Drilldown
     /// <summary>
     /// For each result column: for a group key, the TQL that its value is compared with, written to go before
     /// <c>= value</c> (<c>@Service</c>, <c>Http.Route</c>, <c>Bytes / 1024</c>, <c>lower(Name)</c>,
-    /// <c>(if @Level = 'Error' then 'bad' else 'ok')</c>); null for the time bucket, the aggregates and a key
+    /// <c>if @Level = 'Error' then 'bad' else 'ok'</c>); null for the time bucket, the aggregates and a key
     /// that can't be compared (a comparison on it wouldn't parse, or wouldn't read as that key).
     /// </summary>
     public required IReadOnlyList<string?> Keys { get; init; }
