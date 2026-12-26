@@ -419,6 +419,12 @@ public sealed class TenantDatabaseUserOptions
     public bool Enabled { get; set; }
 
     /// <summary>
+    /// Also a Redis user for each tenant's live tail between nodes (<see cref="TenantRedisUsers"/>), where Redis has them. On by
+    /// default with <see cref="Enabled"/>; off: tenants sign in to Redis with the server's credentials.
+    /// </summary>
+    public bool Redis { get; set; } = true;
+
+    /// <summary>
     /// What tenants' passwords are derived from: they aren't kept anywhere. Required while enabled, at least
     /// <see cref="MinSecretLength"/> characters, the same on every node. A new one gives every tenant new passwords.
     /// </summary>

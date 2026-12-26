@@ -68,6 +68,17 @@ public sealed class ClusterFixture : IAsyncLifetime
         return _postgres.GetConnectionString();
     }
 
+    /// <summary>The Redis server's connection string, as its default user.</summary>
+    public string RedisServer()
+    {
+        if (_redis is null || _postgres is null)
+        {
+            Assert.Skip("Docker is not available.");
+        }
+
+        return _redis.GetConnectionString();
+    }
+
     /// <summary>Settings for one node of a cluster; nodes given the same settings share every store.</summary>
     public Dictionary<string, string> ClusterSettings()
     {

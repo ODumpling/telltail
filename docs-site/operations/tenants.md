@@ -18,7 +18,7 @@ Each tenant runs as a whole TellTail inside the server process, with its own sto
 | --- | --- | --- |
 | Events, spans, metrics, profiles | A data folder for each tenant: `<data>/tenants/<name>-<id>` | A ClickHouse database for each tenant: `telltail_<name>_<id>` |
 | Users, keys, settings | A SQLite file in that folder | A PostgreSQL database for each tenant, same name |
-| Database credentials | – | The server's; with [`Tenants:DatabaseUsers`](#database-users), a PostgreSQL and a ClickHouse user for each tenant that can use only its databases |
+| Database credentials | – | The server's; with [`Tenants:DatabaseUsers`](#database-users), a PostgreSQL and a ClickHouse user for each tenant that can use only its databases, and a Redis user that can use only its channel |
 | Live tail between nodes | – | A Redis channel for each tenant |
 | Cookie keys | Each tenant's own | Each tenant's own |
 
@@ -195,7 +195,7 @@ Works as with one tenant: see [Scaling](/operations/scaling). The PostgreSQL use
 
 ### Database users
 
-By default every tenant opens its databases with the server's credentials: what keeps it out of the others' is that its container only knows its own databases' names. As defence in depth, each tenant can sign in as a PostgreSQL and a ClickHouse user of its own, which the database servers let use only its databases:
+By default every tenant opens its databases with the server's credentials: what keeps it out of the others' is that its container only knows its own databases' names. As defence in depth, each tenant can sign in as a PostgreSQL and a ClickHouse user of its own, which the database servers let use only its databases, and as a [Redis user](#redis) of its own:
 
 ```sh
 Tenants__DatabaseUsers__Enabled=true
@@ -224,7 +224,23 @@ What the users can still reach, by the database servers' defaults:
 
 - PostgreSQL lets `PUBLIC` connect to every database not made by TellTail, the server's own (the default tenant's, with the registry) included, and `postgres` and `template1`. A tenant's user can't read the server's tables there, but it could take the advisory locks the server's nodes take turns with, and, on PostgreSQL 14 and older, make objects in `public` (after which it can't be dropped). Take `CONNECT` away: `REVOKE CONNECT ON DATABASE <each> FROM PUBLIC` (or refuse `telltail_*` users there in `pg_hba.conf`), and on 14 and older `REVOKE CREATE ON SCHEMA public FROM PUBLIC`.
 - ClickHouse lets every user read system tables such as `system.query_log` and `system.processes`, which show other tenants' queries, unless `access_control_improvements.select_from_system_db_requires_grant` (and `select_from_information_schema_requires_grant`) are on. Turn them on: what the tenants' users need is granted.
-- Redis isn't covered: live tail between nodes still signs in with the server's credentials (`Cluster:Redis`).
+
+#### Redis
+
+Live tail between nodes goes through a Redis channel for each tenant (`Cluster:Redis`). With the setting on, each tenant signs in to Redis as a user of its own too, named and with a password derived as its database users' are, that may only publish and subscribe to its own channels (live tail, and its client's configuration channel next to it): no keys, no other channel, no pattern over them. A channel prefix in `Cluster:Redis` is in the rules too. Its rules, set with one `ACL SETUSER` (the password as its SHA-256, never itself):
+
+```text
+reset on #<sha256> resetchannels &telltail:live-tail:<tenant id> &telltail:live-tail:<tenant id>:config +subscribe +unsubscribe +publish +ping +echo +hello +role +client|setname +client|id +cluster|nodes +cluster|slots
+```
+
+`+role` lets its client find the primary among several nodes, and `+cluster|nodes` and `+cluster|slots` a Redis Cluster's slots; the rest is what the client sends as it connects. The tenant's connection turns off what else of the client's it may not run (its tie-breaker key, `CLIENT SETINFO`, `CONFIG` and `INFO`: it tells the primary from replicas by `HELLO` and `ROLE`), and its configuration channel is the tenant's own, so `ACL LOG` shows only what a tenant tried that it may not. Redis 6.2, 7.0, 7.4 and 8 are tested. `Tenants__DatabaseUsers__Redis=false` keeps the database users and leaves Redis to the server's credentials.
+
+- **Found out, not configured.** Not every Redis has users: before 6.2 there are no channel rules, and managed services often take the `ACL` command away. As a node starts its first tenant it tries: where Redis answers that it doesn't know the command, has no channel rules, or doesn't let the server's user run it (`NOPERM`), the node logs one warning saying so, and its tenants sign in with the server's credentials, as without the setting. So it does through Sentinel (`serviceName` in `Cluster:Redis`): the tenant's client would sign in to the Sentinels too, where its user isn't made. Restart the node after fixing that. The server's Redis user needs `ACL SETUSER`, `ACL DELUSER` and `ACL USERS` (`+acl`).
+- **Another error is a failure**, and the tenant doesn't start (the console says why) until its user can be made: it never falls back to the server's credentials. So is a node that answers as above after users were made on others, at the same start too.
+- **A Redis that can't be reached isn't one**, nor one still loading its data after a restart (`LOADING`, `MASTERDOWN`). Live tail between nodes is down anyway: the tenant starts as its own user, made once Redis answers. Should Redis then turn out not to have users, a warning names the tenants started meanwhile: their live tail between nodes stays off until they start again (restart the node, or disable and enable them).
+- **Made on every Redis node the server reaches.** Redis doesn't replicate users. They are made on every node the server's connection is connected to: those `Cluster:Redis` lists (list the replicas there too), and those its client finds from them, such as the other nodes of a Redis Cluster. Every 10 seconds each TellTail node checks that the tenants it runs have their users on each of them, and makes those that are missing: after Redis restarts without an ACL file, on a new or promoted replica. Meanwhile the tenant's live tail between nodes waits, and reconnects. TellTail never runs `ACL SAVE` or `CONFIG REWRITE`. A primary with a replica is tested (6.2 and 7.4); Redis Cluster isn't.
+- **Started again**, a tenant's user is set again, rules and password: what was changed by hand goes.
+- **Deleted with the tenant**, from every node the server reaches then, also with the setting off. A node that can't be reached may keep it, and so may one that refuses after users were made since the node started: a warning names it. With the setting off, a node that can't be reached is named only if the user was found on another, and one that refuses (as when the server's Redis user lost `+acl` with the setting) is passed over without a word. Drop it there with `ACL DELUSER telltail_<name>_<id>`. Turned off, tenants go back to the server's credentials, and their Redis users stay until the tenant is deleted.
 
 ## A tenant stays where it was created
 

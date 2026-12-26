@@ -44,6 +44,7 @@ internal sealed record TenantRefusal(int StatusCode, string Title, string? Detai
 internal sealed partial class TenantSupervisor(
     TenantOptions options,
     TenantStorage storage,
+    TenantRedisUsers redisUsers,
     TenantRegistry registry,
     TenantApps apps,
     IConfiguration configuration,
@@ -384,6 +385,7 @@ internal sealed partial class TenantSupervisor(
             var stores = storage.Of(slot.Tenant);
             await storage.CheckAsync(stores, cancellationToken);
             await storage.EnsureUsersAsync(stores, cancellationToken);
+            stores = stores with { Redis = await redisUsers.EnsureAsync(slot.Tenant, cancellationToken) };
             TenantApp app;
             try
             {
@@ -392,6 +394,7 @@ internal sealed partial class TenantSupervisor(
             catch
             {
                 TenantStorage.ReleaseFiles(stores);
+                redisUsers.Forget(slot.Tenant);
                 throw;
             }
 
@@ -485,6 +488,7 @@ internal sealed partial class TenantSupervisor(
         finally
         {
             TenantStorage.ReleaseFiles(storage.Of(slot.Tenant));
+            redisUsers.Forget(slot.Tenant);
         }
     }
 
@@ -643,6 +647,7 @@ internal sealed partial class TenantSupervisor(
             }
 
             await storage.DropAsync(stores, CancellationToken.None);
+            await redisUsers.DropAsync(stores.Tenant, CancellationToken.None);
             await registry.RemoveAsync(stores.Tenant.Id, CancellationToken.None);
         }
         catch (Exception ex)
@@ -828,6 +833,7 @@ internal sealed partial class TenantSupervisor(
         try
         {
             await storage.DropAsync(storage.Of(tenant), lifetime.ApplicationStopping);
+            await redisUsers.DropAsync(tenant, lifetime.ApplicationStopping);
         }
         catch (Exception ex)
         {

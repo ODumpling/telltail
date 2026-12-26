@@ -37,6 +37,9 @@ public sealed class ClusterOptions
     /// <summary>The Redis channel live tail goes through: one per tenant, so no node hands one's events to another's tails.</summary>
     internal string LiveTailChannel { get; set; } = "telltail:live-tail";
 
+    /// <summary>A tenant's channel, of the process's <see cref="LiveTailChannel"/>: the only one its container (and its Redis user) knows.</summary>
+    internal string TenantChannel(Guid tenant) => $"{LiveTailChannel}:{tenant:N}";
+
     internal string Node => string.IsNullOrWhiteSpace(NodeName) ? Environment.MachineName : NodeName;
 
     internal static ClusterOptions From(IConfiguration configuration) =>
@@ -90,7 +93,7 @@ public static class Cluster
 
         if (builder.Tenant() is { } tenant)
         {
-            options.LiveTailChannel += $":{tenant.Id:N}";
+            options.LiveTailChannel = options.TenantChannel(tenant.Id);
         }
 
         builder.Services.AddSingleton(options);

@@ -14,8 +14,11 @@ using TellTail.Storage.ClickHouse;
 
 namespace TellTail.Server;
 
-/// <summary>Where one tenant's data is. The connection strings are null for the stores that are in <see cref="DataPath"/>.</summary>
-internal sealed record TenantStores(Tenant Tenant, string DataPath, string? ClickHouse, string? Postgres)
+/// <summary>
+/// Where one tenant's data is. The connection strings are null for the stores that are in <see cref="DataPath"/>;
+/// <see cref="Redis"/> is the tenant's own <c>Cluster:Redis</c> (<see cref="TenantRedisUsers"/>), null for the server's.
+/// </summary>
+internal sealed record TenantStores(Tenant Tenant, string DataPath, string? ClickHouse, string? Postgres, string? Redis = null)
 {
     /// <summary>Whether something that can't be lost is in <see cref="DataPath"/> (and not only this node's queues).</summary>
     public bool KeptInFolder => ClickHouse is null || Postgres is null;
@@ -93,6 +96,9 @@ internal sealed partial class TenantStorage
 
     /// <summary>Whether tenants open their databases as their own users (<see cref="TenantDatabaseUserOptions.Enabled"/>).</summary>
     public bool DatabaseUsers => _users.Enabled;
+
+    /// <summary>Whether tenants sign in to Redis as their own users too, where it has them (<see cref="TenantDatabaseUserOptions.Redis"/>).</summary>
+    public bool RedisUsers => _users.Enabled && _users.Redis;
 
     /// <summary>The default tenant's Postgres database, which the registry is in too; null with SQLite.</summary>
     public string? Postgres => _postgres;
