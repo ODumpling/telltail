@@ -416,6 +416,17 @@ describe('tqlCompletions in piped queries', () => {
     expect(timeKeys('| stats count(*) as n by time(1h) as t | fields n as t | stats sum(t) as m by t | stats count(*) by ‸')).toEqual([])
     expect(timeKeys('| stats count(*) as n by Time(1h) | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
     expect(timeKeys('| stats count(*) as n by time(120s) | stats count(*) by ‸')).toEqual(['time(2m)', 'time(1h)'])
+    // A time(w) column without as can't be named: `time(1h)` is a field of that name (Sol r2).
+    expect(timeKeys('| stats count(*) as `time(1h)` by time(1h) | stats count(*) by `time(1h)` | stats count(*) by ‸')).toEqual([])
+    // A field made of the time column is it again (Sol r2), in order within a stage.
+    const kept = (between: string) => timeKeys(`| stats count(*) as n by time(1h) as t | ${between} | stats count(*) by ‸`)
+    expect(kept('fields t as t | stats count(*) by t')).toEqual(['time(1h)', 'time(1d)'])
+    expect(kept('fields t as u, n | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
+    expect(kept('eval u = (t) | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
+    expect(kept('eval u = t, t = n | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
+    expect(kept('eval u = t, t = n | stats count(*) by t')).toEqual([])
+    expect(kept('eval u = t, u = n | stats count(*) by u')).toEqual([])
+    expect(kept("parse to_text(n) '(\\d)' as t | stats count(*) by t")).toEqual([])
   })
 
   it('offers the fields earlier stages give, alongside properties', () => {

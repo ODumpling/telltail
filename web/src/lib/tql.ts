@@ -640,9 +640,7 @@ function pipelineAt(tokens: Token[]): PipelineAt | undefined {
       time = statsTime(stage, time ?? undefined) ?? null
     }
     let given = stageFields(name, stage)
-    // A field of the time column's name hides it (a key of that name is the field), though time(w) still buckets it.
-    const column = time?.column
-    if (name !== 'stats' && time && column && given.some(([label]) => columnName(label) === column)) time = { width: time.width }
+    if (time && name !== 'stats') renameTime(name, stage, time.names)
     // In the eval being written, the field being defined isn't in scope in its own definition (an earlier one of its name is).
     const [defined, equals] = current ? (stageParts(name, stage).at(-1)?.tokens ?? []) : []
     if (defined?.type === 'name' && equals?.text === '=') given = given.slice(0, -1)
@@ -659,11 +657,20 @@ function pipelineAt(tokens: Token[]): PipelineAt | undefined {
   }
 }
 
-/** A stats stage's time key: its buckets' width in seconds, and its column's name (undefined: a field hides it). */
-type StatsTime = { width: number; column?: string }
+/**
+ * A stats stage's time key: its buckets' width in seconds, and the names (as columnName gives them) that are its column
+ * as the stages after it go: its as name, fields made of it (eval u = t, fields t as u), none once a field takes it.
+ */
+type StatsTime = { width: number; names: Set<string> }
 
 /** A field's or column's name as the server compares them: by its keys (`` `a.b` `` is one, a.b two). */
 const columnName = (text: string) => JSON.stringify(pathKeys(text))
+
+/** Whether a value's tokens are one of `names` (in parentheses or not). */
+const namesOne = (value: Token[], names: Set<string>) => {
+  const part = unwrapped(value)
+  return part.length === 1 && part[0].type === 'name' && names.has(columnName(part[0].text))
+}
 
 /**
  * The time key of a stats stage, from its tokens after its keyword, as the server's parser finds it: a time(w) key, or (in a
@@ -674,14 +681,32 @@ function statsTime(tokens: Token[], before: StatsTime | undefined): StatsTime | 
     if (!keys) continue
     const part = unwrapped(written)
     const bucket = bucketWidth(part)
-    const kept = !!before?.column && part.length === 1 && part[0].type === 'name' && columnName(part[0].text) === before.column
+    const kept = !!before && namesOne(part, before.names)
     const width = bucket ?? (kept ? before!.width : undefined)
     if (width === undefined) continue
-    // Named by its as name, else by its text (a time(w) key's with its width as the server writes it).
-    const column = name ? columnName(name.text) : bucket !== undefined ? JSON.stringify([`time(${formatWidth(bucket)})`]) : before!.column
-    return { width, column }
+    // Named by its as name, else by its text: a kept column's name; a time(w) key's, time(1h), no name can be written as
+    // (time(1h) is a key of its own, `time(1h)` a field of that name).
+    const column = name ? name.text : bucket === undefined ? part[0].text : undefined
+    return { width, names: new Set(column === undefined ? [] : [columnName(column)]) }
   }
   return undefined
+}
+
+/**
+ * The names that are the time column after a stage that isn't stats: a field of its own takes a name, unless it is the
+ * time column again (eval u = t, fields t as u), as the server's Define binds it.
+ */
+function renameTime(stage: string, tokens: Token[], names: Set<string>) {
+  for (const { tokens: written, name } of stageParts(stage, tokens)) {
+    const [field, equals, ...value] = written
+    const defined = stage === 'eval' ? (field?.type === 'name' && equals?.text === '=' ? { name: field, value } : undefined) : stage === 'fields' && name ? { name, value: written } : undefined
+    if (defined) {
+      if (namesOne(defined.value, names)) names.add(columnName(defined.name.text))
+      else names.delete(columnName(defined.name.text))
+    }
+  }
+  // parse's names are fields of their own.
+  if (stage === 'parse') for (const [label] of stageFields(stage, tokens)) names.delete(columnName(label))
 }
 
 const units: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 }
