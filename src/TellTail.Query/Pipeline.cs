@@ -85,8 +85,30 @@ public sealed record Pipeline(IReadOnlyList<PipeStage> Stages, IReadOnlyList<Pip
         }
     }
 
-    // Without stages (each was a where a variable set to All left out), the stage that gives the same columns.
-    public override string ToString() => Stages.Count == 0 ? "fields @Timestamp, @Level, @Message" : string.Join(" | ", Stages);
+    // Without stages (each was a where a variable set to All left out), the stage that gives the same columns. Printed to
+    // parse again, with the as names its renamed columns take (see QueryText.Aliases).
+    public override string ToString()
+    {
+        if (Stages.Count == 0)
+        {
+            return "fields @Timestamp, @Level, @Message";
+        }
+
+        if (!QueryText.Active || QueryText.Aliases is not null)
+        {
+            return string.Join(" | ", Stages);
+        }
+
+        QueryText.Aliases = PipelineAliases.Of(this);
+        try
+        {
+            return string.Join(" | ", Stages);
+        }
+        finally
+        {
+            QueryText.Aliases = null;
+        }
+    }
 }
 
 /// <summary>
@@ -117,7 +139,7 @@ public abstract record PipeStage(TextSpan Span) : TqlNode(Span);
 /// <summary><c>where condition</c>: keeps the rows the condition holds for.</summary>
 public sealed record WhereStage(Predicate Condition, TextSpan Span) : PipeStage(Span)
 {
-    public override string ToString() => $"where {Condition}";
+    public override string ToString() => $"where {QueryText.Filter(Condition)}";
 }
 
 /// <summary><c>eval name = value, ...</c>: gives each row the fields (a number or text, or a property), in order.</summary>
@@ -174,8 +196,11 @@ public sealed record JoinStage(
     bool Inner, AggregateQuery Query, IReadOnlyList<JoinKey> Keys, IReadOnlyList<ComputedProperty> Fields, IReadOnlyList<Operand> Values, int Join,
     TextSpan Span) : PipeStage(Span)
 {
-    public override string ToString() =>
-        $"join {(Inner ? "inner " : "")}({Query})" + (Keys.Count == 0 ? "" : " on " + string.Join(", ", Keys));
+    // The joined query in a scope of its own: printed to parse again, with the as names of its own renamed columns, which
+    // its keys are named by in on too (QueryText.Join).
+    public override string ToString() => QueryText.Active
+        ? QueryText.Join(this)
+        : $"join {(Inner ? "inner " : "")}({Query})" + (Keys.Count == 0 ? "" : " on " + string.Join(", ", Keys));
 }
 
 /// <summary>
@@ -187,6 +212,15 @@ public sealed record JoinStage(
 /// <param name="Short">Written <c>on name</c>: the value is the rows' own of that name.</param>
 public sealed record JoinKey(string Name, Operand Inner, Operand Value, bool Short, TextSpan Span) : TqlNode(Span)
 {
+    /// <summary>
+    /// The key's column as <c>on</c> names it, read in the joined query's scope: printed to parse again, it names the column
+    /// as the joined query prints it (its as name, or its text as that prints).
+    /// </summary>
+    public ComputedProperty? Reference { get; init; }
+
+    /// <summary>The value of the rows as written, before it is read as text (<see cref="Value"/>): printed to parse again.</summary>
+    public Operand? Written { get; init; }
+
     public override string ToString() => Short ? Name : $"{Name} = {Value.ToColumnText()}";
 }
 
@@ -204,15 +238,18 @@ public sealed record StatsStage(
     /// </summary>
     public int Index { get; init; }
 
-    // A column named by its text prints so it parses back to the same tree (see AndPredicate.PrintingExact), as its names do.
+    // A column named by its text prints so it parses back to the same tree, and so the same name (see QueryText.Exactly), as
+    // its names do; or, printed to parse again as another name, with an as name (QueryText.Aliases).
     public override string ToString() =>
-        "stats " + string.Join(", ", Aggregates.Select((a, i) => Named(AggregateNames[i] is null ? AndPredicate.Exactly(a) : a.ToString(), AggregateNames[i])))
-        + (Keys.Count == 0 ? "" : " by " + string.Join(", ", Keys.Select((k, i) => Named(KeyText(k, KeyNames[i] is null), KeyNames[i]))));
+        "stats " + string.Join(", ", Aggregates.Select((a, i) => Named(QueryText.Exactly(a), AggregateNames[i] ?? Alias(Index + Keys.Count + i))))
+        + (Keys.Count == 0 ? "" : " by " + string.Join(", ", Keys.Select((k, i) => Named(KeyText(k), KeyNames[i] ?? Alias(Index + i)))));
 
-    // A key of the time column before, named by its text, keeps its parentheses: by time(1h) buckets that column again.
-    private static string KeyText(GroupKey key, bool byText)
+    private static string? Alias(int column) => QueryText.Aliases?.Columns.GetValueOrDefault(column);
+
+    // A key of the time column before keeps its parentheses: by time(1h) buckets that column again.
+    private static string KeyText(GroupKey key)
     {
-        var text = byText ? AndPredicate.Exactly(key) : key.ToString()!;
+        var text = QueryText.Exactly(key);
         return key is PropertyGroup && text.StartsWith("time(", StringComparison.Ordinal) ? $"({text})" : text;
     }
 
@@ -234,8 +271,14 @@ public sealed record LimitStage(int Count, TextSpan Span) : PipeStage(Span)
 /// <summary><c>fields value [as name], ...</c>: the result's columns, in order.</summary>
 public sealed record FieldsStage(IReadOnlyList<ComputedProperty> Fields, IReadOnlyList<bool> Named, TextSpan Span) : PipeStage(Span)
 {
+    // A column named by its text prints so it parses back to the same tree, and so the same name (see QueryText.Exactly);
+    // or, printed to parse again as another name, with an as name (QueryText.Aliases).
     public override string ToString() => "fields " + string.Join(", ", Fields.Select((f, i) =>
-        Named[i] ? $"{f.Value.ToColumnText()} as {f}" : f.Value.ToColumnText()));
+        Named[i] ? $"{Text(f.Value)} as {f}"
+        : QueryText.Aliases?.Fields.GetValueOrDefault(f) is { } alias ? $"{Text(f.Value)} as {TqlNames.Name(alias)}"
+        : Text(f.Value)));
+
+    private static string Text(Operand value) => QueryText.Active ? QueryText.Exactly(value) : value.ToColumnText();
 }
 
 /// <summary>

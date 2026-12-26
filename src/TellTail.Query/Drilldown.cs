@@ -30,8 +30,9 @@ public sealed record Drilldown
     public string? Where { get; init; }
 
     /// <summary>
-    /// For each result column: for a group key, the TQL that its value is compared with (<c>@Service</c>,
-    /// <c>Http.Route</c>, <c>(Bytes / 1024)</c>, <c>lower(Name)</c>); null for the time bucket, the aggregates and a key
+    /// For each result column: for a group key, the TQL that its value is compared with, written to go before
+    /// <c>= value</c> (<c>@Service</c>, <c>Http.Route</c>, <c>Bytes / 1024</c>, <c>lower(Name)</c>,
+    /// <c>if @Level = 'Error' then 'bad' else 'ok'</c>); null for the time bucket, the aggregates and a key
     /// that can't be compared (a comparison on it wouldn't parse, or wouldn't read as that key).
     /// </summary>
     public required IReadOnlyList<string?> Keys { get; init; }
@@ -206,11 +207,24 @@ public sealed record Drilldown
 
     private static long? Milliseconds(TimeBucket? bucket) => bucket is null ? null : (long)bucket.Width.TotalMilliseconds;
 
-    // A node as TQL, with now() written as the instant the query ran when there is one.
-    private static string Print(TqlNode node, DateTimeOffset? now) => now is { } at ? node.ToQueryText(at) : node.ToQueryText();
+    // A node as TQL to parse again where nodes binding at least as tightly as slot need no parentheses (see QueryText),
+    // with now() written as the instant the query ran when there is one.
+    private static string Print(TqlNode node, DateTimeOffset? now, int slot = QueryText.Anywhere)
+    {
+        var outer = NowLiteral.PrintingAt;
+        NowLiteral.PrintingAt = now ?? outer;
+        try
+        {
+            return QueryText.Print(node, slot);
+        }
+        finally
+        {
+            NowLiteral.PrintingAt = outer;
+        }
+    }
 
-    // The where printed to parse again: flat, and without the pair around an and run or a single comparison (or the
-    // like), which an appended "and x = 1" can follow as is; an or or a not keeps its pair, so the and can't split it.
+    // The where printed to parse again, as a filter (flat), where an appended "and x = 1" can follow it as is: an or in
+    // parentheses, so the and can't split it.
     private static bool TryWhere(Predicate? predicate, DateTimeOffset? now, Action<string> parse, out string? where)
     {
         where = null;
@@ -219,18 +233,7 @@ public sealed record Drilldown
             return true;
         }
 
-        var text = Print(predicate, now);
-        var root = predicate;
-        while (root is AllVariablePart or ArrayMatch)
-        {
-            root = root is AllVariablePart part ? part.Rest : ((ArrayMatch)root).Condition;
-        }
-
-        if (root is AndPredicate or Comparison or ValueComparison or TextMatch or InList && text is ['(', .., ')'])
-        {
-            text = text[1..^1];
-        }
-
+        var text = Print(predicate, now, QueryText.And);
         if (text.Length > TqlParser.MaxLength || !Parses(() => parse(text)))
         {
             return false;
@@ -252,7 +255,7 @@ public sealed record Drilldown
             return null;
         }
 
-        var text = Print(operand, now);
+        var text = Print(operand, now, QueryText.Additive);
         Predicate parsed;
         try
         {
@@ -269,7 +272,7 @@ public sealed record Drilldown
             ValueComparison { Operator: ComparisonOperator.Equal, Right: NullLiteral } v => v.Left,
             _ => null,
         };
-        return left is not null && Print(left, now) == text ? text : null;
+        return left is not null && Print(left, now, QueryText.Additive) == text ? text : null;
     }
 
     private static Operand? KeyOperand(GroupKey key) => key switch
