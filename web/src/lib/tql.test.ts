@@ -318,7 +318,7 @@ describe('tqlCompletions for spans', () => {
 })
 
 describe('tqlCompletions in piped queries', () => {
-  const stages = ['where', 'eval', 'parse', 'lookup', 'stats', 'sort', 'limit', 'fields']
+  const stages = ['where', 'eval', 'parse', 'lookup', 'join', 'stats', 'sort', 'limit', 'fields']
 
   it('offers the stages after |, when asked or typing', () => {
     expect(piped("@Level = 'Error' | ‸")).toEqual(stages)
@@ -425,6 +425,36 @@ describe('tqlCompletions in piped queries', () => {
     expect(piped('| fields @Level as level, ‸')).toEqual(expect.arrayContaining(['@Message', '@Timestamp']))
     expect(piped('| limit ‸')).toEqual([])
     expect(piped('| nope ‸')).toEqual([])
+  })
+
+  it('completes a join: left or inner, its query as a query of its own, then on, its keys and their values', () => {
+    expect(piped('| join ‸')).toEqual(['left', 'inner'])
+    expect(piped('| join in‸', false)).toEqual(['left', 'inner'])
+    expect(piped('| join inner ‸')).toEqual([])
+    // Inside the parentheses: a filter, then the stages but lookup and join, naming none of the query's fields.
+    expect(piped('| eval kb = Elapsed / 1024 | join (‸')).toEqual(expect.arrayContaining(['@Level', 'Elapsed', 'not']))
+    expect(piped('| eval kb = Elapsed / 1024 | join (‸')).not.toContain('kb')
+    expect(piped("| join (@Level = ‸")).toEqual(expect.arrayContaining(["'Error'"]))
+    expect(piped('| join left (| ‸')).toEqual(stages.filter((s) => s !== 'lookup' && s !== 'join'))
+    expect(piped('| join (@Level = 1 | stats count(*) ‸')).toEqual(['as', 'by'])
+    expect(piped('| join (| stats count(*) as n by @Service | where ‸')).toEqual(expect.arrayContaining(['n', '@Service']))
+    expect(piped('| join (| stats count(*) as n by @Service | where ‸')).not.toContain('@Level')
+    expect(piped('| join (| eval x = length(‸')).toEqual(expect.arrayContaining(['Elapsed']))
+    // After it: on, the keys not yet matched, a value of the query's own.
+    expect(piped('| join (| stats count(*) as n by @Service, time(1h)) ‸')).toEqual(['on'])
+    expect(piped('| join (| stats count(*) as n by @Service, time(1h) as t) on ‸')).toEqual(['@Service', 't'])
+    expect(piped('| join (| stats count(*) as n by @Service, time(1h)) on @Service, ‸')).toEqual(['time(1h)'])
+    expect(piped('| join (| stats count(*) as n by @Service) on @Service ‸')).toEqual([])
+    expect(piped('| eval s = lower(@Service) | join (| stats count(*) as n by @Service as s) on s = ‸')).toEqual(expect.arrayContaining(['s', '@Service', 'lower']))
+    expect(piped('| join (| stats count(*) as n by @Service as s) on s = ‸')).not.toContain('has')
+    expect(piped('| join (| stats count(*) as n by @Service as s) on s = @Service ‸')).toEqual([])
+    // Its columns but its keys are fields after it.
+    const after = piped('| join (| stats count(*) as n, max(Elapsed) by @Service as s) on s | where ‸')
+    expect(after).toEqual(expect.arrayContaining(['n', 'max(Elapsed)', '@Level']))
+    expect(after).not.toContain('s')
+    const columns = piped('| stats count(*) as c by @Service | join (| stats count(*) as all) | where ‸')
+    expect(columns).toEqual(expect.arrayContaining(['c', 'all']))
+    expect(columns).not.toContain('@Level')
   })
 
   it('completes a where stage as a filter', () => {

@@ -323,8 +323,25 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         AddParameters(parameters, statement.Parameters);
         parameters.AddParameter("limit", aggregation.RowsToRead);
 
+        try
+        {
+            return await ReadAggregateAsync(statement.Sql, parameters, aggregation, cancellationToken);
+        }
+        catch (Exception e) when (JoinRowsExceeded(e))
+        {
+            throw new QueryTooLargeException(SqlTranslator.JoinRowsMessage);
+        }
+    }
+
+    // A joined query past its cap stops the query with the translator's marker (throwIf), wherever the driver reports it.
+    private static bool JoinRowsExceeded(Exception? e) =>
+        e is not null && (e.Message.Contains(SqlTranslator.JoinRowsMarker, StringComparison.Ordinal) || JoinRowsExceeded(e.InnerException));
+
+    private Task<AggregateResult> ReadAggregateAsync(
+        string sql, ClickHouseParameterCollection parameters, EventAggregation aggregation, CancellationToken cancellationToken)
+    {
         var columns = aggregation.Query.Columns;
-        return await ReadAsync(statement.Sql, parameters, async reader =>
+        return ReadAsync(sql, parameters, async reader =>
         {
             var rows = new List<object?[]>();
             while (await reader.ReadAsync(cancellationToken))

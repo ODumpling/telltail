@@ -586,8 +586,33 @@ export type AggregateQueryResult = AggregateResult & { from?: string; to?: strin
 /** The query without its strings and quoted names (a quote inside one is doubled, as the server's lexer reads them). */
 export const unquoted = (query: string) => query.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, ' ')
 
+/**
+ * A piped query's stages, each its text after its `|` (outside strings, quoted names and parentheses: a joined query's
+ * stages are its own, not the query's).
+ */
+function stageTexts(query: string): string[] {
+  const text = unquoted(query)
+  const stages: string[] = []
+  let depth = 0
+  let start = -1
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c === '(') depth++
+    else if (c === ')') depth = Math.max(0, depth - 1)
+    else if (c === '|' && depth === 0) {
+      if (start >= 0) stages.push(text.slice(start, i))
+      start = i + 1
+    }
+  }
+  if (start >= 0) stages.push(text.slice(start))
+  return stages
+}
+
+/** A stage's keyword (lower case), from its text. */
+const keywordOf = (stage: string) => /^\s*([\p{L}_]+)/u.exec(stage)?.[1].toLowerCase()
+
 /** A piped query's stages, by their keywords (lower case), in order. */
-const stagesOf = (query: string) => unquoted(query).split('|').slice(1).map((stage) => /^\s*([\p{L}_]+)/u.exec(stage)?.[1].toLowerCase())
+const stagesOf = (query: string) => stageTexts(query).map(keywordOf)
 
 /**
  * Whether an aggregate query has `order by` (outside strings and quoted names), or a piped one a `sort` stage that orders
@@ -607,11 +632,13 @@ export const hasOrderBy = (query: string) => {
  */
 export const dropsGroups = (query: string) => (isPipelineQuery(query) ? pipelineDropsRows(query) : selectDropsGroups(query))
 
-/** A piped query's `limit` stage, or `where` after its `stats`, drops rows. */
+/** A piped query's `limit` stage, or `where` or `join inner` after its `stats`, drops rows. */
 function pipelineDropsRows(query: string) {
-  const stages = stagesOf(query)
+  const texts = stageTexts(query)
+  const stages = texts.map(keywordOf)
   const stats = stages.indexOf('stats')
-  return stages.includes('limit') || (stats >= 0 && stages.slice(stats + 1).includes('where'))
+  const after = stats >= 0 ? texts.slice(stats + 1) : []
+  return stages.includes('limit') || after.some((stage) => keywordOf(stage) === 'where' || /^\s*join\s+inner(?![\p{L}\p{N}_.])/iu.test(stage))
 }
 
 const selectDropsGroups = (query: string) =>

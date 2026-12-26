@@ -145,6 +145,16 @@ describe('QueryEditor', () => {
     expect(text('.tql-property')).toEqual(['ms', 'n', 'ms', 'c', 'n', 's', 'c', 's', 'c', 't', 'k', 's', 's', '`as`', 'c'])
   })
 
+  it('highlights a join, the stages of its query, then its on', async () => {
+    renderEditor({ value: "| join inner (@Level = 'Error' | stats count(*) as n by @Service as s) on s = @Service | where on > 1 | join (| stats count(*) as all)" })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-builtin')).toEqual(['@Level', '@Service', '@Service']))
+    expect(text('.tql-keyword')).toEqual(['join', 'inner', 'stats', 'as', 'by', 'as', 'on', 'where', 'join', 'stats', 'as'])
+    expect(text('.tql-property')).toEqual(['n', 's', 's', 'on', 'all'])
+  })
+
   it('keeps stage names as properties where they are no stage', async () => {
     renderEditor({ value: "stats = 1 and `where` = 'x | sort' | where sort = 1 | `stats`" })
 

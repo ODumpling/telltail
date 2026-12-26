@@ -228,6 +228,7 @@ export const pipeStages: readonly (readonly [name: string, args: string])[] = [
   ['eval', '<name> = <value>, ...'],
   ['parse', "<text> '<regex>' as <name>, ..."],
   ['lookup', '<table> on <column> = <value> [ci]'],
+  ['join', '[left|inner] (<piped query>) [on <key> [= <value>], ...]'],
   ['stats', '<aggregate> [as <name>], ... [by <key>, ...]'],
   ['sort', '<value> [asc|desc], ...'],
   ['limit', '<n>'],
@@ -239,6 +240,7 @@ const stageNames = new Set(pipeStages.map(([name]) => name))
 const stageWords: Record<string, readonly string[]> = {
   parse: ['as'],
   lookup: ['on', 'ci'],
+  join: ['on'],
   stats: ['as', 'by'],
   sort: ['asc', 'desc'],
   fields: ['as'],
@@ -254,6 +256,9 @@ type HighlightState = {
   orderBy: boolean
   first: boolean
   infixNot: boolean
+  /** The parentheses open, and the depths at which a join's query opened (its stage again after it closes). */
+  depth: number
+  joins: number[]
   /** The keywords open conditionals wait for, innermost last. */
   ifs: ('then' | 'else')[]
 }
@@ -261,8 +266,8 @@ type HighlightState = {
 /** Highlighting: keywords, contextual words (like, select ... where ... group by), functions, properties, values. */
 export const tqlLanguage = StreamLanguage.define<HighlightState>({
   name: 'tql',
-  startState: () => ({ prev: null, prevWord: '', stage: null, select: false, orderBy: false, first: true, infixNot: false, ifs: [] }),
-  copyState: (state) => ({ ...state, ifs: [...state.ifs] }),
+  startState: () => ({ prev: null, prevWord: '', stage: null, select: false, orderBy: false, first: true, infixNot: false, depth: 0, joins: [], ifs: [] }),
+  copyState: (state) => ({ ...state, joins: [...state.joins], ifs: [...state.ifs] }),
   token(stream, state) {
     if (stream.eatSpace()) return null
     const text = stream.string
@@ -279,7 +284,8 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
       if (after === 'pipe' && stageNames.has(word) && text[from] !== '`') {
         style = 'keyword'
         state.stage = word
-      } else if (state.stage && stageWords[state.stage]?.includes(word) && isOperand(after) && !state.prevWord && !state.ifs.length) style = 'keyword'
+      } else if (state.stage === 'join' && state.prevWord === 'join' && (word === 'left' || word === 'inner')) style = 'keyword'
+      else if (state.stage && stageWords[state.stage]?.includes(word) && isOperand(after) && !state.prevWord && !state.ifs.length) style = 'keyword'
       // After an operand, not after a contextual keyword (where in in [1] group by in).
       else if ((textOperators.has(word) || word === 'in') && isOperand(after) && !state.prevWord) style = 'keyword'
       // The line is all the highlighter sees: an if that ends one starts a conditional on the next.
@@ -306,6 +312,20 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
       else style = 'property'
     } else {
       style = { builtin: 'builtin', variable: 'variable', keyword: 'keyword', atom: 'atom', string: 'string', number: 'number', operator: 'operator', star: 'operator', pipe: 'operator', open: 'paren', close: 'paren', comma: 'punctuation', error: 'invalid' }[type]
+    }
+    // A join's query: a query of its own inside its parentheses, then the join's stage again (its on).
+    if (type === 'open') {
+      if (state.stage === 'join' && text[from] === '(' && /^(join|left|inner)$/.test(state.prevWord)) {
+        state.joins.push(state.depth)
+        Object.assign(state, { stage: null, select: false, orderBy: false, ifs: [] })
+      }
+      state.depth++
+    } else if (type === 'close' && state.depth > 0) {
+      state.depth--
+      if (state.joins.at(-1) === state.depth) {
+        state.joins.pop()
+        Object.assign(state, { stage: 'join', select: false, orderBy: false, ifs: [] })
+      }
     }
     // A new stage: what the one before had open is closed.
     if (type === 'pipe') Object.assign(state, { stage: null, select: false, orderBy: false, ifs: [] })
@@ -436,7 +456,9 @@ export function tqlCompletions(
     // Right after |: the stages.
     if (piped && piped.stage === undefined) {
       if ((!typing && !context.explicit) || (typing && typing.type !== 'name')) return null
-      return { from, to, options: pipeStages.map(([label, detail]) => ({ label, apply: `${label} `, type: 'keyword', detail })) }
+      // A joined query has no lookup or join of its own.
+      const stages = piped.joined ? pipeStages.filter(([label]) => label !== 'lookup' && label !== 'join') : pipeStages
+      return { from, to, options: stages.map(([label, detail]) => ({ label, apply: `${label} `, type: 'keyword', detail })) }
     }
     const stage = piped?.stage
     // Where a stage takes a name of its own (eval x =, as x, lookup's table and columns) or a number (limit): nothing to offer.
@@ -607,12 +629,23 @@ function leftOperand(tokens: Token[]): Token[] {
   return tokens.slice(i + 1, -1)
 }
 
-/** A piped query's stage at the cursor (undefined right after |), its tokens after its keyword, and what it can name. */
-type PipelineAt = { stage: string | undefined; tokens: Token[]; fields: Completion[]; columnsOnly: boolean }
+/**
+ * A piped query's stage at the cursor (undefined right after |), its tokens after its keyword, and what it can name;
+ * joined: in a join's query (which has no lookup or join of its own).
+ */
+type PipelineAt = { stage: string | undefined; tokens: Token[]; fields: Completion[]; columnsOnly: boolean; joined?: boolean }
 
-/** The stage of a piped query `tokens` (before the cursor) end in; undefined for a query without |. */
+/**
+ * The stage of a piped query `tokens` (before the cursor) end in; undefined for a query without |. In a join's open
+ * parentheses, the joined query's: its filter (as a where) or its own stage, naming none of the query's fields.
+ */
 function pipelineAt(tokens: Token[]): PipelineAt | undefined {
-  const pipes = tokens.flatMap((t, i) => (t.type === 'pipe' ? [i] : []))
+  const open = openJoin(tokens)
+  if (open !== undefined) {
+    const inner = tokens.slice(open + 1)
+    return { ...(pipelineAt(inner) ?? { stage: 'where', tokens: inner, fields: [], columnsOnly: false }), joined: true }
+  }
+  const pipes = pipesOf(tokens)
   const last = pipes.at(-1)
   if (last === undefined) return undefined
   const keyword = tokens[last + 1]
@@ -641,6 +674,66 @@ function pipelineAt(tokens: Token[]): PipelineAt | undefined {
     fields: [...fields].map(([label, detail]) => ({ label, type: 'variable', detail })),
     columnsOnly,
   }
+}
+
+/** Where the query's own | are: outside parentheses (a joined query's are its own). */
+function pipesOf(tokens: Token[]): number[] {
+  let depth = 0
+  return tokens.flatMap((t, i) => {
+    if (t.type === 'open') depth++
+    else if (t.type === 'close') depth = Math.max(0, depth - 1)
+    return t.type === 'pipe' && depth === 0 ? [i] : []
+  })
+}
+
+/** The '(' of the join whose query `tokens` end in (still open), innermost; undefined outside one. */
+function openJoin(tokens: Token[]): number | undefined {
+  const open: number[] = []
+  tokens.forEach((t, i) => {
+    if (t.type === 'open') open.push(i)
+    else if (t.type === 'close') open.pop()
+  })
+  return open.findLast((i) => opensJoin(tokens, i))
+}
+
+/** Whether the token at `i` is the '(' of a join's query: `| join (` or `| join left|inner (`. */
+function opensJoin(tokens: Token[], i: number): boolean {
+  if (tokens[i]?.text !== '(') return false
+  let j = i - 1
+  if (tokens[j]?.type === 'name' && /^(left|inner)$/i.test(tokens[j].text)) j--
+  return tokens[j]?.type === 'name' && tokens[j].text.toLowerCase() === 'join' && tokens[j - 1]?.type === 'pipe'
+}
+
+/** A join stage's query (its tokens inside the parentheses) and what follows it; undefined before its '(' or while it's open. */
+function joinedQuery(stage: Token[]): { tokens: Token[]; rest: Token[] } | undefined {
+  const open = stage[0]?.type === 'name' && /^(left|inner)$/i.test(stage[0].text) ? 1 : 0
+  if (stage[open]?.text !== '(') return undefined
+  let depth = 0
+  const close = stage.findIndex((t, i) => i >= open && (depth += t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0) === 0)
+  return close < 0 ? undefined : { tokens: stage.slice(open + 1, close), rest: stage.slice(close + 1) }
+}
+
+/** A joined query's columns (its fields after its last stage) and its last stats' keys, as named after it. */
+function joinedColumns(tokens: Token[]): { columns: string[]; keys: string[] } {
+  let columns: string[] = []
+  let keys: string[] = []
+  const pipes = pipesOf(tokens)
+  pipes.forEach((pipe, k) => {
+    const name = stageName(tokens[pipe + 1])
+    const stage = tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length)
+    if (name === 'stats') {
+      columns = []
+      keys = stageParts(name, stage).flatMap((part) => (part.keys ? keyName(part) : []))
+    }
+    columns = [...new Set([...columns, ...stageFields(name, stage).map(([label]) => label)])]
+  })
+  return { columns, keys }
+}
+
+/** A stats key's name after stats, if it has one: its as name, or a property or time(...) as written. */
+function keyName({ tokens: written, name }: StagePart): string[] {
+  const part = unwrapped(written)
+  return name ? [name.text] : part.length > 0 && isNamedKey(part) ? [joined(part)] : []
 }
 
 /** A stage's keyword, lower case ('' for anything else: a quoted name is never one). */
@@ -706,6 +799,13 @@ function stageFields(stage: string, tokens: Token[]): [label: string, detail: st
       })
     case 'fields':
       return stageParts(stage, tokens).flatMap(({ name }) => (name ? [[name.text, 'field'] as [string, string]] : []))
+    case 'join': {
+      // The joined query's columns but its keys.
+      const query = joinedQuery(tokens)
+      if (!query) return []
+      const { columns, keys } = joinedColumns(query.tokens)
+      return columns.filter((label) => !keys.includes(label)).map((label) => [label, 'field'] as [string, string])
+    }
     default:
       return []
   }
@@ -763,6 +863,7 @@ function stageSlot(stage: string, tokens: Token[], text: string): 'none' | 'aggr
     if (tokens.length < 4) return tokens.length === 1 ? ['on'] : 'none'
     if (tokens.length === 4) return 'value'
   }
+  if (stage === 'join') return joinSlot(tokens, text)
   const parts = stageParts(stage, tokens)
   const part = parts.at(-1)!
   const prev = tokens.at(-1)
@@ -797,6 +898,46 @@ function stageSlot(stage: string, tokens: Token[], text: string): 'none' | 'aggr
       return afterValue ? (ci ? [] : ['ci']) : undefined
     }
   }
+}
+
+/**
+ * What goes at the cursor in a join stage (its query's parentheses closed, see pipelineAt): left or inner before its
+ * query, on after it, then the joined query's keys not yet matched, and after a key's = its value (the query's own).
+ */
+function joinSlot(tokens: Token[], text: string): ReturnType<typeof stageSlot> {
+  const query = joinedQuery(tokens)
+  if (!query) return tokens.length === 0 ? ['left', 'inner'] : 'none'
+  const [on, ...matched] = query.rest
+  if (!on) return ['on']
+  if (on.type !== 'name' || on.text.toLowerCase() !== 'on') return 'none'
+  // The keys, split at the commas outside parentheses: key [= value], ...
+  const parts: Token[][] = [[]]
+  let depth = 0
+  for (const t of matched) {
+    depth += t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0
+    if (t.type === 'comma' && depth === 0) parts.push([])
+    else parts.at(-1)!.push(t)
+  }
+  const part = parts.at(-1)!
+  if (part.length === 0) {
+    const used = new Set(parts.slice(0, -1).map((p) => joined(keyOf(p))))
+    return joinedColumns(query.tokens).keys.filter((key) => !used.has(key))
+  }
+  const equals = keyOf(part).length
+  if (equals === part.length) return []
+  const value = part.slice(equals + 1)
+  if (value.length === 0) return 'value'
+  const { keywords, pending } = conditionalKeywords(text, value)
+  const prev = value.at(-1)!
+  const open = value.reduce((d, t) => d + (t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0), 0) > 0
+  return isOperand(prev.type) && !keywords.has(value.length - 1) && !pending && !open ? [] : undefined
+}
+
+/** A join key's tokens before its = (all of them without one). */
+function keyOf(part: Token[]): Token[] {
+  let depth = 0
+  const equals = part.findIndex((t) => (depth += t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0) === 0 && t.type === 'operator' && t.text === '=')
+  return equals < 0 ? part : part.slice(0, equals)
 }
 
 /** The (lower-case) name of the function call whose parentheses are open at the end of `tokens`, if any. */

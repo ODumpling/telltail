@@ -118,6 +118,14 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string LookupKey(string value, string timestamp) => value;
 
+    public string Nullable(string value) => value;
+
+    // error() fails the statement where it is read (its message is the marker).
+    public string Fail(string condition, string marker) => $"CASE WHEN {condition} THEN error('{marker}') ELSE true END";
+
+    // NOT MATERIALIZED: each use reads the source with its own conditions pushed down, rather than all of it held once.
+    public string CommonRelation(string name, string select) => $"{name} AS NOT MATERIALIZED ({select})";
+
     // Each chunk read as a list of rows, the lists joined, one row per element. Ignoring case, each row with its position
     // (generate_subscripts beside unnest, over the list read once), and per lower-cased key the row at the least: arg_min
     // of the whole row (it skips only a NULL row, never a cell).

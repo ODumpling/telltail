@@ -63,6 +63,9 @@ public sealed record Pipeline(IReadOnlyList<PipeStage> Stages, IReadOnlyList<Pip
     /// <summary>The <c>lookup</c> stages, in order (each joins its table where it is).</summary>
     public IEnumerable<LookupStage> Lookups => Stages.OfType<LookupStage>();
 
+    /// <summary>The <c>join</c> stages, in order (each joins its query's rows where it is).</summary>
+    public IEnumerable<JoinStage> Joins => Stages.OfType<JoinStage>();
+
     /// <summary>
     /// The result's row order: the last <c>sort</c> stage's keys (each a value of the rows it sorts), of those after the
     /// last <c>stats</c> when there is one; none without one.
@@ -155,6 +158,39 @@ public sealed record LookupStage(
 }
 
 /// <summary>
+/// <c>join [left|inner] (query) [on column [= value], ...]</c>: gives each row the other columns of the row of a piped
+/// query over the same events (<see cref="Query"/>: its own filter and stages, ending in the rows of a <c>stats</c>) whose
+/// keys match the row's values, as fields named after the columns (<see cref="Fields"/>): null where no row matches (a
+/// left join, the default), or the row left out (<see cref="Inner"/>). <see cref="Keys"/> name every key of the query's
+/// last <c>stats</c> once, so at most one of its rows matches a row; without keys, its one row joins every row.
+/// </summary>
+/// <param name="Query">
+/// The joined query, in a scope of its own: it reads the events of the time range, signals, filters and access policies
+/// of the query it is in (see <see cref="AggregateQuery.WithEventFilter"/>).
+/// </param>
+/// <param name="Values">The values of the query's columns the fields hold, in the order of <see cref="Fields"/> (its rows' terms).</param>
+/// <param name="Join">Which join of the query this is, from 0.</param>
+public sealed record JoinStage(
+    bool Inner, AggregateQuery Query, IReadOnlyList<JoinKey> Keys, IReadOnlyList<ComputedProperty> Fields, IReadOnlyList<Operand> Values, int Join,
+    TextSpan Span) : PipeStage(Span)
+{
+    public override string ToString() =>
+        $"join {(Inner ? "inner " : "")}({Query})" + (Keys.Count == 0 ? "" : " on " + string.Join(", ", Keys));
+}
+
+/// <summary>
+/// A key a <c>join</c> stage matches on: a column of the joined query's rows (<see cref="Name"/>, a key of its last
+/// <c>stats</c>; <see cref="Inner"/>, its value there) and a value of the rows it joins (<see cref="Value"/>). Both are
+/// text (their <c>to_text</c>), matching when the texts are equal (null never matches), or both times, matching when
+/// the instants are.
+/// </summary>
+/// <param name="Short">Written <c>on name</c>: the value is the rows' own of that name.</param>
+public sealed record JoinKey(string Name, Operand Inner, Operand Value, bool Short, TextSpan Span) : TqlNode(Span)
+{
+    public override string ToString() => Short ? Name : $"{Name} = {Value.ToColumnText()}";
+}
+
+/// <summary>
 /// <c>stats aggregate [as name], ... [by key [as name], ...]</c>: one row per group of events (or, after another
 /// <c>stats</c>, of its rows), with a column per key then per aggregate, named by its <c>as</c> name or its text.
 /// </summary>
@@ -207,7 +243,19 @@ public sealed record FieldsStage(IReadOnlyList<ComputedProperty> Fields, IReadOn
 /// <see cref="StatsStage.Index"/>) or an aggregate's (after the keys), <see cref="Index"/> unique in the query. Its value
 /// is the column's, of the type the key or aggregate gives.
 /// </summary>
-public sealed record StatsColumn(int Index, ColumnType Type, string Name, TextSpan Span) : Operand(Span)
+public sealed record StatsColumn(int Index, ColumnType Type, string Name, TextSpan Span) : TableColumn(Type, Name, Span);
+
+/// <summary>
+/// A column a <c>join</c> stage gives each row (<see cref="Column"/> of the stage's <see cref="JoinStage.Fields"/>, from
+/// 0): the matched row's value of a column of the joined query, of its type; null where no row matches.
+/// </summary>
+public sealed record JoinColumn(int Join, int Column, ColumnType Type, string Name, TextSpan Span) : TableColumn(Type, Name, Span);
+
+/// <summary>
+/// A column of rows a piped query reads by name: a <c>stats</c> stage's (<see cref="StatsColumn"/>) or a joined query's
+/// (<see cref="JoinColumn"/>), its value of <see cref="Type"/>.
+/// </summary>
+public abstract record TableColumn(ColumnType Type, string Name, TextSpan Span) : Operand(Span)
 {
     /// <summary>
     /// Whether the column is <c>@Level</c> (a key of it, or its <c>first</c> or <c>last</c>): it orders (<c>&gt;=</c>, ...) by

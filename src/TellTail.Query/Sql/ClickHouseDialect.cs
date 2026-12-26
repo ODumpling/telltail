@@ -326,6 +326,15 @@ public sealed class ClickHouseDialect : ISqlDialect
     // can't tell which side it belongs to (INVALID_JOIN_ON_EXPRESSION): the condition on the event's time keeps it the event's.
     public string LookupKey(string value, string timestamp) => $"if({timestamp} = {timestamp}, {value}, NULL)";
 
+    // A left join fills a column that isn't nullable with its type's default (join_use_nulls is off).
+    public string Nullable(string value) => $"toNullable({value})";
+
+    // throwIf fails the statement where it is read (its message is the marker); 0 where it doesn't.
+    public string Fail(string condition, string marker) => $"throwIf({condition}, '{marker}') = 0";
+
+    // (ClickHouse writes a common table expression out where it is used.)
+    public string CommonRelation(string name, string select) => $"{name} AS ({select})";
+
     // Each chunk read as an array of rows, the arrays joined, one row per element. Ignoring case, each row with its
     // position (ARRAY JOIN of the rows and arrayEnumerate of them, read once), and per lower-cased key the row at the
     // least: argMin of the whole row (an array is never NULL, so no row is skipped).

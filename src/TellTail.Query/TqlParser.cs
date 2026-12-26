@@ -2206,7 +2206,7 @@ public static partial class TqlParser
         // @Level, or an if that can give it (after a piped query's stats, a column of either).
         private static bool ReadsLevel(Operand operand) => operand switch
         {
-            BuiltInProperty { Field: Query.BuiltIn.Level } or StatsColumn { Level: true } or StatsColumn { MayBeLevel: true } => true,
+            BuiltInProperty { Field: Query.BuiltIn.Level } or TableColumn { Level: true } or TableColumn { MayBeLevel: true } => true,
             ComputedProperty c => ReadsLevel(c.Value),
             Conditional c => ReadsLevel(c.Then) || ReadsLevel(c.Else),
             _ => false,
@@ -2760,15 +2760,15 @@ public static partial class TqlParser
         // A piped query's field that is a stats column of @Level (StatsColumn.Level).
         private static bool IsLevelColumn(TqlNode node) => StatsColumnIn(node) is { Level: true };
 
-        // The column of the stats rows node is, through a piped query's fields of fields; else null.
-        private static StatsColumn? StatsColumnIn(TqlNode node)
+        // The column of the stats rows (or of a join) node is, through a piped query's fields of fields; else null.
+        private static TableColumn? StatsColumnIn(TqlNode node)
         {
             while (node is ComputedProperty field)
             {
                 node = field.Value;
             }
 
-            return node as StatsColumn;
+            return node as TableColumn;
         }
 
         // The condition an ArrayMatch tests on each element (the innermost, for an element of an element).

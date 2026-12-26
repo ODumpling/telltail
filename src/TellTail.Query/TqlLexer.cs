@@ -91,6 +91,9 @@ internal sealed class TqlLexer(string text)
         }
     }
 
+    /// <summary>Reads on from <paramref name="position"/> (the start of a token read before), as if it hadn't been read.</summary>
+    public void Reset(int position) => _position = position;
+
     public Token Next()
     {
         while (_position < text.Length && char.IsWhiteSpace(text[_position]))

@@ -194,6 +194,9 @@ describe('hasOrderBy', () => {
     ['| stats count(*) as n by a | sort n | stats sum(n) as s by n | sort s desc', true],
     ['| stats count(*) as n by a | stats sum(n) as s by n | STATS count(*) | sort count(*)', true],
     ['| eval b = a | sort b', true],
+    // A joined query's stages are its own.
+    ['| join (| stats count(*) as n by a | sort n) on a', false],
+    ['| stats count(*) as n by a | join (| stats count(*) as all by a | sort all) on a | sort n', true],
   ])('%s', (query, expected) => expect(hasOrderBy(query)).toBe(expected))
 })
 
@@ -229,6 +232,11 @@ describe('dropsGroups', () => {
     ['| stats count(*) as n by a, time(1h) | stats max(n) by time(1d)', false],
     ['| stats count(*) as n by a, time(1h) | where n > 1 | stats max(n) by time(1d)', true],
     ['| stats count(*) as n by a, time(1h) | sort n | limit 3 | stats max(n) by time(1d)', true],
+    ['| join (| stats count(*) as n by a | limit 3) on a | stats count(*) by time(5m)', false],
+    ['| join (| stats count(*) as n by a | where n > 1) on a | stats count(*) by time(5m)', false],
+    ['| stats count(*) by time(5m), a | join (| stats count(*) as n by a) on a', false],
+    ['| stats count(*) by time(5m), a | join inner (| stats count(*) as n by a) on a', true],
+    ['| join inner (| stats count(*) as n by a) on a | stats count(*) by time(5m)', false],
   ])('%s', (query, expected) => expect(dropsGroups(query)).toBe(expected))
 })
 
