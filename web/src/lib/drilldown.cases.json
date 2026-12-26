@@ -78,10 +78,10 @@
     {
       "query": "select count(*) where Status = 500 or Status = 200 group by Name",
       "columns": [{ "name": "Name", "type": "json", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
-      "drilldown": { "where": "((Status = 500) or (Status = 200))", "keys": ["Name", null], "bucket": null },
+      "drilldown": { "where": "(Status = 500 or Status = 200)", "keys": ["Name", null], "bucket": null },
       "rows": [
-        { "values": ["O'Brien", 2], "filter": "((Status = 500) or (Status = 200)) and Name = 'O''Brien'", "events": ["a", "e"] },
-        { "values": [null, 1], "filter": "((Status = 500) or (Status = 200)) and Name = null", "events": ["c"] }
+        { "values": ["O'Brien", 2], "filter": "(Status = 500 or Status = 200) and Name = 'O''Brien'", "events": ["a", "e"] },
+        { "values": [null, 1], "filter": "(Status = 500 or Status = 200) and Name = null", "events": ["c"] }
       ]
     },
     {
@@ -89,20 +89,20 @@
       "columns": [{ "name": "Elapsed - (Elapsed % 100)", "type": "number", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": {
         "where": null,
-        "keys": ["(Elapsed - (Elapsed % 100))", null],
-        "nulls": ["((Elapsed - (Elapsed % 100)) = null or (Elapsed - (Elapsed % 100)) > 1.7976931348623157E+308 or (Elapsed - (Elapsed % 100)) < -1.7976931348623157E+308)", null],
+        "keys": ["Elapsed - Elapsed % 100", null],
+        "nulls": ["(Elapsed - Elapsed % 100 = null or Elapsed - Elapsed % 100 > 1.7976931348623157E+308 or Elapsed - Elapsed % 100 < -1.7976931348623157E+308)", null],
         "bucket": null
       },
       "rows": [
         {
           "values": [null, 6],
-          "filter": "((Elapsed - (Elapsed % 100)) = null or (Elapsed - (Elapsed % 100)) > 1.7976931348623157E+308 or (Elapsed - (Elapsed % 100)) < -1.7976931348623157E+308)",
+          "filter": "(Elapsed - Elapsed % 100 = null or Elapsed - Elapsed % 100 > 1.7976931348623157E+308 or Elapsed - Elapsed % 100 < -1.7976931348623157E+308)",
           "events": ["e", "f", "g", "h", "i", "j"]
         },
-        { "values": [0, 1], "filter": "(Elapsed - (Elapsed % 100)) = 0", "events": ["c"] },
-        { "values": [100, 1], "filter": "(Elapsed - (Elapsed % 100)) = 100", "events": ["a"] },
-        { "values": [300, 1], "filter": "(Elapsed - (Elapsed % 100)) = 300", "events": ["b"] },
-        { "values": [1e21, 1], "filter": "(Elapsed - (Elapsed % 100)) = 1e+21", "events": ["d"] }
+        { "values": [0, 1], "filter": "Elapsed - Elapsed % 100 = 0", "events": ["c"] },
+        { "values": [100, 1], "filter": "Elapsed - Elapsed % 100 = 100", "events": ["a"] },
+        { "values": [300, 1], "filter": "Elapsed - Elapsed % 100 = 300", "events": ["b"] },
+        { "values": [1e21, 1], "filter": "Elapsed - Elapsed % 100 = 1e+21", "events": ["d"] }
       ]
     },
     {
@@ -110,26 +110,26 @@
       "columns": [{ "name": "N * 10", "type": "number", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": {
         "where": null,
-        "keys": ["(N * 10)", null],
-        "nulls": ["((N * 10) = null or (N * 10) > 1.7976931348623157E+308 or (N * 10) < -1.7976931348623157E+308)", null],
+        "keys": ["N * 10", null],
+        "nulls": ["(N * 10 = null or N * 10 > 1.7976931348623157E+308 or N * 10 < -1.7976931348623157E+308)", null],
         "bucket": null
       },
       "rows": [
         {
           "values": [null, 9],
-          "filter": "((N * 10) = null or (N * 10) > 1.7976931348623157E+308 or (N * 10) < -1.7976931348623157E+308)",
+          "filter": "(N * 10 = null or N * 10 > 1.7976931348623157E+308 or N * 10 < -1.7976931348623157E+308)",
           "events": ["a", "b", "c", "d", "e", "f", "g", "h", "j"]
         },
-        { "values": [10, 1], "filter": "(N * 10) = 10", "events": ["i"] }
+        { "values": [10, 1], "filter": "N * 10 = 10", "events": ["i"] }
       ]
     },
     {
       "query": "select count(*) group by if @Level = 'Error' then 'bad' else 'ok'",
       "columns": [{ "name": "if (@Level = 'Error') then 'bad' else 'ok'", "type": "string", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
-      "drilldown": { "where": null, "keys": ["(if (@Level = 'Error') then 'bad' else 'ok')", null], "bucket": null },
+      "drilldown": { "where": null, "keys": ["(if @Level = 'Error' then 'bad' else 'ok')", null], "bucket": null },
       "rows": [
-        { "values": ["ok", 7], "filter": "(if (@Level = 'Error') then 'bad' else 'ok') = 'ok'", "events": ["c", "d", "f", "g", "h", "i", "j"] },
-        { "values": ["bad", 3], "filter": "(if (@Level = 'Error') then 'bad' else 'ok') = 'bad'", "events": ["a", "b", "e"] }
+        { "values": ["ok", 7], "filter": "(if @Level = 'Error' then 'bad' else 'ok') = 'ok'", "events": ["c", "d", "f", "g", "h", "i", "j"] },
+        { "values": ["bad", 3], "filter": "(if @Level = 'Error' then 'bad' else 'ok') = 'bad'", "events": ["a", "b", "e"] }
       ]
     },
     {

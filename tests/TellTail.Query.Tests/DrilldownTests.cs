@@ -9,17 +9,18 @@ public sealed class DrilldownTests
     private static readonly ComputedFields Computed = new([("kb", "Bytes / 1024"), ("route", "Http.Route")]);
 
     [Theory]
-    // No where, a plain comparison (its pair dropped), an and run (flat, no pair), an or and a not (kept in their pair).
+    // No where, a plain comparison, an and run (flat), a not (which binds tighter than and), an or (in its pair, so an and
+    // can't split it).
     [InlineData("select count(*) group by @Service", null)]
     [InlineData("select count(*) where @Level = 'Error' group by @Service", "@Level = 'Error'")]
-    [InlineData("select count(*) where @Level = 'Error' and Elapsed > 100 and not has(x) group by @Service", "(@Level = 'Error') and (Elapsed > 100) and (not has(x))")]
-    [InlineData("select count(*) where @Level = 'Error' or @Level = 'Fatal'", "((@Level = 'Error') or (@Level = 'Fatal'))")]
-    [InlineData("select count(*) where not @Level = 'Error'", "(not (@Level = 'Error'))")]
+    [InlineData("select count(*) where @Level = 'Error' and Elapsed > 100 and not has(x) group by @Service", "@Level = 'Error' and Elapsed > 100 and not has(x)")]
+    [InlineData("select count(*) where @Level = 'Error' or @Level = 'Fatal'", "(@Level = 'Error' or @Level = 'Fatal')")]
+    [InlineData("select count(*) where not @Level = 'Error'", "not @Level = 'Error'")]
     [InlineData("select count(*) where 'time''out'", "@Message ci_contains 'time''out'")]
     [InlineData("select count(*) where Tags[?] = 'a'", "Tags[?] = 'a'")]
     [InlineData("select count(*) where @Service in ['a', 'b']", "@Service in ['a', 'b']")]
     [InlineData("select count(*) where has(x)", "has(x)")]
-    [InlineData("select count(*) where Bytes / 2 > 10", "(Bytes / 2) > 10")]
+    [InlineData("select count(*) where Bytes / 2 > 10", "Bytes / 2 > 10")]
     public void Where_is_the_querys_printed_to_take_more_conditions(string query, string? where)
     {
         var drilldown = Drilldown.Of(TqlParser.ParseAggregate(query))!;
@@ -40,9 +41,9 @@ public sealed class DrilldownTests
     [InlineData("select count(*) group by `http.method`, @Resource.`k8s pod`, @Resource.service.version", new[] { "`http.method`", "@Resource.`k8s pod`", "@Resource.service.version", null })]
     [InlineData("select count(*) group by `not`, `if`, `in`", new[] { "`not`", "`if`", "in", null })]
     [InlineData("select count(*) group by @EventType, @Pattern, @ErrorGroup", new[] { "@EventType", "@Pattern", "@ErrorGroup", null })]
-    [InlineData("select count(*) group by Elapsed - Elapsed % 100", new[] { "(Elapsed - (Elapsed % 100))", null })]
-    [InlineData("select count(*) group by -Elapsed", new[] { "(-Elapsed)", null })]
-    [InlineData("select count(*) group by if @Level = 'Error' then 'bad' else 'ok'", new[] { "(if (@Level = 'Error') then 'bad' else 'ok')", null })]
+    [InlineData("select count(*) group by Elapsed - Elapsed % 100", new[] { "Elapsed - Elapsed % 100", null })]
+    [InlineData("select count(*) group by -Elapsed", new[] { "-Elapsed", null })]
+    [InlineData("select count(*) group by if @Level = 'Error' then 'bad' else 'ok'", new[] { "(if @Level = 'Error' then 'bad' else 'ok')", null })]
     [InlineData("select count(*) group by lower(@Service), length(Name), substring(Name, 1, 2), typeof(x), extract(@Message, 'id=(\\d+)')", new[] { "lower(@Service)", "length(Name)", "substring(Name, 1, 2)", "typeof(x)", "extract(@Message, 'id=(\\d+)')", null })]
     [InlineData("select count(*) group by hour_of_day(@Timestamp), day_of_week(@Timestamp)", new[] { "hour_of_day(@Timestamp)", "day_of_week(@Timestamp)", null })]
     [InlineData("select count(*) group by $kb, $route", new[] { "$kb", "$route", null })]
@@ -146,7 +147,7 @@ public sealed class DrilldownTests
         var variables = QueryVariables.Of(new Dictionary<string, IReadOnlyList<string>?> { ["v"] = null });
         var query = TqlParser.ParseAggregate("select count(*) group by if @Service = {{v}} and @Level = 'Error' then 'a' else 'b'", variables: variables);
 
-        Assert.Equal(["(if (@Level = 'Error') then 'a' else 'b')", null], Drilldown.Of(query)!.Keys);
+        Assert.Equal(["(if @Level = 'Error' then 'a' else 'b')", null], Drilldown.Of(query)!.Keys);
     }
 
     // A long run in an if's condition, every other comparison on All (Opus r3: the now() checks walked both sides of
@@ -165,8 +166,8 @@ public sealed class DrilldownTests
 
         Assert.InRange(clock.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(10));
         Assert.NotNull(where);
-        Assert.StartsWith("(@Timestamp > '2026-12-03T09:00:00.0000000Z') and ((if ((@Level = 'Error') and (Status != 1000) and ", where.Where, StringComparison.Ordinal);
-        Assert.StartsWith("(if ((@Level = 'Error') and (Status != 1000) and ", key!.Keys[0], StringComparison.Ordinal);
+        Assert.StartsWith("@Timestamp > '2026-12-03T09:00:00.0000000Z' and (if @Level = 'Error' and Status != 1000 and ", where.Where, StringComparison.Ordinal);
+        Assert.StartsWith("(if @Level = 'Error' and Status != 1000 and ", key!.Keys[0], StringComparison.Ordinal);
     }
 
     // A number expression's group of no value holds its NaN and ±infinity (results hold neither), which "= null" alone
@@ -181,7 +182,7 @@ public sealed class DrilldownTests
         const string max = "1.7976931348623157E+308";
         string Overflow(string key) => $"({key} = null or {key} > {max} or {key} < -{max})";
         Assert.Equal(
-            [null, Overflow("(N * 10)"), Overflow("(-(N * 10))"), null, Overflow("$kb"), null, Overflow("(if (x = 1) then (N * 2) else 0)"), null, null],
+            [null, Overflow("N * 10"), Overflow("-(N * 10)"), null, Overflow("$kb"), null, Overflow("(if x = 1 then N * 2 else 0)"), null, null],
             drilldown.Nulls);
         foreach (var filter in drilldown.Nulls!.OfType<string>())
         {
@@ -200,11 +201,11 @@ public sealed class DrilldownTests
 
         var where = Drilldown.Of(query, now: now)!.Where!;
 
-        Assert.Equal("(@Timestamp > '2026-12-03T09:00:00.0000000Z') and (@Timestamp <= '2026-12-03T10:00:00.0000000Z')", where);
+        Assert.Equal("@Timestamp > '2026-12-03T09:00:00.0000000Z' and @Timestamp <= '2026-12-03T10:00:00.0000000Z'", where);
         var parsed = Assert.IsType<AndPredicate>(TqlParser.Parse(where));
         Assert.Equal(now.AddHours(-1), Assert.IsType<TimestampLiteral>(Assert.IsType<Comparison>(parsed.Left).Value).Value);
         Assert.Equal("((@Timestamp > (now() - 1h)) and (@Timestamp <= now()))", query.Where!.ToString());
-        Assert.Equal("@Timestamp > (now() - 1h)", Drilldown.Of(TqlParser.ParseAggregate("select count(*) where @Timestamp > now() - 1h"))!.Where);
+        Assert.Equal("@Timestamp > now() - 1h", Drilldown.Of(TqlParser.ParseAggregate("select count(*) where @Timestamp > now() - 1h"))!.Where);
         Assert.Equal(
             "metric max(cpu) where @Timestamp > '2026-12-03T09:00:00.0000000Z'",
             $"metric max(cpu) where {Drilldown.Of(TqlParser.ParseMetric("metric max(cpu) where @Timestamp > now() - 1h"), now)?.Where}");
@@ -222,7 +223,7 @@ public sealed class DrilldownTests
         var drilldown = Drilldown.Of(query, now: now)!;
 
         Assert.Equal(
-            ["(if (@Timestamp > '2026-12-03T09:00:00.0000000Z') then 'new' else 'old')", "(if (@Timestamp > '2026-12-03T10:00:00.0000000Z') then (N * 2) else 0)", "@Service", null],
+            ["(if @Timestamp > '2026-12-03T09:00:00.0000000Z' then 'new' else 'old')", "(if @Timestamp > '2026-12-03T10:00:00.0000000Z' then N * 2 else 0)", "@Service", null],
             drilldown.Keys);
         Assert.DoesNotContain(drilldown.Keys.Concat(drilldown.Nulls!), k => k is not null && k.Contains("now()", StringComparison.Ordinal));
         Assert.Contains("'2026-12-03T10:00:00.0000000Z'", drilldown.Nulls![1], StringComparison.Ordinal);
@@ -231,7 +232,7 @@ public sealed class DrilldownTests
 
         // Without the instant, now() stays (and Now is left out).
         var unpinned = Drilldown.Of(query)!;
-        Assert.Equal("(if (@Timestamp > (now() - 1h)) then 'new' else 'old')", unpinned.Keys[0]);
+        Assert.Equal("(if @Timestamp > now() - 1h then 'new' else 'old')", unpinned.Keys[0]);
         Assert.Null(unpinned.Now);
     }
 
@@ -264,7 +265,7 @@ public sealed class DrilldownTests
 
         var recent = Drilldown.Of(query, computed, now, TqlParser.Parse("@Timestamp >= now() - 30m or @Service = 'api'"))!;
         Assert.True(recent.SignalsInWhere);
-        Assert.Equal("((@Timestamp >= '2026-12-03T09:30:00.0000000Z') or (@Service = 'api')) and (@Level = 'Error')", recent.Where);
+        Assert.Equal("(@Timestamp >= '2026-12-03T09:30:00.0000000Z' or @Service = 'api') and @Level = 'Error'", recent.Where);
         var alone = Drilldown.Of(TqlParser.ParseAggregate("select count(*)"), computed, now, TqlParser.Parse("@Timestamp >= now() - 30m"))!;
         Assert.Equal("@Timestamp >= '2026-12-03T09:30:00.0000000Z'", alone.Where);
 
@@ -278,7 +279,7 @@ public sealed class DrilldownTests
 
     [Theory]
     [InlineData("metric rate(http.server.requests)", "metric rate(http.server.requests)", null, null, new string?[] { null }, null)]
-    [InlineData("metric avg(cpu) where host = 'a' or host = 'b' group by time(1m), host", "metric avg(cpu)", "((host = 'a') or (host = 'b'))", "time(1m), host", new[] { null, "host", null }, 60_000L)]
+    [InlineData("metric avg(cpu) where host = 'a' or host = 'b' group by time(1m), host", "metric avg(cpu)", "(host = 'a' or host = 'b')", "time(1m), host", new[] { null, "host", null }, 60_000L)]
     [InlineData("metric percentile('a-b', 95) where @Service = 'api' group by @Resource.`k8s pod`", "metric percentile('a-b', 95)", "@Service = 'api'", "@Resource.`k8s pod`", new[] { "@Resource.`k8s pod`", null }, null)]
     public void Metric_queries_open_in_the_explorer(string query, string metric, string? where, string? groupBy, string?[] keys, long? bucket)
     {
@@ -304,8 +305,8 @@ public sealed class DrilldownTests
         var drilldown = Drilldown.Of(TqlParser.ParseMetric("metric max(cpu) group by time(1m), N * 10, host"))!;
 
         const string max = "1.7976931348623157E+308";
-        Assert.Equal([null, $"((N * 10) = null or (N * 10) > {max} or (N * 10) < -{max})", null, null], drilldown.Nulls);
-        Assert.Equal([null, "(N * 10)", "host", null], drilldown.Keys);
+        Assert.Equal([null, $"(N * 10 = null or N * 10 > {max} or N * 10 < -{max})", null, null], drilldown.Nulls);
+        Assert.Equal([null, "N * 10", "host", null], drilldown.Keys);
         Assert.Null(drilldown.ReadsNow);
         TqlParser.ParseMetric($"{drilldown.Metric} where {drilldown.Nulls![1]} group by {drilldown.GroupBy}");
         Assert.Null(Drilldown.Of(TqlParser.ParseMetric("metric max(cpu) group by host"))!.Nulls);

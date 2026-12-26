@@ -14,7 +14,7 @@ public readonly record struct TextSpan(int Start, int Length)
 /// <summary>
 /// A node of the typed TQL syntax tree. <see cref="object.ToString"/> prints it back as fully parenthesized TQL (result
 /// column names are this text, and alert groups are keyed by them, so it doesn't change);
-/// <see cref="OperandExtensions.ToQueryText"/> prints it to parse again (a run of and, or of or, in one pair).
+/// <see cref="OperandExtensions.ToQueryText(TqlNode)"/> prints it to parse again (with only the parentheses it needs).
 /// </summary>
 public abstract record TqlNode(TextSpan Span);
 
@@ -23,106 +23,12 @@ public abstract record Predicate(TextSpan Span) : TqlNode(Span);
 
 public sealed record AndPredicate(Predicate Left, Predicate Right, TextSpan Span) : Predicate(Span)
 {
-    // Set while printing with OperandExtensions.ToQueryText: runs of and (or of or) print flat.
-    [ThreadStatic]
-    internal static bool PrintingFlat;
-
-    // Set while printing flat the text of a piped query's column named by its text (and its names, see
-    // ComputedProperty.Written): a run prints flat only down its left side, as the parser reads a and b and c, and a right
-    // side of the same operator keeps its parentheses, so the text parses back to the same tree, of the same name (flat,
-    // a and (b and c) and (a and b) and c would print, and so be named, the same).
-    [ThreadStatic]
-    internal static bool PrintingExact;
-
-    public override string ToString() => PrintingFlat ? Run(this, and: true) : $"({Left} and {Right})";
-
-    // While printing flat: node printed as PrintingExact says.
-    internal static string Exactly(TqlNode node)
-    {
-        if (!PrintingFlat)
-        {
-            return node.ToString()!;
-        }
-
-        var outer = PrintingExact;
-        PrintingExact = true;
-        try
-        {
-            return node.ToString()!;
-        }
-        finally
-        {
-            PrintingExact = outer;
-        }
-    }
-
-    // The run of and (or of or) from this one, its conditions in order in one pair of parentheses.
-    internal static string Run(Predicate predicate, bool and)
-    {
-        if (PrintingExact)
-        {
-            // Down the left side only (each right side a term, in its own parentheses if a run itself).
-            var spine = new List<Predicate>();
-            var node = predicate;
-            while (true)
-            {
-                if (node is AndPredicate a && and)
-                {
-                    spine.Add(a.Right);
-                    node = a.Left;
-                }
-                else if (node is OrPredicate o && !and)
-                {
-                    spine.Add(o.Right);
-                    node = o.Left;
-                }
-                else if (node is AllVariablePart part)
-                {
-                    node = part.Rest;
-                }
-                else
-                {
-                    break;
-                }
-            }
-
-            spine.Add(node);
-            spine.Reverse();
-            return "(" + string.Join(and ? " and " : " or ", spine) + ")";
-        }
-
-        var terms = new List<Predicate>();
-        var pending = new Stack<Predicate>([predicate]);
-        while (pending.TryPop(out var next))
-        {
-            switch (next)
-            {
-                case AndPredicate a when and:
-                    pending.Push(a.Right);
-                    pending.Push(a.Left);
-                    break;
-                case OrPredicate o when !and:
-                    pending.Push(o.Right);
-                    pending.Push(o.Left);
-                    break;
-                case AllVariablePart part:
-                    // Printed as the side that runs, which joins this run when it is one of the same operator (else
-                    // it keeps its parentheses).
-                    pending.Push(part.Rest);
-                    break;
-                default:
-                    terms.Add(next);
-                    break;
-            }
-        }
-
-        return "(" + string.Join(and ? " and " : " or ", terms) + ")";
-    }
+    public override string ToString() => QueryText.Active ? QueryText.Run(this, and: true) : $"({Left} and {Right})";
 }
 
 public sealed record OrPredicate(Predicate Left, Predicate Right, TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => AndPredicate.PrintingFlat ? AndPredicate.Run(this, and: false) : $"({Left} or {Right})";
+    public override string ToString() => QueryText.Active ? QueryText.Run(this, and: false) : $"({Left} or {Right})";
 }
 
 /// <summary>
@@ -153,12 +59,14 @@ public sealed record AllVariableCondition(string Text, Predicate Shape, TextSpan
 /// <param name="Rest">The side that isn't left out: <paramref name="Left"/> or <paramref name="Right"/>.</param>
 public sealed record AllVariablePart(Predicate Left, bool And, Predicate Right, Predicate Rest, TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => AndPredicate.PrintingFlat ? Rest.ToString()! : $"({Left} {(And ? "and" : "or")} {Right})";
+    public override string ToString() => QueryText.Active ? QueryText.AsItself(this, Rest) : $"({Left} {(And ? "and" : "or")} {Right})";
 }
 
 public sealed record NotPredicate(Predicate Operand, TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => $"(not {Operand})";
+    public override string ToString() => QueryText.Active
+        ? QueryText.Wrap(this, QueryText.Not, "not " + QueryText.In(Operand, QueryText.Not))
+        : $"(not {Operand})";
 }
 
 /// <summary>
@@ -177,7 +85,9 @@ public sealed record NotPredicate(Predicate Operand, TextSpan Span) : Predicate(
 /// </remarks>
 public sealed record Comparison(Property Property, ComparisonOperator Operator, Literal Value, TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => $"({Property} {Operator.Symbol()} {Value})";
+    public override string ToString() => QueryText.Active
+        ? QueryText.Wrap(this, QueryText.Comparison, $"{Property} {Operator.Symbol()} {QueryText.In(Value, QueryText.Additive)}")
+        : $"({Property} {Operator.Symbol()} {Value})";
 }
 
 /// <summary>
@@ -197,7 +107,9 @@ public sealed record Comparison(Property Property, ComparisonOperator Operator, 
 /// </remarks>
 public sealed record TextMatch(Property Property, TextMatchOperator Operator, StringLiteral Pattern, TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => $"({Property} {Operator.Keyword()} {Pattern})";
+    public override string ToString() => QueryText.Active
+        ? QueryText.Wrap(this, QueryText.Comparison, $"{Property} {Operator.Keyword()} {Pattern}")
+        : $"({Property} {Operator.Keyword()} {Pattern})";
 }
 
 /// <summary>
@@ -212,7 +124,9 @@ public sealed record InList(Property Property, IReadOnlyList<Literal> Values, bo
     /// <summary>The equality each value stands for; the list is true when any of them is (false when <see cref="Negated"/>).</summary>
     public IEnumerable<Comparison> Comparisons => Values.Select(v => new Comparison(Property, ComparisonOperator.Equal, v, v.Span));
 
-    public override string ToString() => $"({Property} {(Negated ? "not in" : "in")} [{string.Join(", ", Values)}])";
+    public override string ToString() => QueryText.Active
+        ? QueryText.Wrap(this, QueryText.Comparison, $"{Property} {(Negated ? "not in" : "in")} [{string.Join(", ", Values)}]")
+        : $"({Property} {(Negated ? "not in" : "in")} [{string.Join(", ", Values)}])";
 }
 
 /// <summary>
@@ -234,7 +148,9 @@ public sealed record ValueComparison(Operand Left, ComparisonOperator Operator, 
         Left is NullLiteral || Right is NullLiteral ? ValueTypes.None
         : Left.Types() & Right.Types() & (Operator.IsOrdering() ? ValueTypes.Any & ~ValueTypes.Boolean : ValueTypes.Any);
 
-    public override string ToString() => $"({Left} {Operator.Symbol()} {Right})";
+    public override string ToString() => QueryText.Active
+        ? QueryText.Wrap(this, QueryText.Comparison, $"{QueryText.In(Left, QueryText.Additive)} {Operator.Symbol()} {QueryText.In(Right, QueryText.Additive)}")
+        : $"({Left} {Operator.Symbol()} {Right})";
 }
 
 public enum TextMatchOperator
@@ -278,7 +194,7 @@ public sealed record HasPredicate(Property Property, TextSpan Span) : Predicate(
 public sealed record ArrayMatch(Property Array, Quantifier Quantifier, Predicate Condition, TextSpan Span) : Predicate(Span)
 {
     // The condition prints its element's path, [?] or [*] included.
-    public override string ToString() => Condition.ToString()!;
+    public override string ToString() => QueryText.Active ? QueryText.AsItself(this, Condition) : Condition.ToString()!;
 }
 
 /// <summary>How many elements of an array an <see cref="ArrayMatch"/> needs to hold its condition.</summary>
@@ -424,11 +340,14 @@ public sealed record ComputedProperty(string Name, Operand Value, TextSpan Span)
     internal int Reads { get; init; }
 
     // A piped query's stats column named by its text (an aggregate or key without as): what that text is of. Printed to
-    // parse again (ToQueryText), the name is that, printed as its stage prints it (AndPredicate.PrintingExact), so it
-    // parses back to the same tree, and the same name, as the column's own.
+    // parse again (ToQueryText), the name is that, printed as its stage prints it (QueryText.Exactly), so it parses back
+    // to the same tree, and the same name, as the column's own; or the as name the column is printed with (QueryText.Aliases).
     internal TqlNode? Written { get; init; }
 
-    public override string ToString() => AndPredicate.PrintingFlat && Written is { } written ? AndPredicate.Exactly(written) : Local ?? "$" + Name;
+    public override string ToString() =>
+        QueryText.Active && Value is StatsColumn column && QueryText.Aliases?.Columns.GetValueOrDefault(column.Index) is { } alias ? TqlNames.Name(alias)
+        : QueryText.Active && Written is { } written ? QueryText.Exactly(written)
+        : Local ?? "$" + Name;
 }
 
 /// <summary>How property names are written in TQL.</summary>
@@ -569,13 +488,24 @@ public static class BuiltInExtensions
 /// </summary>
 public sealed record Arithmetic(Operand Left, ArithmeticOperator Operator, Operand Right, TextSpan Span) : Operand(Span)
 {
-    public override string ToString() => $"({Left} {Operator.Symbol()} {Right})";
+    public override string ToString()
+    {
+        if (!QueryText.Active)
+        {
+            return $"({Left} {Operator.Symbol()} {Right})";
+        }
+
+        var strength = Operator is ArithmeticOperator.Add or ArithmeticOperator.Subtract ? QueryText.Additive : QueryText.Multiplicative;
+        return QueryText.Wrap(this, strength, $"{QueryText.In(Left, strength)} {Operator.Symbol()} {QueryText.In(Right, strength + 1)}");
+    }
 }
 
 /// <summary><c>-operand</c> on a number (null when the operand is not one). <c>-5</c> is a <see cref="NumberLiteral"/>.</summary>
 public sealed record Negation(Operand Operand, TextSpan Span) : Operand(Span)
 {
-    public override string ToString() => $"(-{Operand})";
+    public override string ToString() => QueryText.Active
+        ? QueryText.Wrap(this, QueryText.Prefix, "-" + QueryText.In(Operand, QueryText.Prefix))
+        : $"(-{Operand})";
 }
 
 /// <summary>
@@ -587,7 +517,13 @@ public sealed record Negation(Operand Operand, TextSpan Span) : Operand(Span)
 /// </summary>
 public sealed record Conditional(Predicate Condition, Operand Then, Operand Else, TextSpan Span) : Operand(Span)
 {
-    public override string ToString() => $"(if {Condition} then {Then} else {Else})";
+    // Printed to parse again, its parts end at then, else and whatever ends the if.
+    public override string ToString() => QueryText.Active
+        ? QueryText.Wrap(
+            this,
+            QueryText.Anywhere,
+            $"if {QueryText.In(Condition, QueryText.Anywhere)} then {QueryText.In(Then, QueryText.Anywhere)} else {QueryText.In(Else, QueryText.Anywhere)}")
+        : $"(if {Condition} then {Then} else {Else})";
 }
 
 /// <summary>
@@ -834,31 +770,32 @@ public static class OperandExtensions
     /// </summary>
     public static string ToColumnText(this Operand operand)
     {
+        // Printed to parse again, where a column's text goes nothing else follows it (a comma, a closing parenthesis, as).
+        if (QueryText.Active)
+        {
+            return QueryText.In(operand, QueryText.Anywhere);
+        }
+
         var text = operand.ToString()!;
         return operand is Arithmetic or Negation or Conditional || (operand is NowLiteral now && now.Offset != TimeSpan.Zero) ? text[1..^1] : text;
     }
 
     /// <summary>
-    /// The node (a query, a condition) printed to be parsed again: as <see cref="object.ToString"/>, but each run of and
-    /// (or of or) in one pair of parentheses, <c>(a and b and c)</c>, so a long run (or many ad-hoc filters) doesn't nest
-    /// past <see cref="TqlParser.MaxDepth"/>, and an <see cref="AllVariablePart"/> as the side that runs. Not for result
-    /// column names, which are <see cref="object.ToString"/>'s. An <see cref="AllVariableCondition"/> (the condition of
-    /// an <c>if</c> kept under All) still prints as written, with the variable, never flat: such a query doesn't parse
-    /// again without the variables.
+    /// The node (a query, a condition) printed to be parsed again: with only the parentheses precedence and
+    /// associativity need, so it nests no deeper than the query it was parsed from (within <see cref="TqlParser.MaxDepth"/>).
+    /// A filter (a <c>where</c>) prints each run of and (or of or) flat, <c>a and b and c</c>, one level however it
+    /// associates (or however ad-hoc filters were joined to it); what names a result column (and the clauses that name
+    /// one) prints as the parser reads it, so it parses back to the same tree, and the same name. An
+    /// <see cref="AllVariablePart"/> prints as the side that runs; a piped query's column named by its text that it is in
+    /// (which would print as another name) is named with a unique <c>as</c> name (<c>column_1</c>), and its uses by that.
+    /// Not for result column names, which are <see cref="object.ToString"/>'s. An <see cref="AllVariableCondition"/>
+    /// (the condition of an <c>if</c> kept under All) still prints as written, with the variable: such a query doesn't
+    /// parse again without the variables.
     /// </summary>
     public static string ToQueryText(this TqlNode node)
     {
         ArgumentNullException.ThrowIfNull(node);
-        var outer = AndPredicate.PrintingFlat;
-        AndPredicate.PrintingFlat = true;
-        try
-        {
-            return node.ToString()!;
-        }
-        finally
-        {
-            AndPredicate.PrintingFlat = outer;
-        }
+        return QueryText.Print(node, QueryText.Anywhere);
     }
 
     /// <summary>
@@ -985,7 +922,9 @@ public sealed record NowLiteral(TimeSpan Offset, TextSpan Span) : Literal(Span)
         ? new TimestampLiteral(at + Offset, Span).ToString()
         : Offset == TimeSpan.Zero
             ? "now()"
-            : $"(now() {(Offset < TimeSpan.Zero ? "-" : "+")} {DurationLiteral.Format(Offset.Duration())})";
+            : QueryText.Active
+                ? QueryText.Wrap(this, QueryText.Additive, $"now() {(Offset < TimeSpan.Zero ? "-" : "+")} {DurationLiteral.Format(Offset.Duration())}")
+                : $"(now() {(Offset < TimeSpan.Zero ? "-" : "+")} {DurationLiteral.Format(Offset.Duration())})";
 }
 
 /// <summary>
@@ -1063,13 +1002,14 @@ public sealed record AggregateQuery(
             .. Aggregates.Select(a => new ResultColumn(a.ToString(), a.Type, ColumnKind.Aggregate)),
         ];
 
+    // Printed to parse again, the aggregates and keys name the columns, and having and order by name them as those do.
     public override string ToString() => Pipeline is { } pipeline
-        ? (Where is null ? "" : Where + " ") + "| " + pipeline
-        : "select " + string.Join(", ", Aggregates)
-        + (Where is null ? "" : $" where {Where}")
-        + (GroupBy.Count == 0 ? "" : " group by " + string.Join(", ", GroupBy))
-        + (Having is null ? "" : $" having {Having}")
-        + (OrderBy.Count == 0 ? "" : " order by " + string.Join(", ", OrderBy))
+        ? (Where is null ? "" : QueryText.Filter(Where) + " ") + "| " + pipeline
+        : "select " + string.Join(", ", Aggregates.Select(a => QueryText.Exactly(a)))
+        + (Where is null ? "" : $" where {QueryText.Filter(Where)}")
+        + (GroupBy.Count == 0 ? "" : " group by " + string.Join(", ", GroupBy.Select(g => QueryText.Exactly(g))))
+        + (Having is null ? "" : $" having {QueryText.Exactly(Having)}")
+        + (OrderBy.Count == 0 ? "" : " order by " + string.Join(", ", OrderBy.Select(k => QueryText.Exactly(k))))
         + (Limit is { } limit ? " limit " + limit.ToString(CultureInfo.InvariantCulture) : "");
 }
 
