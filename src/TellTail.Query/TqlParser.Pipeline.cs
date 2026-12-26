@@ -699,8 +699,12 @@ public static partial class TqlParser
 
             if (last.Keys.Count > 0 && Enumerable.Range(last.Index, last.Keys.Count).FirstOrDefault(k => !matched.ContainsKey(k), -1) is var missing and >= 0)
             {
+                // A key that is an expression has no name but an as name (Opus r1).
+                var unnamed = last.KeyNames[missing - last.Index] is null && last.Keys[missing - last.Index] is ExpressionGroup { Expression: not ComputedProperty };
                 throw new TqlException(
-                    $"join matches on all the keys of the joined query's stats: add {KeyName(missing)}, or drop it from by.",
+                    unnamed
+                        ? $"join matches on all the keys of the joined query's stats: name {KeyName(missing)} with as there, and list it in on."
+                        : $"join matches on all the keys of the joined query's stats: add {KeyName(missing)}, or drop it from by.",
                     keys.Count > 0 ? TextSpan.Between(keys[0].Span, keys[^1].Span) : TextSpan.Between(keyword.Span, close.Span));
             }
 
@@ -799,7 +803,19 @@ public static partial class TqlParser
                 _current = _lexer.Next();
             }
 
-            var parsed = ParseExpression(ComparisonPrecedence);
+            TqlNode parsed;
+            try
+            {
+                parsed = ParseExpression(ComparisonPrecedence);
+            }
+            catch (TqlException) when (!written && column.Type == ColumnType.Time)
+            {
+                // on time(1h) where these rows have no time(1h) (before stats): what to match it on instead (Opus r1).
+                throw new TqlException(
+                    $"{column.Name} is a time: join it on a time of these rows, such as on {column.Name} = @Timestamp.",
+                    TextSpan.Between(start.Span, _previous.Span));
+            }
+
             if (parsed is not Operand value)
             {
                 throw new TqlException($"join matches a value, not a condition, such as {example}.", parsed.Span);

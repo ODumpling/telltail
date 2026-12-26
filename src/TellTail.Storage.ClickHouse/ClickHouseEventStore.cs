@@ -333,9 +333,14 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         }
     }
 
-    // A joined query past its cap stops the query with the translator's marker (throwIf), wherever the driver reports it.
+    // A joined query past its cap stops the query with the translator's marker: throwIf's own error
+    // (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO), wherever the driver reports it; not another error that quotes the statement,
+    // marker and all (Opus r1).
     private static bool JoinRowsExceeded(Exception? e) =>
-        e is not null && (e.Message.Contains(SqlTranslator.JoinRowsMarker, StringComparison.Ordinal) || JoinRowsExceeded(e.InnerException));
+        e is not null && ((e is ClickHouseServerException server && ServerErrorCode(server) == ThrowIfNonZero
+            && e.Message.Contains(SqlTranslator.JoinRowsMarker, StringComparison.Ordinal)) || JoinRowsExceeded(e.InnerException));
+
+    private const int ThrowIfNonZero = 395;
 
     private Task<AggregateResult> ReadAggregateAsync(
         string sql, ClickHouseParameterCollection parameters, EventAggregation aggregation, CancellationToken cancellationToken)

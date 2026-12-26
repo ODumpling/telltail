@@ -79,7 +79,7 @@ public sealed partial class DuckDbEventStore
     }
 
     // An aggregate query's rows, in column order, at most limit (more mark the result truncated). A joined query past
-    // its cap stops the query with the translator's marker.
+    // its cap stops the query with error()'s message, the translator's marker (not another error quoting the statement: Opus r1).
     private static async Task<AggregateResult> ReadAggregateAsync(
         DuckDBCommand command, IReadOnlyList<ResultColumn> columns, int limit, CancellationToken cancellationToken)
     {
@@ -87,7 +87,7 @@ public sealed partial class DuckDbEventStore
         {
             return await ReadAggregateRowsAsync(command, columns, limit, cancellationToken);
         }
-        catch (DuckDBException e) when (e.Message.Contains(SqlTranslator.JoinRowsMarker, StringComparison.Ordinal))
+        catch (DuckDBException e) when (e.Message.StartsWith("Invalid Input Error: " + SqlTranslator.JoinRowsMarker, StringComparison.Ordinal))
         {
             throw new QueryTooLargeException(SqlTranslator.JoinRowsMessage);
         }

@@ -192,6 +192,8 @@ public static partial class SqlTranslator
             }
 
             where.AddRange(pipeline.EventConditions.Select(c => Condition(c).ToString()));
+            // Counted without a limit of its own (a limit is at most TqlParser.MaxLimit, under the cap: the test guards a
+            // larger one).
             var capped = query.Limit is not { } limit || limit > TqlParser.MaxJoinRows;
             var count = capped ? TqlParser.MaxJoinRows + 1 : query.Limit!.Value;
             var outputs = join.Keys.Select((key, i) => $"{JoinKeyValue(key.Inner)} AS {name}_k{i}")

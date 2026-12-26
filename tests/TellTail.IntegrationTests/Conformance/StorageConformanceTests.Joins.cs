@@ -91,6 +91,37 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(["10:00|3|10:00|3", "11:00|2|11:00|2", "12:00|5|12:00|5"], Rows(hours));
     }
 
+    /// <summary>
+    /// A joined query's own sort and limit (its first rows, not counted); a join in a part a later stats reads, before a
+    /// limit; lookups of a joined field, and a join on a looked-up one (Opus r1).
+    /// </summary>
+    [Fact]
+    public async Task Joins_combine_with_limits_later_stats_and_lookups()
+    {
+        var data = await Backend.DatasetAsync("pipelines", PipelineData);
+        foreach (var (name, csv) in new[] { ("join-teams", "service,team\napi,core\nweb,front\ndb,core\n"), ("join-sizes", "size,label\n3,three\n4,four\n") })
+        {
+            var put = await data.Client.PutAsync($"/api/lookup-tables/{name}", new StringContent(csv, System.Text.Encoding.UTF8, "text/csv"), Ct);
+            put.EnsureSuccessStatusCode();
+        }
+
+        // Events per service: db 4, api 3, web 2, none 1; errors one each.
+        var top = await PipelineAsync(
+            "| join (| stats count(*) as c by @Service | sort c desc | limit 2) on @Service | stats count(*) as n by @Service, c | sort n desc");
+        var later = await PipelineAsync(
+            "| stats count(*) as n by @Service | join (@Level = 'Error' | stats count(*) as e by @Service) on @Service | sort n desc | limit 2 | stats sum(e) as errors");
+        var sized = await PipelineAsync("| join (| stats count(*) as c by @Service) on @Service | lookup `join-sizes` on size = c | stats count(*) as n by label");
+        var teams = await PipelineAsync(
+            "| lookup `join-teams` on service = @Service | join (| eval t = if @Service = 'web' then 'front' else 'core' | stats count(*) as c by t) on t = team "
+            + "| stats count(*) as n by team, c | sort n desc");
+
+        Assert.Equal(["db|4|4", "api|3|3", "web|null|2", "null|null|1"], Rows(top));
+        Assert.Equal(["2"], Rows(later));
+        // In any order: two labels of 3 rows.
+        Assert.Equal(["four|4", "null|3", "three|3"], Rows(sized).Order(StringComparer.Ordinal));
+        Assert.Equal(["core|8|7", "front|2|2", "null|null|1"], Rows(teams));
+    }
+
     /// <summary>The joined query reads what the query joining it reads: its range, and the selected signals.</summary>
     [Fact]
     public async Task A_joined_query_reads_the_same_range_and_signals()
