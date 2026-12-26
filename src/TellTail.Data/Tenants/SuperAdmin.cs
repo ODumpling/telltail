@@ -55,6 +55,13 @@ public sealed class SuperAdmin
     /// <summary>Since when they sign in with two factors; null without.</summary>
     public DateTimeOffset? TwoFactorEnabledAt { get; set; }
 
+    /// <summary>
+    /// Must set two-factor sign-in up again before anything else, though it may not be required of everyone: they had it,
+    /// and it was left behind (a registry moved to PostgreSQL leaves the key ring that encrypted their key). Ends when they
+    /// set it up, or it is reset.
+    /// </summary>
+    public bool MustSetUpTwoFactor { get; set; }
+
     /// <summary>Signs in with a code from an authenticator app after the password.</summary>
     public bool TwoFactor => TwoFactorSecret is not null;
 

@@ -82,7 +82,7 @@ internal static class ConsoleSignIn
                 detail: LockoutDetail);
         }
 
-        var setupRequired = options.Console.RequireTwoFactor;
+        var setupRequired = options.Console.RequireTwoFactor || admin!.MustSetUpTwoFactor;
         await StartSessionAsync(http, admin!, secret, setupRequired ? "Password; must set up two-factor sign-in" : null, auth.Value, audit, cancellationToken);
         return TypedResults.Ok(new SuperAdminName(admin!.UserName, External: false, TwoFactor: false, TwoFactorSetupRequired: setupRequired));
     }

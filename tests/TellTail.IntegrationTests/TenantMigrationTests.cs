@@ -112,7 +112,15 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
 
         // The super-admin came along.
         await using var server = TellTailFactory.WithDataPath(_data, after);
-        Assert.False(Assert.Single(await server.Services.GetRequiredService<TenantRegistry>().ListSuperAdminsAsync(Ct)).TwoFactor);
+        // Without their two-factor sign-in, but the password alone doesn't open the console: it sets it up, until reset.
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        var moved = Assert.Single(await registry.ListSuperAdminsAsync(Ct));
+        Assert.False(moved.TwoFactor);
+        Assert.True(moved.MustSetUpTwoFactor);
+        var setUp = await server.SuperAdminAsync();
+        Assert.True((await setUp.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct)).GetProperty("console").GetProperty("user").GetProperty("twoFactorSetupRequired").GetBoolean());
+        Assert.Equal(HttpStatusCode.Forbidden, (await setUp.GetAsync("/api/tenants", Ct)).StatusCode);
+        Assert.True((await registry.RemoveTwoFactorAsync(moved.Id, Ct)).Had);
         var root = await server.SuperAdminAsync();
 
         // The console says what to run.

@@ -58,7 +58,7 @@ public static class MetadataMigrator
     /// console's single sign-on keys (<see cref="ConsoleProtectionKey"/>: maybe bound to this machine, and made again as the
     /// server starts, in turn on every node; they only protect cookies of a sign-in under way). Without those keys, two-factor
     /// sign-in (each super-admin's key, encrypted with them, and recovery codes) can't come along either: super-admins set it
-    /// up again. Refuses (<see cref="TargetNotEmptyException"/>) a target that lists tenants unless <paramref name="overwrite"/>.
+    /// up again, before anything else. Refuses (<see cref="TargetNotEmptyException"/>) a target that lists tenants unless <paramref name="overwrite"/>.
     /// </summary>
     public static Task<IReadOnlyList<TableCopy>> CopyRegistryToPostgresAsync(
         SqliteTenantRegistryDbContext source, PostgresTenantRegistryDbContext target, bool overwrite, CancellationToken cancellationToken = default) =>
@@ -69,9 +69,13 @@ public static class MetadataMigrator
             _ => true,
         }, cancellationToken);
 
-    /// <summary>Copies a super-admin without their two-factor sign-in (a row read for the copy alone).</summary>
+    /// <summary>
+    /// Copies a super-admin without their two-factor sign-in (a row read for the copy alone), but one who had it must set
+    /// it up again before anything else: their password alone doesn't get them in where it didn't.
+    /// </summary>
     private static bool WithoutTwoFactor(SuperAdmin admin)
     {
+        admin.MustSetUpTwoFactor |= admin.TwoFactor;
         admin.TwoFactorSecret = null;
         admin.TwoFactorLastStep = 0;
         admin.TwoFactorEnabledAt = null;

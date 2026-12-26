@@ -134,6 +134,9 @@ namespace TellTail.Data.Migrations.PostgresTenants
                     b.Property<DateTimeOffset?>("LockedUntil")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<bool>("MustSetUpTwoFactor")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("NormalizedName")
                         .IsRequired()
                         .HasMaxLength(100)

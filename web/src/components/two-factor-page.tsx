@@ -100,7 +100,9 @@ export function TwoFactorPage() {
 
       {user.twoFactorSetupRequired && panel?.kind !== 'codes' && (
         <p role="note" className="max-w-prose rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
-          Two-factor sign-in is required here. Set it up to go on to the console.
+          {console.requireTwoFactor
+            ? 'Two-factor sign-in is required here. Set it up to go on to the console.'
+            : 'Your two-factor sign-in was reset when the console’s registry moved. Set it up again to go on to the console.'}
         </p>
       )}
       {notice && (

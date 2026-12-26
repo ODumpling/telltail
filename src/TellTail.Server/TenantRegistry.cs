@@ -543,7 +543,8 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
         // The row is held from here: a new password at once ends the session first, or waits and ends the new one.
         if (await db.SuperAdmins.Where(a => a.Id == id && a.ExternalSubject == null && a.TwoFactorSecret == replacing).ExecuteUpdateAsync(
-                s => s.SetProperty(a => a.TwoFactorSecret, secret).SetProperty(a => a.TwoFactorLastStep, step).SetProperty(a => a.TwoFactorEnabledAt, now),
+                s => s.SetProperty(a => a.TwoFactorSecret, secret).SetProperty(a => a.TwoFactorLastStep, step).SetProperty(a => a.TwoFactorEnabledAt, now)
+                    .SetProperty(a => a.MustSetUpTwoFactor, false),
                 cancellationToken) != 1
             || (settingUp is { } session && !await db.Tokens.AnyAsync(
                 t => t.Id == session && t.SuperAdminId == id && t.Kind == SuperAdminTokenKind.Session && t.ExpiresAt > now, cancellationToken)))
@@ -599,8 +600,10 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
     private static async Task<bool> RemoveTwoFactorAsync(TenantRegistryDbContext db, int id, string? current, CancellationToken cancellationToken)
     {
-        if (await db.SuperAdmins.Where(a => a.Id == id && a.TwoFactorSecret != null && (current == null || a.TwoFactorSecret == current)).ExecuteUpdateAsync(
-            s => s.SetProperty(a => a.TwoFactorSecret, (string?)null).SetProperty(a => a.TwoFactorLastStep, 0).SetProperty(a => a.TwoFactorEnabledAt, (DateTimeOffset?)null),
+        // One who must set it up again (MustSetUpTwoFactor) has it too, as far as a reset goes: no longer.
+        if (await db.SuperAdmins.Where(a => a.Id == id && (a.TwoFactorSecret != null || (current == null && a.MustSetUpTwoFactor)) && (current == null || a.TwoFactorSecret == current)).ExecuteUpdateAsync(
+            s => s.SetProperty(a => a.TwoFactorSecret, (string?)null).SetProperty(a => a.TwoFactorLastStep, 0).SetProperty(a => a.TwoFactorEnabledAt, (DateTimeOffset?)null)
+                .SetProperty(a => a.MustSetUpTwoFactor, false),
             cancellationToken) != 1)
         {
             return false;

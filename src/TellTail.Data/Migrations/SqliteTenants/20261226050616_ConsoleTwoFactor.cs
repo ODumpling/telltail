@@ -1,10 +1,8 @@
-﻿using System;
-using Microsoft.EntityFrameworkCore.Migrations;
-using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
+﻿using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
 
-namespace TellTail.Data.Migrations.PostgresTenants
+namespace TellTail.Data.Migrations.SqliteTenants
 {
     /// <inheritdoc />
     public partial class ConsoleTwoFactor : Migration
@@ -12,38 +10,41 @@ namespace TellTail.Data.Migrations.PostgresTenants
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.AddColumn<DateTimeOffset>(
-                name: "TwoFactorEnabledAt",
-                schema: "telltail_tenants",
+            migrationBuilder.AddColumn<bool>(
+                name: "MustSetUpTwoFactor",
                 table: "SuperAdmins",
-                type: "timestamp with time zone",
+                type: "INTEGER",
+                nullable: false,
+                defaultValue: false);
+
+            migrationBuilder.AddColumn<long>(
+                name: "TwoFactorEnabledAt",
+                table: "SuperAdmins",
+                type: "INTEGER",
                 nullable: true);
 
             migrationBuilder.AddColumn<long>(
                 name: "TwoFactorLastStep",
-                schema: "telltail_tenants",
                 table: "SuperAdmins",
-                type: "bigint",
+                type: "INTEGER",
                 nullable: false,
                 defaultValue: 0L);
 
             migrationBuilder.AddColumn<string>(
                 name: "TwoFactorSecret",
-                schema: "telltail_tenants",
                 table: "SuperAdmins",
-                type: "character varying(1024)",
+                type: "TEXT",
                 maxLength: 1024,
                 nullable: true);
 
             migrationBuilder.CreateTable(
                 name: "RecoveryCodes",
-                schema: "telltail_tenants",
                 columns: table => new
                 {
-                    Id = table.Column<int>(type: "integer", nullable: false)
-                        .Annotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn),
-                    SuperAdminId = table.Column<int>(type: "integer", nullable: false),
-                    CodeHash = table.Column<string>(type: "character varying(64)", maxLength: 64, nullable: false)
+                    Id = table.Column<int>(type: "INTEGER", nullable: false)
+                        .Annotation("Sqlite:Autoincrement", true),
+                    SuperAdminId = table.Column<int>(type: "INTEGER", nullable: false),
+                    CodeHash = table.Column<string>(type: "TEXT", maxLength: 64, nullable: false)
                 },
                 constraints: table =>
                 {
@@ -51,7 +52,6 @@ namespace TellTail.Data.Migrations.PostgresTenants
                     table.ForeignKey(
                         name: "FK_RecoveryCodes_SuperAdmins_SuperAdminId",
                         column: x => x.SuperAdminId,
-                        principalSchema: "telltail_tenants",
                         principalTable: "SuperAdmins",
                         principalColumn: "Id",
                         onDelete: ReferentialAction.Cascade);
@@ -59,7 +59,6 @@ namespace TellTail.Data.Migrations.PostgresTenants
 
             migrationBuilder.CreateIndex(
                 name: "IX_RecoveryCodes_SuperAdminId_CodeHash",
-                schema: "telltail_tenants",
                 table: "RecoveryCodes",
                 columns: new[] { "SuperAdminId", "CodeHash" },
                 unique: true);
@@ -69,22 +68,22 @@ namespace TellTail.Data.Migrations.PostgresTenants
         protected override void Down(MigrationBuilder migrationBuilder)
         {
             migrationBuilder.DropTable(
-                name: "RecoveryCodes",
-                schema: "telltail_tenants");
+                name: "RecoveryCodes");
+
+            migrationBuilder.DropColumn(
+                name: "MustSetUpTwoFactor",
+                table: "SuperAdmins");
 
             migrationBuilder.DropColumn(
                 name: "TwoFactorEnabledAt",
-                schema: "telltail_tenants",
                 table: "SuperAdmins");
 
             migrationBuilder.DropColumn(
                 name: "TwoFactorLastStep",
-                schema: "telltail_tenants",
                 table: "SuperAdmins");
 
             migrationBuilder.DropColumn(
                 name: "TwoFactorSecret",
-                schema: "telltail_tenants",
                 table: "SuperAdmins");
         }
     }
