@@ -630,14 +630,16 @@ public sealed class WindowsSignInTests : IAsyncDisposable
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fifth);
         }
 
+        // Saved again straight away: a lookup and a wait of its own, never the given-up one's timeout.
+        var again = admin.PostAsJsonAsync("/api/access-policies", new { name = "Fifth", groups = new[] { names[4] } }, Ct);
         await Task.Delay(300, Ct);
+        Assert.False(again.IsCompleted);
         gate.Set();
         Assert.Equal(HttpStatusCode.Created, (await held).StatusCode);
-        await Task.Delay(500, Ct);
-        Assert.Equal(4, _groupLookup.Calls);
+        Assert.Equal(HttpStatusCode.Created, (await again).StatusCode);
 
-        var saved = await admin.PostAsJsonAsync("/api/access-policies", new { name = "Fifth", groups = new[] { names[4] } }, Ct);
-        Assert.Equal(HttpStatusCode.Created, saved.StatusCode);
+        // The cut-off save's lookup never ran: one call for the fifth name, the one saved again.
+        await Task.Delay(500, Ct);
         Assert.Equal(5, _groupLookup.Calls);
     }
 

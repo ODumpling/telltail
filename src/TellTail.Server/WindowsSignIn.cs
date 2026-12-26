@@ -362,7 +362,10 @@ internal sealed class WindowsGroupSids(
         PolicyLookup running;
         lock (_lock)
         {
-            if (!_policyLookups.TryGetValue(name, out running!))
+            // One given up (its saves left, or its wait for a slot ran out) but not yet forgotten, its catch still waiting
+            // for a thread: gone all the same, so this save gets a lookup and a wait of its own rather than its timeout.
+            if (!_policyLookups.TryGetValue(name, out running!)
+                || (running.GiveUp.IsCancellationRequested && !running.Started.Task.IsCompleted))
             {
                 running = new PolicyLookup(new CancellationTokenSource(SlotWait(timeout), time));
                 _policyLookups[name] = running;
@@ -439,8 +442,10 @@ internal sealed class WindowsGroupSids(
         }
         catch (OperationCanceledException)
         {
-            // Under the lock, as Leave cancels under it: never cancelled once disposed. Its waiters see the timeout through
-            // Started; Found is read only once that succeeded.
+            // Runs on the thread pool after the cancel, not inside Leave's lock (a save meanwhile replaces this lookup, and
+            // Forget then leaves that one be). Disposed under the lock, as Leave cancels only under it and while Started is
+            // pending: never cancelled once disposed. Its waiters see the timeout through Started; Found is read only once
+            // that succeeded.
             lock (_lock)
             {
                 Forget(name, state);
