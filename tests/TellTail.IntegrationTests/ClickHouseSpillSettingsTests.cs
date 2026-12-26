@@ -650,6 +650,57 @@ public sealed class ClickHouseSpillSettingsTests
     }
 
     [Fact]
+    public async Task A_search_cancelled_after_one_probe_is_rejected_leaves_the_other_probe_to_the_next_search()
+    {
+        // Both set groups left out after rejections, then probed together once the retry time has passed (council r1):
+        // the server rejects the cap, and the search is cancelled before it runs again. The spill settings' probe never
+        // got an answer, so the next search tries them, rather than leaving them out for another retry time.
+        const string capRejected = "Setting max_bytes_in_set should not be changed. (SETTING_CONSTRAINT_VIOLATION)";
+        const string spillRejected = "Setting max_bytes_before_external_set is neither a builtin setting nor started with the prefix 'SQL_' registered for user-defined settings. (UNKNOWN_SETTING)";
+        var (rejectCap, rejectSpill) = (true, true);
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (_, settings) =>
+            rejectCap && settings.ContainsKey(ClickHouseEventStore.CandidateSetSetting) ? (null, (452, capRejected))
+            : rejectSpill && settings.ContainsKey(ClickHouseEventStore.ExternalSetSetting) ? (null, (115, spillRejected))
+            : null;
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+        await Reads["trace search"](store);
+        Assert.Equal(["268435456", "268435456", null], Sent(server, ClickHouseEventStore.ExternalSetSetting));
+
+        rejectSpill = false;
+        time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var cancelling = false;
+        // The cap's rejection is answered, and the search is cancelled as it marks it rejected (a timestamp read).
+        server.Answer = (_, settings) =>
+        {
+            if (settings.ContainsKey(ClickHouseEventStore.CandidateSetSetting))
+            {
+                cancelling = true;
+                return (null, (452, capRejected));
+            }
+
+            return null;
+        };
+        time.OnTimestamp = () =>
+        {
+            if (cancelling)
+            {
+                cancel.Cancel();
+            }
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.ListTracesAsync(new TraceSearch(), cancel.Token));
+        Assert.Equal(["268435456"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: 3));
+        (cancelling, time.OnTimestamp) = (false, null);
+
+        // The next search sends the spill settings (the server takes them now); the cap stays out, rejected just now.
+        await Reads["trace search"](store);
+        Assert.Equal(["268435456"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: 4));
+        Assert.Equal([null], Sent(server, ClickHouseEventStore.CandidateSetSetting, skip: 4));
+    }
+
+    [Fact]
     public async Task A_server_that_rejects_the_candidate_cap_still_spills_the_candidates()
     {
         // A profile may forbid max_bytes_in_set and take the spill settings (26.10 on): the search runs again without
@@ -1374,7 +1425,14 @@ public sealed class ClickHouseSpillSettingsTests
 
         public void SetWallClockBack(TimeSpan by) => _now -= by;
 
-        public override long GetTimestamp() => _ticks;
+        /// <summary>Called on each read of the monotonic timestamp, before it is returned (for a test to act at that moment).</summary>
+        public Action? OnTimestamp { get; set; }
+
+        public override long GetTimestamp()
+        {
+            OnTimestamp?.Invoke();
+            return _ticks;
+        }
 
         public override DateTimeOffset GetUtcNow() => _now;
     }

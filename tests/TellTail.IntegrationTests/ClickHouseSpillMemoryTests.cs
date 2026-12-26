@@ -271,6 +271,16 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
                 Assert.Equal(ClickHouseEventStore.TooManyTraces, refused.Message);
             }
         }
+
+        // A spilled set is merged back holding about 1 MiB of each part it wrote, which the cap counts (council r1): at the
+        // 1 MiB minimum, spilling at 512 KiB, these 120,000 traces are still refused, the same 400 (26.11 took 50,000 and
+        // refused 80,000 so, against 8,000 and 9,000 in memory).
+        if (SpillsCandidateSets)
+        {
+            store.TraceSpillBytes = 1L << 20;
+            var refused = await Assert.ThrowsAsync<QueryTooLargeException>(() => store.ListTracesAsync(search, Ct));
+            Assert.Equal(ClickHouseEventStore.TooManyTraces, refused.Message);
+        }
     }
 
     [Fact]

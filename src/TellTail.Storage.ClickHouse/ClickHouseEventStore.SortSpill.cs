@@ -131,7 +131,9 @@ public sealed partial class ClickHouseEventStore
     /// blocks (<see cref="ExternalSetCacheSetting"/>) a spilled set keeps in memory: at the default 512 MiB, those two at
     /// ClickHouse's own 128 MiB. A spilled set is slower to look up: over a day of 10 million spans (a million candidate
     /// traces of ten, of 20 million spans read) on 26.11, 0.8 to 1 s against 0.3 to 0.45 s in memory, at 220 to 275 MiB
-    /// against 385 to 410. ClickHouse 25.8 and 26.9 don't know the settings (UNKNOWN_SETTING, naming the first), and a
+    /// against 385 to 410. A spilled set is merged back from its parts holding about 1 MiB of each, which the cap does
+    /// count: past some 500 parts at the default it is refused all the same (at an 8 MiB cap, 700,000 trace ids were,
+    /// where 500,000 passed; 60,000 in memory). ClickHouse 25.8 and 26.9 don't know the settings (UNKNOWN_SETTING, naming the first), and a
     /// settings profile may forbid them: such a server gets the query again without all three, as for the spill settings,
     /// and the cap refuses a search whose set passes it.
     /// </summary>
@@ -643,8 +645,17 @@ public sealed partial class ClickHouseEventStore
             optional[rejected].Setting.Rejected(Time);
             optional.RemoveAt(rejected);
 
-            // Not run again once cancelled (nor a kill sent for a query that never started).
-            cancellationToken.ThrowIfCancellationRequested();
+            // Not run again once cancelled (nor a kill sent for a query that never started). The others' probes got no
+            // answer, so the next query tries them, as after any other failure (council r1, #414).
+            if (cancellationToken.IsCancellationRequested)
+            {
+                foreach (var (setting, _, seen) in optional)
+                {
+                    setting.Unsettled(seen, Time);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+            }
         }
     }
 
