@@ -231,7 +231,7 @@ public sealed class ClickHouseSmallServerTests
                     {
                         seeded = await SeedAsync(server, Data[data].Sql, Data[data].BlockRows);
                     }
-                    catch (Exception e) when (e is ClickHouseServerException or HttpRequestException)
+                    catch (Exception e) when (!Ct.IsCancellationRequested && e is ClickHouseServerException or HttpRequestException or OperationCanceledException or TimeoutException or IOException)
                     {
                         Report($"| {version} | {size / GiB} GiB | | seeding {data} failed: {e.Message.Split('\n')[0]} |");
                         unmeasured.Add($"{version}, {size / GiB} GiB, {data}");
@@ -251,6 +251,15 @@ public sealed class ClickHouseSmallServerTests
 
                     foreach (var shape in Shapes.Where(s => s.Data == data))
                     {
+                        if (!await server.AliveAsync())
+                        {
+                            // Stopped since (council r4): its cells aren't measured, rather than filled with runs
+                            // that weren't.
+                            Report($"| {version} | {size / GiB} GiB | | {shape.Name}: the server stopped (killed or crashed) |");
+                            unmeasured.Add($"{version}, {size / GiB} GiB, {shape.Name}");
+                            continue;
+                        }
+
                         var (store, connectionString) = seeded;
                         // No batches and each threshold a divisor sends (a divisor whose threshold another sends shares
                         // its runs), taking turns run by run, each round starting one setting further on (council r1,
@@ -282,7 +291,7 @@ public sealed class ClickHouseSmallServerTests
 
                         var reference = expected.GetValueOrDefault(shape.Name);
                         var cells = new List<string> { Cell(settings[0].Results, limit, reference) };
-                        if (!Passes(settings[0].Results, limit, reference))
+                        if (Judge(settings[0].Results, limit, reference) is Verdict.Fail)
                         {
                             // Reported (council r3): the cells a divisor turns off are these runs.
                             withoutBatchesFailed.Add($"{version}, {size / GiB} GiB, {shape.Name}");
@@ -300,15 +309,16 @@ public sealed class ClickHouseSmallServerTests
                             var results = settings.Single(s => s.Threshold == threshold).Results;
                             Assert.All(results.Where(r => r.Spill is not null), r => Assert.Equal(threshold, r.Spill!.Value.AggregationKeyBytes));
                             cells.Add(Cell(results, limit, reference, threshold));
-                            if (reference is null && Measured(results) is [_, ..] measured && measured.All(r => r.Failure is null && r.Spill!.Value.MemoryBytes <= limit * PeakShare))
+                            switch (Judge(results, limit, reference))
                             {
-                                // Every run finished, but none without batches did, here or at another size: nothing to hold
-                                // the results to. A run that failed fails the cell all the same.
-                                inconclusive.Add($"{version}, {size / GiB} GiB, {shape.Name}, ÷{divisor}");
-                            }
-                            else if (!Passes(results, limit, reference))
-                            {
-                                failed.Add($"{version}, {size / GiB} GiB, {shape.Name}, ÷{divisor}");
+                                case Verdict.Fail:
+                                    failed.Add($"{version}, {size / GiB} GiB, {shape.Name}, ÷{divisor}");
+                                    break;
+                                case Verdict.NotMeasured:
+                                    // Runs the harness couldn't measure, or none without batches finished, here or at
+                                    // another size, to hold them to: neither a pass nor a fail.
+                                    inconclusive.Add($"{version}, {size / GiB} GiB, {shape.Name}, ÷{divisor}");
+                                    break;
                             }
                         }
 
@@ -334,7 +344,7 @@ public sealed class ClickHouseSmallServerTests
         }
 
         File.AppendAllText(report, $"{Environment.NewLine}Cells that failed: {(failed.Count == 0 ? "none" : string.Join("; ", failed))}{Environment.NewLine}");
-        File.AppendAllText(report, $"{Environment.NewLine}Cells without a result to compare: {(inconclusive.Count == 0 ? "none" : string.Join("; ", inconclusive))}{Environment.NewLine}");
+        File.AppendAllText(report, $"{Environment.NewLine}Cells not measured in full, or without a result without batches to compare: {(inconclusive.Count == 0 ? "none" : string.Join("; ", inconclusive))}{Environment.NewLine}");
         File.AppendAllText(report, $"{Environment.NewLine}Not measured (the server stopped, a seeding failed, or no limit read): {(unmeasured.Count == 0 ? "none" : string.Join("; ", unmeasured))}{Environment.NewLine}");
         File.AppendAllText(report, $"{Environment.NewLine}Failed without batches (what the cells a divisor turns off run): {(withoutBatchesFailed.Count == 0 ? "none" : string.Join("; ", withoutBatchesFailed))}{Environment.NewLine}");
         ClickHouseQueryLog.Note("ClickHouse small servers (#357), cells that failed", failed.Count == 0 ? "none" : string.Join("; ", failed));
@@ -352,7 +362,7 @@ public sealed class ClickHouseSmallServerTests
         {
             (store.ServerRoomDivisor, other.ServerRoomDivisor) = (divisor, divisor);
             using var client = new ClickHouseClient(ClickHouseConnections.Settings(connectionString));
-            await SettleAsync(client);
+            _ = await SettleAsync(client);
             var since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
             var outcomes = await Task.WhenAll(Outcome(store), Outcome(other));
             var spills = await ClickHouseQueryLog.SpillsAsync(client, since, SpillBytes, expected: outcomes.Count(o => o is null), Ct, dispose: false);
@@ -392,7 +402,11 @@ public sealed class ClickHouseSmallServerTests
         long since;
         try
         {
-            await SettleAsync(client);
+            if (!await SettleAsync(client))
+            {
+                return new(null, null, null, "settling: the server's memory still moving after 20 s");
+            }
+
             since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
         }
         catch (Exception e) when (!Ct.IsCancellationRequested)
@@ -427,8 +441,9 @@ public sealed class ClickHouseSmallServerTests
     // Each run starts from a server at rest: jemalloc keeps the pages a query freed, and ClickHouse sets its total memory
     // to the process's resident memory every second, so back to back, a run would pay for the one before it (in the first
     // pass, without this, the run without batches failed at 2 GiB for 3 of 5 shapes, "(total) memory limit exceeded").
-    // Purged (where the release can), then up to 10 s for the total to stop falling.
-    private static async Task SettleAsync(ClickHouseClient client)
+    // Purged (where the release can), then until the total holds within 8 MiB either way over two seconds running, for
+    // up to 20 s (council r4); false if it didn't, and the run then isn't measured.
+    private static async Task<bool> SettleAsync(ClickHouseClient client)
     {
         try
         {
@@ -439,18 +454,22 @@ public sealed class ClickHouseSmallServerTests
             // A release or build without it: the wait alone.
         }
 
-        var last = long.MaxValue;
-        for (var i = 0; i < 10; i++)
+        long? last = null;
+        var steady = 0;
+        for (var i = 0; i < 20; i++)
         {
             await Task.Delay(1000, Ct);
             var tracked = Convert.ToInt64(await client.ExecuteScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'", null, null, Ct), CultureInfo.InvariantCulture);
-            if (tracked >= last - 8 * MiB)
+            steady = last is { } before && Math.Abs(tracked - before) <= 8 * MiB ? steady + 1 : 0;
+            if (steady == 2)
             {
-                return;
+                return true;
             }
 
             last = tracked;
         }
+
+        return false;
     }
 
     // An exception as the matrix shows it: ClickHouse's error code (241 for MEMORY_LIMIT_EXCEEDED: "241 total" where the
@@ -469,9 +488,26 @@ public sealed class ClickHouseSmallServerTests
         return e.GetType().Name;
     }
 
-    private static bool Passes(IReadOnlyList<Run> runs, long limit, string? expected) =>
-        expected is not null && Measured(runs) is [_, ..] measured
-        && measured.All(r => r.Failure is null && r.Result == expected && r.Spill!.Value.MemoryBytes <= limit * PeakShare);
+    private enum Verdict
+    {
+        Pass,
+        Fail,
+        NotMeasured,
+    }
+
+    // A cell's verdict (council r4): a measured run that failed (241 or another error), peaked past the bar or answered
+    // otherwise than without batches fails it, whatever the rest; it passes only with every run measured and a result
+    // without batches to hold them to; else it wasn't measured.
+    private static Verdict Judge(IReadOnlyList<Run> runs, long limit, string? expected)
+    {
+        var measured = Measured(runs);
+        if (measured.Any(r => r.Failure is not null || r.Spill!.Value.MemoryBytes > limit * PeakShare || (expected is not null && r.Result != expected)))
+        {
+            return Verdict.Fail;
+        }
+
+        return expected is not null && runs.Count > 0 && measured.Count == runs.Count ? Verdict.Pass : Verdict.NotMeasured;
+    }
 
     // A cell: how many runs finished, and their peaks (as a share of the server's limit) and durations; a pass needs a
     // result without batches to hold it to.
@@ -480,7 +516,13 @@ public sealed class ClickHouseSmallServerTests
         var finished = runs.Where(r => r.Spill is not null).Select(r => r.Spill!.Value).ToList();
         var text = new StringBuilder();
         var measured = Measured(runs);
-        text.Append(CultureInfo.InvariantCulture, $"{(Passes(runs, limit, expected) ? "**pass**" : "fail")} {measured.Count(r => r.Failure is null)}/{measured.Count}");
+        var verdict = Judge(runs, limit, expected) switch
+        {
+            Verdict.Pass => "**pass**",
+            Verdict.Fail => "fail",
+            _ => "not measured",
+        };
+        text.Append(CultureInfo.InvariantCulture, $"{verdict} {measured.Count(r => r.Failure is null)}/{measured.Count}");
         if (finished.Count > 0)
         {
             var (low, high) = (finished.Min(s => s.MemoryBytes), finished.Max(s => s.MemoryBytes));
@@ -542,7 +584,7 @@ public sealed class ClickHouseSmallServerTests
                 """,
                 null, new QueryOptions { CustomSettings = settings }, Ct);
             await client.ExecuteNonQueryAsync("OPTIMIZE TABLE spans FINAL", null, new QueryOptions { CustomSettings = new Dictionary<string, object> { ["max_threads"] = 1 } }, Ct);
-            await SettleAsync(client);
+            _ = await SettleAsync(client);
             return new(store, connectionString);
         }
         catch
@@ -626,14 +668,18 @@ public sealed class ClickHouseSmallServerTests
         }
 
         // Whether the server still answers: the kernel may kill it past its container's memory.
+        // Whether the server answers within 10 s: one that closed the connection or hangs has stopped (council r4).
         public async Task<bool> AliveAsync()
         {
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+            wait.CancelAfter(TimeSpan.FromSeconds(10));
             try
             {
-                await ScalarAsync("SELECT 1");
+                using var client = new ClickHouseClient(ClickHouseConnections.Settings(ConnectionString("default")));
+                await client.ExecuteScalarAsync("SELECT 1", null, null, wait.Token);
                 return true;
             }
-            catch (HttpRequestException)
+            catch (Exception e) when (!Ct.IsCancellationRequested && e is HttpRequestException or OperationCanceledException or TimeoutException or IOException)
             {
                 return false;
             }

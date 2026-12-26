@@ -945,6 +945,25 @@ public sealed class ClickHouseSpillSettingsTests
     }
 
     [Fact]
+    public async Task A_user_that_may_not_read_its_settings_still_reads_the_server_s_limit_where_it_is_below_the_cgroup_s()
+    {
+        // The server's limit is read on its own too (council r4 of #357): a lower one than nine tenths of the container's
+        // memory stands, rather than the cgroup's alone.
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.asynchronous_metrics", StringComparison.Ordinal)
+            ? (MetricRows("2147483648"), null)
+            : sql.Contains("system.server_settings", StringComparison.Ordinal)
+                ? (SettingRows((ClickHouseEventStore.ServerMemorySetting, "536870912")), null)
+                : (null, (497, "user: Not enough privileges. To execute this query, it's necessary to have the grant SELECT(name, value) ON system.settings. (ACCESS_DENIED)"));
+        using var store = server.Connect(new ManualTime());
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((0L, 536_870_912L, 2_147_483_648L), (store.QueryMemoryLimit, store.ServerMemoryLimit, store.CGroupMemory));
+        Assert.Contains("ACCESS_DENIED", store.ServerSpillingUnread, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_server_whose_settings_cant_be_decoded_gets_the_shapes_that_run_everywhere()
     {
         // A proxy that marks a plain body gzip (council r2): the driver's decompression fails, which is no reason not to

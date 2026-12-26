@@ -251,16 +251,25 @@ public sealed partial class ClickHouseEventStore
     /// round one setting further on:
     /// </para>
     /// <list type="table">
-    /// <listheader><term>25.8</term><description>No batches | ÷4 | ÷3 | ÷2</description></listheader>
-    /// <item><term>4 GiB, 4,500 keys of 128 KiB</term><description>878 MiB | 970 to 973 MiB | 1,853 to 1,857 MiB (÷3 and ÷2: until twice the limit), all passed</description></item>
-    /// <item><term>4 GiB, 3,500 keys of 128 KiB</term><description>1,146 MiB | 1,126 to 1,210 MiB at each, all passed</description></item>
-    /// <item><term>4 GiB, 10M spans</term><description>694 MiB in 8.8 s | 683 to 736 MiB in 3.3 to 4.8 s | 694 to 727 MiB in 3.0 to 3.5 s, all passed</description></item>
-    /// <item><term>4 GiB, operations ranking, 1M operations with 2 KiB names</term><description>704 MiB | 628 to 819 MiB | 625 to 651 MiB, all passed</description></item>
-    /// <item><term>4 GiB, service map, 10M spans</term><description>2,021 MiB in 40 s | 1,380 to 1,501 MiB in 21 to 25 s | 1,426 to 1,475 MiB, all passed</description></item>
-    /// <item><term>2 GiB, 4,500 keys of 128 KiB</term><description>1 run of 10 failed (241, the server's total), 839 to 885 MiB | off | 2 of 10 failed, 852 to 899 MiB | 1 of 10 failed, 966 to 974 MiB</description></item>
-    /// <item><term>2 GiB, 3,500 keys of 128 KiB</term><description>1 of 10 failed, 905 to 1,210 MiB | off | 1 of 10 failed, 999 to 1,210 MiB | 7 of 10 failed, 1,126 to 1,210 MiB</description></item>
-    /// <item><term>2 GiB, 10M spans</term><description>694 to 864 MiB in 6.4 to 16.8 s | off | 690 to 844 MiB in 3.0 to 4.2 s | 694 to 730 MiB in 3.1 to 3.8 s, all passed</description></item>
-    /// <item><term>2 GiB, operations ranking and service map</term><description>failed (241) without batches (19 runs of 20) and with them (every run)</description></item>
+    /// <listheader><term>Release, server, shape</term><description>No batches | ÷4 | ÷3 | ÷2</description></listheader>
+    /// <item><term>25.8, 4 GiB, 4,500 keys of 128 KiB</term><description>878 MiB | 970 to 973 MiB | 1,853 to 1,857 MiB (÷3 and ÷2: until twice the limit), all passed</description></item>
+    /// <item><term>25.8, 4 GiB, 3,500 keys of 128 KiB</term><description>1,146 MiB | 1,126 to 1,210 MiB at each, all passed</description></item>
+    /// <item><term>25.8, 4 GiB, 10M spans</term><description>694 MiB in 8.8 s | 683 to 736 MiB in 3.3 to 4.8 s | 694 to 727 MiB in 3.0 to 3.5 s, all passed</description></item>
+    /// <item><term>25.8, 4 GiB, operations ranking, 1M operations with 2 KiB names</term><description>704 MiB | 628 to 819 MiB | 625 to 651 MiB, all passed</description></item>
+    /// <item><term>25.8, 4 GiB, service map, 10M spans</term><description>2,021 MiB in 40 s | 1,380 to 1,501 MiB in 21 to 25 s | 1,426 to 1,475 MiB, all passed</description></item>
+    /// <item><term>25.8, 2 GiB, 4,500 keys of 128 KiB</term><description>1 run of 10 failed (241, the server's total), 839 to 885 MiB | off | 2 of 10 failed, 852 to 899 MiB | 1 of 10 failed, 966 to 974 MiB</description></item>
+    /// <item><term>25.8, 2 GiB, 3,500 keys of 128 KiB</term><description>1 of 10 failed, 905 to 1,210 MiB | off | 1 of 10 failed, 999 to 1,210 MiB | 7 of 10 failed, 1,126 to 1,210 MiB</description></item>
+    /// <item><term>25.8, 2 GiB, 10M spans</term><description>694 to 864 MiB in 6.4 to 16.8 s | off | 690 to 844 MiB in 3.0 to 4.2 s | 694 to 730 MiB in 3.1 to 3.8 s, all passed</description></item>
+    /// <item><term>25.8, 2 GiB, operations ranking and service map</term><description>failed (241) without batches (19 runs of 20) and with them (every run)</description></item>
+    /// <item><term>25.8, 1 GiB, every shape</term><description>not measured: the seeding inserts failed (241, at 920 MiB resident) | off | off | off</description></item>
+    /// <item><term>24.8, 4 GiB, 4,500 keys of 128 KiB</term><description>1,434 MiB | 1,497 to 1,588 MiB | 1,501 to 1,588 MiB, all passed</description></item>
+    /// <item><term>24.8, 4 GiB, 3,500 keys of 128 KiB</term><description>1,207 MiB | 1,123 to 1,207 MiB at each, all passed</description></item>
+    /// <item><term>24.8, 4 GiB, 10M spans</term><description>2,203 MiB in 7.0 s | 2,246 to 2,354 MiB in 3.2 to 3.4 s | 2,241 to 2,355 MiB, all passed</description></item>
+    /// <item><term>24.8, 4 GiB, service map, 10M spans</term><description>failed (241) | failed (241), then the server stopped answering | not measured</description></item>
+    /// <item><term>24.8, 4 GiB, operations ranking</term><description>not measured (the server had stopped)</description></item>
+    /// <item><term>24.8, 2 GiB, 4,500 keys of 128 KiB</term><description>1,470 MiB, 80% of the limit, past the bar | off | 3 of 5 failed (241), then the server stopped answering | not measured</description></item>
+    /// <item><term>24.8, 2 GiB, the other shapes</term><description>not measured (the server had stopped) | off | not measured | not measured</description></item>
+    /// <item><term>24.8, 1 GiB, 4,500 keys of 128 KiB</term><description>failed (241) | off | off | off; the other shapes not measured (a seeding failed, or the server stopped)</description></item>
     /// </list>
     /// <para>
     /// So the divisor stays 4, the rule's fallback: no share passed every cell. At 2 GiB a server with 25.8 is at the edge
@@ -393,15 +402,13 @@ public sealed partial class ClickHouseEventStore
     /// Finds whether the server keeps LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrder"/>) and
     /// whether its aggregations measure their own size (<see cref="SpillAggregationsByKeys"/>), and the most memory a query
     /// may use (<see cref="QueryMemoryLimit"/>), from its settings (as this user's profile has them, under the operator's
-    /// <see cref="QuerySettings"/>, which may cap a read's memory or pick another profile), and the server's
-    /// memory limit (<see cref="ServerMemoryLimit"/>; unknown to a user that may not read it, or if it fails or doesn't
-    /// come within the deadline, the user's settings standing), then its cgroup's memory (<see cref="CGroupMemory"/>, a
-    /// third read, of <see cref="CGroupMemoryMetric"/>: nine tenths of it caps the server's limit; unknown, leaving the
-    /// limit as read, on the same terms, and where the deadline is already spent; read even where the user's settings
-    /// weren't). A server that won't show
-    /// its settings, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what can't be read gets the
-    /// shapes that give the same results everywhere, with no cap known but its cgroup's; a cancelled open is cancelled. Called when the
-    /// store opens; internal for tests.
+    /// <see cref="QuerySettings"/>, which may cap a read's memory or pick another profile); then, each on its own and
+    /// whatever those came to, the server's memory limit (<see cref="ServerMemoryLimit"/>) and its cgroup's memory
+    /// (<see cref="CGroupMemory"/>, of <see cref="CGroupMemoryMetric"/>: nine tenths of it caps the server's limit). Either
+    /// is unknown to a user that may not read it, or if it fails, doesn't come within the deadline or finds it spent. A
+    /// server that won't show its settings, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what
+    /// can't be read gets the shapes that give the same results everywhere, with no cap of the user's known; a cancelled
+    /// open is cancelled. Called when the store opens; internal for tests.
     /// </summary>
     internal async Task ReadServerSpillingAsync(CancellationToken cancellationToken)
     {
@@ -448,7 +455,26 @@ public sealed partial class ClickHouseEventStore
                     on.Add(name);
                 }
             }
+        }
+        catch (Exception e)
+        {
+            // Such as a server that requires a grant to read system tables, a stalled answer (a store opening during
+            // ingest, for a migration's dual writes, mustn't wait on it) or a body that can't be decoded: what runs
+            // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
+            cancellationToken.ThrowIfCancellationRequested();
+            on.Clear();
+            (memory, executionTime, threads) = (0, null, 0);
+            unread = deadline.IsCancellationRequested
+                ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
+                : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
+        }
 
+        // The server's limit and its cgroup's memory, each on its own (council r3, r4): whatever the user's settings came
+        // to, while the deadline lasts. A user that may not read one (select_from_system_db_requires_grant), or an
+        // answer that stalls past what is left of the deadline (behind a load balancer, another server) or can't be
+        // decoded, leaves it unknown; a cancelled open is cancelled (a body read it cut short fails as I/O).
+        if (!deadline.IsCancellationRequested)
+        {
             try
             {
                 var server = new ClickHouseParameterCollection();
@@ -463,27 +489,12 @@ public sealed partial class ClickHouseEventStore
 
                 serverMemory = read;
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception)
             {
-                // A user that may not read the server's own settings (select_from_system_db_requires_grant), or an answer
-                // that stalls past what is left of the deadline (behind a load balancer, another server): what the user's
-                // settings said stands, with the server's limit unknown.
+                cancellationToken.ThrowIfCancellationRequested();
             }
         }
-        catch (Exception e)
-        {
-            // Such as a server that requires a grant to read system tables, a stalled answer (a store opening during
-            // ingest, for a migration's dual writes, mustn't wait on it) or a body that can't be decoded: what runs
-            // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
-            cancellationToken.ThrowIfCancellationRequested();
-            on.Clear();
-            (memory, serverMemory, executionTime, threads) = (0, 0, null, 0);
-            unread = deadline.IsCancellationRequested
-                ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
-                : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
-        }
 
-        // The cgroup's memory, on its own (council r3): whatever the settings' reads came to, while the deadline lasts.
         if (!deadline.IsCancellationRequested)
         {
             try
@@ -503,9 +514,6 @@ public sealed partial class ClickHouseEventStore
             }
             catch (Exception)
             {
-                // As for the server's settings: a user that may not read the server's metrics, an answer that stalls, or
-                // one that can't be decoded. The server's limit stands as read; a cancelled open is cancelled (a body
-                // read it cut short fails as I/O).
                 cancellationToken.ThrowIfCancellationRequested();
             }
         }
