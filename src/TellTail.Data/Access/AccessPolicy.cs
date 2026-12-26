@@ -47,9 +47,49 @@ public sealed class AccessPolicy
 
     /// <summary>
     /// The single sign-on and directory groups whose users it applies to (#363), as <see cref="PolicyGroups.Matches"/>
-    /// compares them with the groups stored at each user's last sign-in (<see cref="Users.TellTailUser.Groups"/>).
+    /// compares them with the groups stored at each user's last sign-in (<see cref="Users.TellTailUser.Groups"/>). A
+    /// Windows group listed by <c>DOMAIN\Group</c> name is held as the SID it was looked up as when saved (#403), with
+    /// the name in <see cref="GroupNames"/>: what is matched is always what is stored here.
     /// </summary>
     public List<string> Groups { get; set; } = [];
+
+    /// <summary>
+    /// The <c>DOMAIN\Group</c> names that SIDs of <see cref="Groups"/> were looked up from when the policy was saved
+    /// (#403), by SID: shown in place of the SID, and kept at later saves without asking a domain controller again
+    /// unless asked to (<see cref="AccessPolicyInput.LookUpGroupsAgain"/>). An entry whose SID isn't in
+    /// <see cref="Groups"/> (a node from before #403 saved the policy since) is ignored, and dropped at the next save.
+    /// </summary>
+    public Dictionary<string, string> GroupNames { get; set; } = [];
+
+    /// <summary>
+    /// <see cref="Groups"/> as an Admin listed them: a SID looked up from a <c>DOMAIN\Group</c> name as that name
+    /// (<see cref="GroupNames"/>).
+    /// </summary>
+    public IReadOnlyList<string> ListedGroups() =>
+        [.. Groups.Select(g => GroupNames.TryGetValue(g, out var name) ? name : g)];
+
+    /// <summary>
+    /// What the groups stored at a user's last sign-in are matched against (<see cref="PolicyGroups.Matches"/>): <see cref="Groups"/>,
+    /// and the <c>DOMAIN\Group</c> name each SID was looked up from, as the very value (ordinal) a single sign-on sign-in
+    /// records when its identity provider sends domain-qualified group names. Policies only take away, so matching both
+    /// never lets anyone read more.
+    /// </summary>
+    public IEnumerable<string> MatchedGroups() => Groups.Concat(Groups.Where(GroupNames.ContainsKey).Select(g => GroupNames[g]));
+
+    /// <summary>The SID each <c>DOMAIN\Group</c> name of <see cref="ListedGroups"/> was looked up as, by that name.</summary>
+    public IReadOnlyDictionary<string, string> GroupSids()
+    {
+        var sids = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var sid in Groups)
+        {
+            if (GroupNames.TryGetValue(sid, out var name))
+            {
+                sids.TryAdd(name, sid);
+            }
+        }
+
+        return sids;
+    }
 
     /// <summary>The users it applies to, by id (also when their role isn't in <see cref="Roles"/>).</summary>
     public List<string> UserIds { get; set; } = [];

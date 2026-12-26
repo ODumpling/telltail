@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using TellTail.Data.Access;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
 
@@ -201,6 +202,7 @@ public static class WindowsAuthentication
 
         builder.Services.TryAddSingleton<IWindowsGroupLookup, WindowsGroupLookup>();
         builder.Services.AddSingleton<WindowsGroupSids>();
+        builder.Services.AddSingleton<IWindowsGroupNames, PolicyWindowsGroups>();
         builder.Services.AddScoped<WindowsSignIn>();
         builder.Services.AddHostedService<SettingsWarnings>();
 
@@ -287,9 +289,10 @@ public static class WindowsAuthentication
             throw new InvalidOperationException($"{section}:DisplayName can't be empty.");
         }
 
-        if (options.GroupLookupTimeout <= TimeSpan.Zero)
+        // At most a day: a timer waits no longer than about 49 days, and a policy lookup may wait 25 times as long for a slot.
+        if (options.GroupLookupTimeout <= TimeSpan.Zero || options.GroupLookupTimeout > TimeSpan.FromDays(1))
         {
-            throw new InvalidOperationException($"{section}:GroupLookupTimeout must be positive.");
+            throw new InvalidOperationException($"{section}:GroupLookupTimeout must be positive and at most 1.00:00:00 (a day).");
         }
 
         var realms = (options.Realms ?? []).Select(r => r?.Trim() ?? "").ToList();

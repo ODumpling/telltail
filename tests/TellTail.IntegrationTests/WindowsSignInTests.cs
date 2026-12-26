@@ -1,13 +1,17 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using TellTail.Data;
+using TellTail.Data.Access;
 using TellTail.Data.Users;
 using TellTail.Server;
 
@@ -421,6 +425,329 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         var (_, signedIn) = await SignInAsync(slow, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
         Assert.Equal("Admin", (await signedIn.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
         Assert.Equal(2, _groupLookup.Calls);
+    }
+
+    [Fact]
+    public async Task A_policy_lists_a_windows_group_by_name_holding_the_sid_looked_up_when_saved()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        _groupLookup.Sids[@"CORP\Contractors"] = EditorsGroup;
+
+        // Listed by name, by its SID again and by the same name in other case: held once, as the SID, shown as the name.
+        var created = await admin.PostAsJsonAsync(
+            "/api/access-policies",
+            new { name = "Contractors", filter = "Tenant = 'a'", groups = new[] { @"corp\contractors", EditorsGroup, "S-1-5-11", @"CORP\Contractors" } },
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var policy = (await created.Content.ReadFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>(Ct))!;
+        Assert.Equal([@"corp\contractors", "S-1-5-11"], policy.Groups);
+        Assert.Equal(new Dictionary<string, string> { [@"corp\contractors"] = EditorsGroup }, policy.GroupSids);
+        Assert.Equal(1, _groupLookup.Calls);
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            var stored = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AccessPolicies.SingleAsync(Ct);
+            Assert.Equal([EditorsGroup, "S-1-5-11"], stored.Groups);
+        }
+
+        // A sign-in matches the SID and looks nothing up: a domain controller that is down changes nothing.
+        _groupLookup.Fail = true;
+        var (_, jill) = await SignInAsync(server, new FakeWindowsAccount(@"CORP\jill", $"{Domain}-1111", [EditorsGroup]));
+        var (_, bob) = await SignInAsync(server, new FakeWindowsAccount(@"CORP\bob", $"{Domain}-1112", [AdminsGroup]));
+        Assert.Equal(["Contractors"], await PoliciesOfAsync(jill));
+        Assert.Empty(await PoliciesOfAsync(bob));
+        Assert.Equal(1, _groupLookup.Calls);
+
+        // Saved again, the name is kept as it was looked up, without asking.
+        var put = await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", new { name = "Contractors", filter = "Tenant = 'a'", groups = new[] { @"CORP\CONTRACTORS", "S-1-5-11" } }, Ct);
+        Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+        Assert.Equal(new Dictionary<string, string> { [@"CORP\CONTRACTORS"] = EditorsGroup }, (await put.Content.ReadFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>(Ct))!.GroupSids);
+        Assert.Equal(1, _groupLookup.Calls);
+        // Only the name's case changed: no change of groups.
+        Assert.Equal("No change", (await Audit(admin, "action=access_policy.update"))[0].Item4);
+
+        // The group renamed: its new name is looked up as the same SID, and the audit log says it was renamed.
+        _groupLookup.Fail = false;
+        _groupLookup.Sids[@"CORP\Temps"] = EditorsGroup;
+        (await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", new { name = "Contractors", filter = "Tenant = 'a'", groups = new[] { @"CORP\Temps", "S-1-5-11" } }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(2, _groupLookup.Calls);
+        Assert.Equal($@"Renamed groups: CORP\CONTRACTORS to CORP\Temps ({EditorsGroup})", (await Audit(admin, "action=access_policy.update"))[0].Item4);
+        Assert.Equal(["Contractors"], await PoliciesOfAsync(jill));
+
+        // A save that fails anyway looks nothing up: a policy that doesn't exist, or one changed since it was read.
+        Assert.Equal(HttpStatusCode.NotFound, (await admin.PutAsJsonAsync("/api/access-policies/999", new { name = "x", groups = new[] { @"CORP\Ops" } }, Ct)).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Conflict,
+            (await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", new { name = "Contractors", groups = new[] { @"CORP\Ops" }, version = 1 }, Ct)).StatusCode);
+        Assert.Equal(2, _groupLookup.Calls);
+
+        // Asked to look it up again, while it can't be: refused, and the policy is as it was.
+        _groupLookup.Fail = true;
+        object lookUpAgain = new { name = "Contractors", filter = "Tenant = 'a'", groups = new[] { @"CORP\Contractors" }, lookUpGroupsAgain = true };
+        var failed = await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", lookUpAgain, Ct);
+        Assert.Contains(@"CORP\Contractors: couldn't look up its SID (The trust relationship", await GroupErrorsAsync(failed), StringComparison.Ordinal);
+        Assert.Equal(["Contractors"], await PoliciesOfAsync(jill));
+
+        // The group deleted and created again (a new SID): looked up again, the policy follows it, as the audit log says.
+        _groupLookup.Fail = false;
+        _groupLookup.Sids[@"CORP\Contractors"] = AdminsGroup;
+        var again = await admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", lookUpAgain, Ct);
+        Assert.Equal(HttpStatusCode.OK, again.StatusCode);
+        Assert.Equal(new Dictionary<string, string> { [@"CORP\Contractors"] = AdminsGroup }, (await again.Content.ReadFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>(Ct))!.GroupSids);
+        Assert.Empty(await PoliciesOfAsync(jill));
+        Assert.Equal(["Contractors"], await PoliciesOfAsync(bob));
+        Assert.Contains(
+            (await Audit(admin, "action=access_policy.update")).Select(e => e.Item4),
+            d => d == $@"Added groups: CORP\Contractors ({AdminsGroup}); Removed groups: CORP\Temps ({EditorsGroup}), S-1-5-11");
+    }
+
+    [Fact]
+    public async Task A_policy_save_never_replaces_the_sids_sign_in_keeps_nor_makes_sign_ins_wait_for_or_fail_on_a_lookup()
+    {
+        var server = Server(("AutoProvision", "true"), ("Roles:Admin:0", @"CORP\TellTail Admins"));
+        var admin = server.CreateAuthenticatedClient();
+        _groupLookup.Sids[@"CORP\TellTail Admins"] = AdminsGroup;
+        await SignInAsync(server, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal(1, _groupLookup.Calls);
+
+        // The domain controller fails: a policy listing the role mapping's name is refused, and asked afresh to find out.
+        _groupLookup.Fail = true;
+        Assert.Contains(
+            @"CORP\TellTail Admins: couldn't look up its SID",
+            await InvalidGroupsAsync(admin, new { name = "Admins", groups = new[] { @"CORP\TellTail Admins" } }),
+            StringComparison.Ordinal);
+        Assert.Equal(2, _groupLookup.Calls);
+
+        // Sign-ins go on with the SID they kept: no lookup, no refusal.
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+        Assert.Equal(2, _groupLookup.Calls);
+        Assert.Equal("Admin", (await Users(admin)).Single(u => u.UserName == "alice").Role);
+    }
+
+    [Fact]
+    public async Task Policy_lookups_run_four_at_a_time_join_one_running_for_the_same_name_and_give_up_after_the_timeout()
+    {
+        var server = Server(("AutoProvision", "true"), ("GroupLookupTimeout", "00:00:10"));
+        var admin = server.CreateAuthenticatedClient();
+        var names = Enumerable.Range(1, 5).Select(i => $@"CORP\Team {i}").ToArray();
+        for (var i = 0; i < names.Length; i++)
+        {
+            _groupLookup.Sids[names[i]] = $"{Domain}-{3001 + i}";
+        }
+
+        using var gate = new ManualResetEventSlim(false);
+        _groupLookup.Gate = gate;
+        var teams = admin.PostAsJsonAsync("/api/access-policies", new { name = "Teams", groups = names }, Ct);
+        while (_groupLookup.Calls < 4)
+        {
+            await Task.Delay(20, Ct);
+        }
+
+        // The fifth waits for a slot (its timeout not running yet), and another save of a name being looked up waits for
+        // that lookup rather than asking again.
+        var first = admin.PostAsJsonAsync("/api/access-policies", new { name = "Team 1", groups = new[] { names[0] } }, Ct);
+        await Task.Delay(300, Ct);
+        Assert.Equal(4, _groupLookup.Calls);
+        gate.Set();
+        Assert.Equal(HttpStatusCode.Created, (await teams).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await first).StatusCode);
+        Assert.Equal(5, _groupLookup.Calls);
+
+        // A domain controller that doesn't answer in time: the save is refused, saying so.
+        var slow = Server(("AutoProvision", "true"), ("GroupLookupTimeout", "00:00:00.3"));
+        var slowAdmin = slow.CreateAuthenticatedClient();
+        using var held = new ManualResetEventSlim(false);
+        _groupLookup.Gate = held;
+        Assert.Contains(
+            @"CORP\Team 1: couldn't look up its SID (no answer within 0.3 s (Auth:Windows:GroupLookupTimeout))",
+            await InvalidGroupsAsync(slowAdmin, new { name = "x", groups = new[] { names[0] } }),
+            StringComparison.Ordinal);
+        held.Set();
+    }
+
+    [Fact]
+    public async Task A_policy_lookup_that_waited_for_a_slot_as_long_as_a_save_would_is_never_run()
+    {
+        // 0.01 s each, so a lookup waits at most 0.25 s for a slot (100 names, 4 at a time).
+        var server = Server(("AutoProvision", "true"), ("GroupLookupTimeout", "00:00:00.01"));
+        var admin = server.CreateAuthenticatedClient();
+        var names = Enumerable.Range(1, 5).Select(i => $@"CORP\Crew {i}").ToArray();
+        for (var i = 0; i < names.Length; i++)
+        {
+            _groupLookup.Sids[names[i]] = $"{Domain}-{3101 + i}";
+        }
+
+        // Four lookups a domain controller doesn't answer hold every slot after their saves gave up.
+        using var gate = new ManualResetEventSlim(false);
+        _groupLookup.Gate = gate;
+        await InvalidGroupsAsync(admin, new { name = "Held", groups = names[..4] });
+        while (_groupLookup.Calls < 4)
+        {
+            await Task.Delay(20, Ct);
+        }
+
+        Assert.Contains(
+            @"CORP\Crew 5: couldn't look up its SID (no lookup could start within 0.25 s",
+            await InvalidGroupsAsync(admin, new { name = "Fifth", groups = new[] { names[4] } }),
+            StringComparison.Ordinal);
+
+        // Once the slots are free, the fifth isn't asked for nobody; a new save asks it afresh.
+        gate.Set();
+        await Task.Delay(500, Ct);
+        Assert.Equal(4, _groupLookup.Calls);
+        var saved = await admin.PostAsJsonAsync("/api/access-policies", new { name = "Fifth", groups = new[] { names[4] } }, Ct);
+        Assert.Equal(HttpStatusCode.Created, saved.StatusCode);
+        Assert.Equal(5, _groupLookup.Calls);
+    }
+
+    [Fact]
+    public async Task A_policy_lookup_whose_saves_were_all_cut_off_before_it_started_is_never_run()
+    {
+        // 10 s each, so only the save going away stops the fifth's wait for a slot (250 s) in time.
+        var server = Server(("AutoProvision", "true"), ("GroupLookupTimeout", "00:00:10"));
+        var admin = server.CreateAuthenticatedClient();
+        var names = Enumerable.Range(1, 5).Select(i => $@"CORP\Shift {i}").ToArray();
+        for (var i = 0; i < names.Length; i++)
+        {
+            _groupLookup.Sids[names[i]] = $"{Domain}-{3201 + i}";
+        }
+
+        using var gate = new ManualResetEventSlim(false);
+        _groupLookup.Gate = gate;
+        var held = admin.PostAsJsonAsync("/api/access-policies", new { name = "Held", groups = names[..4] }, Ct);
+        while (_groupLookup.Calls < 4)
+        {
+            await Task.Delay(20, Ct);
+        }
+
+        // A save of a fifth name waits for a slot, and is cut off (a proxy's timeout, a closed tab).
+        using (var cutOff = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        {
+            var fifth = admin.PostAsJsonAsync("/api/access-policies", new { name = "Fifth", groups = new[] { names[4] } }, cutOff.Token);
+            await Task.Delay(300, Ct);
+            await cutOff.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fifth);
+        }
+
+        // Saved again straight away: a lookup and a wait of its own, never the given-up one's timeout.
+        var again = admin.PostAsJsonAsync("/api/access-policies", new { name = "Fifth", groups = new[] { names[4] } }, Ct);
+        await Task.Delay(300, Ct);
+        Assert.False(again.IsCompleted);
+        gate.Set();
+        Assert.Equal(HttpStatusCode.Created, (await held).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await again).StatusCode);
+
+        // The cut-off save's lookup never ran: one call for the fifth name, the one saved again.
+        await Task.Delay(500, Ct);
+        Assert.Equal(5, _groupLookup.Calls);
+    }
+
+    [Fact]
+    public async Task A_windows_name_a_sign_in_is_never_matched_by_is_refused_on_save()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        // A user's account: its SID is the user's own, never one of their token's groups.
+        _groupLookup.Sids[@"CORP\alice"] = AliceSid;
+        _groupLookup.NotGroups[@"CORP\alice"] = true;
+        Assert.Contains(
+            @"CORP\alice: a user's or computer's account, not a group",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"CORP\alice" } }),
+            StringComparison.Ordinal);
+
+        // A group that says how a user logged on: not recorded as a group.
+        _groupLookup.Sids[@"NT AUTHORITY\NETWORK"] = "S-1-5-2";
+        Assert.Contains(
+            @"NT AUTHORITY\NETWORK: says how a user logged on",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"NT AUTHORITY\NETWORK" } }),
+            StringComparison.Ordinal);
+
+        // What Windows calls well-known groups but are accounts' own SIDs (or placeholders): never among a token's groups.
+        _groupLookup.Sids[@"NT AUTHORITY\SYSTEM"] = "S-1-5-18";
+        _groupLookup.Sids[@"NT SERVICE\TellTail"] = "S-1-5-80-1-2-3-4-5";
+        var accounts = await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"NT AUTHORITY\SYSTEM", @"NT SERVICE\TellTail" } });
+        Assert.Contains(@"NT AUTHORITY\SYSTEM: a service's, the system's or an anonymous logon's own SID", accounts, StringComparison.Ordinal);
+        Assert.Contains(@"NT SERVICE\TellTail: a service's, the system's or an anonymous logon's own SID", accounts, StringComparison.Ordinal);
+
+        // More groups than a policy may list: that alone is said, and nothing is looked up.
+        var calls = _groupLookup.Calls;
+        Assert.Equal(
+            "List at most 100 groups.",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = Enumerable.Range(0, 101).Select(i => $@"CORP\Group {i}").ToArray() }));
+        Assert.Equal(calls, _groupLookup.Calls);
+    }
+
+    [Fact]
+    public async Task A_windows_group_name_that_cant_be_looked_up_is_refused_on_save()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        Assert.Contains(
+            @"CORP\Nobody: no Windows group has this name",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"CORP\Nobody" } }),
+            StringComparison.Ordinal);
+
+        _groupLookup.Fail = true;
+        Assert.Contains(
+            @"CORP\Ops: couldn't look up its SID (The trust relationship between this workstation and the primary domain failed.): try again, or list the group's SID.",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"CORP\Ops" } }),
+            StringComparison.Ordinal);
+
+        // As off Windows: nothing to look a name up with.
+        _groupLookup.Available = false;
+        _groupLookup.Fail = false;
+        _groupLookup.Sids[@"CORP\Ops"] = EditorsGroup;
+        Assert.Contains(
+            @"CORP\Ops: DOMAIN\Group names are looked up only on a server on Windows",
+            await InvalidGroupsAsync(admin, new { name = "x", groups = new[] { @"CORP\Ops" } }),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_policys_windows_group_names_are_looked_up_by_the_local_security_authority_on_windows_only()
+    {
+        var lookup = new WindowsGroupLookup();
+        var names = new PolicyWindowsGroups(
+            new WindowsGroupSids(lookup, TimeProvider.System, Options.Create(new WindowsSignInOptions())),
+            lookup,
+            new TellTail.Core.FailureText(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<PolicyWindowsGroups>.Instance);
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.StartsWith(@"DOMAIN\Group names are looked up only on a server on Windows", (await names.LookUpAsync(@"BUILTIN\Users", Ct)).Error);
+            return;
+        }
+
+        // Built-in groups every Windows has, by their well-known SIDs; names ignore case.
+        Assert.Equal(WindowsGroupName.Found("S-1-5-32-545"), await names.LookUpAsync(@"BUILTIN\Users", Ct));
+        Assert.Equal(WindowsGroupName.Found("S-1-5-32-544"), await names.LookUpAsync(@"builtin\administrators", Ct));
+        Assert.StartsWith("no Windows group has this name", (await names.LookUpAsync(@"BUILTIN\No Such Group 403", Ct)).Error);
+        // The account running the tests is a user, and NETWORK says how a user logged on: neither is a group a sign-in has.
+        Assert.StartsWith("a user's or computer's account", (await names.LookUpAsync($@"{Environment.UserDomainName}\{Environment.UserName}", Ct)).Error);
+        Assert.StartsWith("says how a user logged on", (await names.LookUpAsync(@"NT AUTHORITY\NETWORK", Ct)).Error);
+        Assert.StartsWith("a service's, the system's or an anonymous logon's own SID", (await names.LookUpAsync(@"NT AUTHORITY\SYSTEM", Ct)).Error);
+    }
+
+    private static async Task<string> InvalidGroupsAsync(HttpClient admin, object policy) =>
+        await GroupErrorsAsync(await admin.PostAsJsonAsync("/api/access-policies", policy, Ct));
+
+    /// <summary>The errors of the groups a refused policy save gives, one a line.</summary>
+    private static async Task<string> GroupErrorsAsync(HttpResponseMessage response)
+    {
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        return string.Join("\n", body.GetProperty("errors").GetProperty("groups").EnumerateArray().Select(e => e.GetString()));
+    }
+
+    /// <summary>The names of the access policies that restrict the signed-in <paramref name="browser"/>'s user.</summary>
+    private static async Task<List<string?>> PoliciesOfAsync(HttpClient browser)
+    {
+        var state = await browser.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct);
+        var access = state.GetProperty("user").GetProperty("access");
+        return access.ValueKind == JsonValueKind.Null ? [] : [.. access.GetProperty("policies").EnumerateArray().Select(p => p.GetString())];
     }
 
     [Fact]
@@ -1283,6 +1610,8 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     [InlineData("DefaultRole", "Owner", "must be one of")]
     [InlineData("LdapGroups", "true", "set Auth:Ldap:Url too")]
     [InlineData("Realms:0", @"CORP\x", "is neither a Kerberos realm")]
+    [InlineData("GroupLookupTimeout", "00:00:00", "GroupLookupTimeout must be positive and at most 1.00:00:00")]
+    [InlineData("GroupLookupTimeout", "1.00:00:01", "GroupLookupTimeout must be positive and at most 1.00:00:00")]
     public void Startup_refuses_settings_it_cant_apply(string key, string value, string message)
     {
         var error = Assert.Throws<InvalidOperationException>(() => Validate(ldapEnabled: false, (key, value)));

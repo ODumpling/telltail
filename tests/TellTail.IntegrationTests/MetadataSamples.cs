@@ -57,6 +57,16 @@ internal static class MetadataSamples
             "/api/access-policies",
             new { name = "Billing only", description = "Reports", filter = "@Service = 'billing'", hiddenAttributes = new[] { "Secret", "@Resource.host.name" }, userIds = new[] { adminId }, apiKeyIds = new[] { readerId } },
             Ct)).StatusCode);
+        // With a Windows group listed by name (#403): its SID and the name it was looked up from are copied together.
+        await using (var policyScope = server.Services.CreateAsyncScope())
+        {
+            var policies = policyScope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var policy = await policies.AccessPolicies.SingleAsync(p => p.Name == "Billing only", Ct);
+            policy.Groups = ["S-1-5-21-1-2-3-1107", "contractors"];
+            policy.GroupNames = new() { ["S-1-5-21-1-2-3-1107"] = @"CORP\Billing" };
+            await policies.SaveChangesAsync(Ct);
+        }
+
         // A public (browser) key, so its origins and rate limits are copied too.
         Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync(
             "/api/apikeys",
