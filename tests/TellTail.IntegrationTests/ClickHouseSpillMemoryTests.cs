@@ -246,7 +246,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
 
         // Past TraceSpillBytes, newest first or longest first (newest first, read over the whole range at once, as when no
         // window fills the page): from ClickHouse 26.10 the candidates' set spills to disk once the query holds half of it
-        // (a cap under 32 MiB; #414), and passes the cap at 16 bytes an id; before, the set is refused
+        // (a cap of 32 MiB or less; #414), and passes the cap at 16 bytes an id; before, the set is refused
         // (SET_SIZE_LIMIT_EXCEEDED), a 400, the server having rejected the spill settings and run the search again without
         // them.
         store.TraceSearchWindows = false;
