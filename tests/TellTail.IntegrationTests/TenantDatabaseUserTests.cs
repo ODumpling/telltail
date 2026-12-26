@@ -8,6 +8,7 @@ using ClickHouse.Driver.Utility;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using StackExchange.Redis;
 using TellTail.Data.Tenants;
 using TellTail.Server;
 using TellTail.Storage.ClickHouse;
@@ -72,6 +73,16 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
 
         Assert.Equal(1L, await ClickHousePoliciesAsync(settings, name));
 
+        // Redis (#405): its live tail signs in as its own user, which may reach its own channel only.
+        Assert.Equal(name, ConfigurationOptions.Parse(configuration["Cluster:Redis"]!).User);
+        var redis = node.TenantServices("acme").GetRequiredService<IConnectionMultiplexer>();
+        var cluster = node.Services.GetRequiredService<ClusterOptions>();
+        Assert.Equal(1, await redis.GetSubscriber().PublishAsync(RedisChannel.Literal(cluster.TenantChannel(acme.Tenant.Id)), "not events"));
+        var elsewhere = await Assert.ThrowsAsync<RedisServerException>(
+            () => redis.GetSubscriber().PublishAsync(RedisChannel.Literal(cluster.TenantChannel(globex.Tenant.Id)), "not events"));
+        Assert.StartsWith("NOPERM", elsewhere.Message, StringComparison.Ordinal);
+        Assert.Contains(name, await RedisUsersAsync());
+
         // Deleted with its users.
         Assert.Equal(HttpStatusCode.OK, (await root.PostAsJsonAsync("/api/tenants/acme/disable", new { }, Ct)).StatusCode);
         clock.Advance(TenantSupervisor.StoppedAfter);
@@ -81,6 +92,8 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
         Assert.Equal(0, await ClickHouseUsersAsync(settings, name));
         Assert.Equal(0L, await ClickHousePoliciesAsync(settings, name));
         Assert.True(await PostgresUserExistsAsync(globex.Tenant.DatabaseName));
+        Assert.DoesNotContain(name, await RedisUsersAsync());
+        Assert.Contains(globex.Tenant.DatabaseName, await RedisUsersAsync());
     }
 
     [Fact]
@@ -138,6 +151,8 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
         var root = await after.SuperAdminAsync();
         await IngestAndReadAsync(after, "acme", "from before", "converted", "also converted", "healed", "after");
         Assert.NotEqual(name, new NpgsqlConnectionStringBuilder((await StoresAsync(after, "acme")).Postgres).Username);
+        Assert.Null(ConfigurationOptions.Parse(after.TenantServices("acme").GetRequiredService<IConfiguration>()["Cluster:Redis"]!).User);
+        Assert.Contains(name, await RedisUsersAsync());
 
         Assert.Equal(HttpStatusCode.OK, (await root.PostAsJsonAsync("/api/tenants/acme/disable", new { }, Ct)).StatusCode);
         clock.Advance(TenantSupervisor.StoppedAfter);
@@ -146,6 +161,7 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
         Assert.False(await PostgresUserExistsAsync(name));
         Assert.Equal(0, await ClickHouseUsersAsync(settings, name));
         Assert.Equal(0L, await ClickHousePoliciesAsync(settings, name));
+        Assert.DoesNotContain(name, await RedisUsersAsync());
     }
 
     [Theory]
@@ -279,6 +295,13 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
 #pragma warning restore CA2100
         command.Parameters.AddWithValue("name", name);
         return (T)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
+    /// <summary>The Redis server's ACL users.</summary>
+    private async Task<string[]> RedisUsersAsync()
+    {
+        await using var redis = await ConnectionMultiplexer.ConnectAsync(cluster.RedisServer());
+        return (string[])(await redis.GetServers().Single().ExecuteAsync("ACL", "USERS"))!;
     }
 
     private Task<bool> PostgresUserExistsAsync(string name) =>

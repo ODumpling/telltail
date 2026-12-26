@@ -14,8 +14,11 @@ using TellTail.Storage.ClickHouse;
 
 namespace TellTail.Server;
 
-/// <summary>Where one tenant's data is. The connection strings are null for the stores that are in <see cref="DataPath"/>.</summary>
-internal sealed record TenantStores(Tenant Tenant, string DataPath, string? ClickHouse, string? Postgres)
+/// <summary>
+/// Where one tenant's data is. The connection strings are null for the stores that are in <see cref="DataPath"/>;
+/// <see cref="Redis"/> is the tenant's own <c>Cluster:Redis</c> (<see cref="TenantRedisUsers"/>), null for the server's.
+/// </summary>
+internal sealed record TenantStores(Tenant Tenant, string DataPath, string? ClickHouse, string? Postgres, string? Redis = null)
 {
     /// <summary>Whether something that can't be lost is in <see cref="DataPath"/> (and not only this node's queues).</summary>
     public bool KeptInFolder => ClickHouse is null || Postgres is null;

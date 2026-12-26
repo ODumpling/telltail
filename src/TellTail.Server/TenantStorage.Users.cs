@@ -24,6 +24,7 @@ internal sealed partial class TenantStorage
 {
     private const string PostgresPurpose = "postgres";
     private const string ClickHousePurpose = "clickhouse";
+    private const string RedisPurpose = "redis";
 
     // The first key of the advisory lock nodes take turns with to make a tenant's users; the second is the user's name.
     private const int UsersLock = 0x7e11_7a11;
@@ -62,6 +63,9 @@ internal sealed partial class TenantStorage
         var hash = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes($"{Id(tenant)}:{purpose}"));
         return new(tenant.DatabaseName, Base64Url.EncodeToString(hash));
     }
+
+    /// <summary>The password of the tenant's Redis user (<see cref="TenantRedisUsers"/>), derived as its database users' are.</summary>
+    internal string RedisPasswordOf(Tenant tenant) => UserOf(tenant, RedisPurpose).Password;
 
     /// <summary>
     /// With <see cref="TenantDatabaseUserOptions.Enabled"/>, makes the tenant's users on the database servers its stores are

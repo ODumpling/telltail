@@ -194,6 +194,12 @@ internal static class TenantConfiguration
             }
         }
 
+        // Its own Redis user, where it has one (TenantRedisUsers).
+        if (stores.Redis is not null)
+        {
+            settings[$"{ClusterOptions.SectionName}:{nameof(ClusterOptions.Redis)}"] = stores.Redis;
+        }
+
         settings["Auth:Enabled"] = "true";
         settings["Ingest:RequireApiKey"] = "true";
 

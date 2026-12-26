@@ -48,6 +48,8 @@ public static class TenantHosting
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(sp => new TenantStorage(sp.GetRequiredService<IConfiguration>(), EventStorage.ResolveDataPath(sp)));
         builder.Services.AddSingleton<TenantRegistry>();
+        builder.Services.AddSingleton<TenantRedisUsers>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<TenantRedisUsers>());
         builder.Services.AddSingleton<TenantApps>();
         builder.Services.AddSingleton<TenantSupervisor>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<TenantSupervisor>());

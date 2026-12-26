@@ -1,0 +1,336 @@
+using DotNet.Testcontainers.Builders;
+using DotNet.Testcontainers.Containers;
+using DotNet.Testcontainers.Networks;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using StackExchange.Redis;
+using TellTail.Data.Tenants;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Redis servers for tenants' own Redis users (#405): one with ACLs and a replica of it, one whose <c>ACL</c> command is
+/// taken away (as managed services do), and a 6.0, which has ACLs but no channel rules. Skipped (per test) without Docker.
+/// </summary>
+public sealed class RedisAclFixture : IAsyncLifetime
+{
+    private const int Port = 6379;
+
+    private INetwork? _network;
+    private IContainer? _primary;
+    private IContainer? _replica;
+    private IContainer? _withoutAcl;
+    private IContainer? _old;
+
+    public async ValueTask InitializeAsync()
+    {
+        try
+        {
+            _network = new NetworkBuilder().Build();
+            await _network.CreateAsync();
+            _primary = Redis("redis:7-alpine").WithNetwork(_network).WithNetworkAliases("primary").Build();
+            _replica = Redis("redis:7-alpine", "--replicaof", "primary", Port.ToString(System.Globalization.CultureInfo.InvariantCulture)).WithNetwork(_network).Build();
+            _withoutAcl = Redis("redis:7-alpine", "--rename-command", "ACL", "").Build();
+            _old = Redis("redis:6.0-alpine").Build();
+            await Task.WhenAll(_primary.StartAsync(), _replica.StartAsync(), _withoutAcl.StartAsync(), _old.StartAsync());
+        }
+        catch (DockerUnavailableException)
+        {
+            _primary = null;
+        }
+    }
+
+    private static ContainerBuilder Redis(string image, params string[] arguments) =>
+        new ContainerBuilder(image)
+            .WithCommand(["redis-server", .. arguments])
+            .WithPortBinding(Port, true)
+            .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Ready to accept connections"));
+
+    /// <summary>The primary's connection string, as the server's (default) user.</summary>
+    public string Primary => Endpoint(_primary);
+
+    /// <summary>The primary and its replica.</summary>
+    public string PrimaryAndReplica => $"{Endpoint(_primary)},{Endpoint(_replica)}";
+
+    public string Replica => Endpoint(_replica);
+
+    public string WithoutAcl => Endpoint(_withoutAcl);
+
+    public string Old => Endpoint(_old);
+
+    private static string Endpoint(IContainer? container)
+    {
+        if (container is null)
+        {
+            Assert.Skip("Docker is not available.");
+        }
+
+        return $"{container.Hostname}:{container.GetMappedPublicPort(Port)}";
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var container in new[] { _primary, _replica, _withoutAcl, _old })
+        {
+            if (container is not null)
+            {
+                await container.DisposeAsync();
+            }
+        }
+
+        if (_network is not null)
+        {
+            await _network.DisposeAsync();
+        }
+    }
+}
+
+/// <summary>
+/// Tenants' own Redis users (<c>Tenants:DatabaseUsers</c> in scaled mode, #405) against real Redis servers: what a tenant's
+/// user may reach, and how a Redis without ACLs is told apart from one that fails.
+/// </summary>
+public sealed class TenantRedisUserTests(RedisAclFixture redis) : IClassFixture<RedisAclFixture>
+{
+    private const string Secret = "the tenants' database users' secret, for tests";
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task A_tenants_user_may_publish_and_subscribe_to_its_own_channel_only()
+    {
+        await using var server = await RedisProcess.ConnectAsync(redis.Primary);
+        var acme = NewTenant("acme");
+        var globex = NewTenant("globex");
+        var connection = await server.Users.EnsureAsync(acme, Ct);
+        Assert.NotNull(connection);
+        Assert.NotNull(await server.Users.EnsureAsync(globex, Ct));
+
+        var options = ConfigurationOptions.Parse(connection);
+        Assert.Equal(acme.DatabaseName, options.User);
+        await using var tenant = await ConnectionMultiplexer.ConnectAsync(connection);
+        Assert.True(tenant.IsConnected);
+        var subscriber = tenant.GetSubscriber();
+        var own = RedisChannel.Literal(server.Cluster.TenantChannel(acme.Id));
+        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await subscriber.SubscribeAsync(own, (_, message) => received.TrySetResult(message!));
+        Assert.Equal(1, await subscriber.PublishAsync(own, "hello"));
+        Assert.Equal("hello", await received.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+
+        // Not another tenant's channel, nor a pattern over them all, nor keys or the server's settings.
+        var others = RedisChannel.Literal(server.Cluster.TenantChannel(globex.Id));
+        await AssertRefusedAsync(() => subscriber.SubscribeAsync(others));
+        await AssertRefusedAsync(() => subscriber.PublishAsync(others, "hello"));
+        await AssertRefusedAsync(() => subscriber.SubscribeAsync(RedisChannel.Pattern("telltail:*")));
+        // A client that sends admin commands too: Redis is what refuses them.
+        await using var admin = await ConnectionMultiplexer.ConnectAsync(connection + ",allowAdmin=true");
+        var database = admin.GetDatabase();
+        await AssertRefusedAsync(() => database.StringSetAsync("key", "value"));
+        await AssertRefusedAsync(() => database.StringGetAsync("key"));
+        await AssertRefusedAsync(() => database.ExecuteAsync("KEYS", "*"));
+        await AssertRefusedAsync(() => database.ExecuteAsync("CONFIG", "GET", "*"));
+        await AssertRefusedAsync(() => database.ExecuteAsync("ACL", "LIST"));
+        await AssertRefusedAsync(() => database.ExecuteAsync("CLIENT", "LIST"));
+        await AssertRefusedAsync(() => database.ExecuteAsync("PUBSUB", "CHANNELS"));
+
+        // Its password is the one derived for it: another one is refused.
+        await using (var signIn = await ConnectionMultiplexer.ConnectAsync(redis.Primary))
+        {
+            var wrong = await Assert.ThrowsAsync<RedisServerException>(() => signIn.GetDatabase().ExecuteAsync("AUTH", acme.DatabaseName, "not the one"));
+            Assert.StartsWith("WRONGPASS", wrong.Message, StringComparison.Ordinal);
+            Assert.Equal("OK", (string?)await signIn.GetDatabase().ExecuteAsync("AUTH", acme.DatabaseName, options.Password!));
+        }
+
+        // Dropped with the tenant.
+        await server.Users.DropAsync(acme, Ct);
+        Assert.DoesNotContain(acme.DatabaseName, await AclUsersAsync(redis.Primary));
+        Assert.Contains(globex.DatabaseName, await AclUsersAsync(redis.Primary));
+    }
+
+    [Fact]
+    public async Task A_user_that_Redis_lost_is_made_again_while_the_tenant_runs()
+    {
+        await using var server = await RedisProcess.ConnectAsync(redis.Primary);
+        var acme = NewTenant("acme");
+        var connection = (await server.Users.EnsureAsync(acme, Ct))!;
+        await using var tenant = await ConnectionMultiplexer.ConnectAsync(connection);
+        var own = RedisChannel.Literal(server.Cluster.TenantChannel(acme.Id));
+        Assert.Equal(0, await tenant.GetSubscriber().PublishAsync(own, "before"));
+
+        // As after a restart of Redis without an ACL file (deleting the user also drops its connections).
+        await AdminAsync(redis.Primary, "ACL", "DELUSER", acme.DatabaseName);
+        await server.Users.SweepAsync(Ct);
+        Assert.Contains(acme.DatabaseName, await AclUsersAsync(redis.Primary));
+        await Tenancy.EventuallyAsync(
+            async () =>
+            {
+                try
+                {
+                    return await tenant.GetSubscriber().PublishAsync(own, "after") == 0;
+                }
+                catch (RedisException)
+                {
+                    return false;
+                }
+            },
+            "the tenant to sign in again");
+
+        // Stopped on this node: not swept here any more.
+        server.Users.Forget(acme);
+        await AdminAsync(redis.Primary, "ACL", "DELUSER", acme.DatabaseName);
+        await server.Users.SweepAsync(Ct);
+        Assert.DoesNotContain(acme.DatabaseName, await AclUsersAsync(redis.Primary));
+    }
+
+    [Fact]
+    public async Task Users_are_made_on_every_node_the_server_reaches_replicas_too()
+    {
+        await using var server = await RedisProcess.ConnectAsync(redis.PrimaryAndReplica);
+        var acme = NewTenant("acme");
+        var connection = (await server.Users.EnsureAsync(acme, Ct))!;
+        Assert.Contains(acme.DatabaseName, await AclUsersAsync(redis.Primary));
+        Assert.Contains(acme.DatabaseName, await AclUsersAsync(redis.Replica));
+
+        // The tenant's client finds the primary among them (by ROLE), and publishes there.
+        await using var tenant = await ConnectionMultiplexer.ConnectAsync(connection);
+        Assert.Equal(0, await tenant.GetSubscriber().PublishAsync(RedisChannel.Literal(server.Cluster.TenantChannel(acme.Id)), "hello"));
+
+        await server.Users.DropAsync(acme, Ct);
+        Assert.DoesNotContain(acme.DatabaseName, await AclUsersAsync(redis.Primary));
+        Assert.DoesNotContain(acme.DatabaseName, await AclUsersAsync(redis.Replica));
+    }
+
+    [Theory]
+    [InlineData("without ACL", "this Redis has no ACL command")]
+    [InlineData("6.0", "this Redis has no channel rules")]
+    [InlineData("NOPERM", "the server's Redis user may not run ACL")]
+    public async Task Where_Redis_wont_make_users_tenants_keep_the_servers_credentials_and_the_log_says_so_once(string kind, string reason)
+    {
+        var endpoint = kind switch
+        {
+            "without ACL" => redis.WithoutAcl,
+            "6.0" => redis.Old,
+            _ => await LimitedUserAsync(),
+        };
+        await using var server = await RedisProcess.ConnectAsync(endpoint);
+        Assert.Null(await server.Users.EnsureAsync(NewTenant("acme"), Ct));
+        Assert.Null(await server.Users.EnsureAsync(NewTenant("globex"), Ct));
+
+        var warnings = server.Log.Messages.Where(m => m.Level == LogLevel.Warning).Select(m => m.Text).ToList();
+        var warning = Assert.Single(warnings);
+        Assert.True(warning.Contains(reason, StringComparison.Ordinal), warning);
+        Assert.Contains("server's credentials", warning, StringComparison.Ordinal);
+
+        // Deleting a tenant there does nothing, and says nothing.
+        await server.Users.DropAsync(NewTenant("acme"), Ct);
+        Assert.Single(server.Log.Messages, m => m.Level == LogLevel.Warning);
+
+        async Task<string> LimitedUserAsync()
+        {
+            var name = "limited_" + Guid.NewGuid().ToString("N")[..8];
+            await AdminAsync(redis.Primary, "ACL", "SETUSER", name, "on", ">limited", "~*", "&*", "+@all", "-acl");
+            return $"{redis.Primary},user={name},password=limited";
+        }
+    }
+
+    [Fact]
+    public async Task A_Redis_that_cant_be_reached_fails_the_start()
+    {
+        await using var server = await RedisProcess.ConnectAsync("127.0.0.1:1,connectTimeout=500");
+        var ex = await Assert.ThrowsAsync<TenantStorageException>(() => server.Users.EnsureAsync(NewTenant("acme"), Ct));
+        Assert.Contains("can't be reached", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("Tenants:DatabaseUsers:Enabled", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task With_the_setting_off_or_outside_scaled_mode_tenants_keep_the_servers_credentials()
+    {
+        await using (var off = await RedisProcess.ConnectAsync(redis.Primary, enabled: false))
+        {
+            var acme = NewTenant("acme");
+            Assert.Null(await off.Users.EnsureAsync(acme, Ct));
+            Assert.DoesNotContain(acme.DatabaseName, await AclUsersAsync(redis.Primary));
+        }
+
+        await using var single = await RedisProcess.ConnectAsync(endpoint: null);
+        Assert.Null(await single.Users.EnsureAsync(NewTenant("acme"), Ct));
+        await single.Users.DropAsync(NewTenant("acme"), Ct);
+    }
+
+    [Theory]
+    [InlineData("ERR unknown command 'ACL', with args beginning with: 'SETUSER' ", true)]
+    [InlineData("NOPERM User x has no permissions to run the 'acl|setuser' command", true)]
+    [InlineData("ERR Error in ACL SETUSER modifier 'resetchannels': Syntax error", true)]
+    [InlineData("ERR Error in ACL SETUSER modifier '&telltail:live-tail:x': Syntax error", true)]
+    [InlineData("ERR Error in ACL SETUSER modifier '#abc': The password hash must be exactly 64 characters", false)]
+    [InlineData("ERR max number of clients reached", false)]
+    [InlineData("LOADING Redis is loading the dataset in memory", false)]
+    public void Only_a_Redis_without_ACLs_is_taken_as_not_supporting_them(string error, bool unsupported) =>
+        Assert.Equal(unsupported, TenantRedisUsers.NotSupported(new RedisServerException(RedisErrorKind.Unknown, CommandFlags.None, error)) is not null);
+
+    private static Tenant NewTenant(string slug)
+    {
+        var id = Guid.NewGuid();
+        return new()
+        {
+            Id = id,
+            Slug = slug,
+            Name = slug,
+            StorageName = Tenant.StorageNameOf(slug, id),
+            StorageProvider = "ClickHouse",
+            MetadataProvider = "Postgres",
+        };
+    }
+
+    private static async Task AssertRefusedAsync(Func<Task> command)
+    {
+        var ex = await Assert.ThrowsAsync<RedisServerException>(command);
+        Assert.StartsWith("NOPERM", ex.Message, StringComparison.Ordinal);
+    }
+
+    private static async Task<RedisResult> AdminAsync(string endpoint, string command, params object[] arguments)
+    {
+        await using var admin = await ConnectionMultiplexer.ConnectAsync(endpoint + ",allowAdmin=true");
+        return await admin.GetServers().Single(s => s.EndPoint.ToString()!.Contains(endpoint.Split(':')[^1], StringComparison.Ordinal))
+            .ExecuteAsync(command, arguments);
+    }
+
+    private static async Task<string[]> AclUsersAsync(string endpoint) => (string[])(await AdminAsync(endpoint, "ACL", "USERS"))!;
+
+    /// <summary>A <see cref="TenantRedisUsers"/> of a process whose <c>Cluster:Redis</c> is <c>endpoint</c> (null: not in scaled mode).</summary>
+    private sealed class RedisProcess(ServiceProvider services, ListLoggerProvider log) : IAsyncDisposable
+    {
+        public TenantRedisUsers Users { get; } = services.GetRequiredService<TenantRedisUsers>();
+
+        public ListLoggerProvider Log => log;
+
+        public ClusterOptions Cluster => services.GetRequiredService<ClusterOptions>();
+
+        public static async Task<RedisProcess> ConnectAsync(string? endpoint, bool enabled = true)
+        {
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Tenants:DatabaseUsers:Enabled"] = enabled ? "true" : "false",
+                ["Tenants:DatabaseUsers:Secret"] = Secret,
+            }).Build();
+            var log = new ListLoggerProvider();
+            var services = new ServiceCollection()
+                .AddLogging(l => l.AddProvider(log))
+                .AddSingleton(TimeProvider.System)
+                .AddSingleton(new TenantStorage(configuration, Path.GetTempPath()))
+                .AddSingleton<TenantRedisUsers>();
+            if (endpoint is not null)
+            {
+                var options = ConfigurationOptions.Parse(endpoint);
+                options.AbortOnConnectFail = false;
+                services.AddSingleton(new ClusterOptions { Enabled = true, Redis = endpoint })
+                    .AddSingleton<IConnectionMultiplexer>(await ConnectionMultiplexer.ConnectAsync(options));
+            }
+
+            return new(services.BuildServiceProvider(), log);
+        }
+
+        public async ValueTask DisposeAsync() => await services.DisposeAsync();
+    }
+}
