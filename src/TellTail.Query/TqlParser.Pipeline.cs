@@ -857,9 +857,10 @@ public static partial class TqlParser
             }
 
             const string Textable = "join matches a number, text or an attribute, such as @Service.";
-            return time
+            var joinKey = time
                 ? new JoinKey(column.Name, column.Value, value, !written, span)
                 : new JoinKey(column.Name, AsText(column.Value, Textable), AsText(value, Textable), !written, span);
+            return joinKey with { Reference = (ComputedProperty)named, Written = value };
         }
 
         private static string Dropped(string key) => $"The joined query's fields leave out its key {key}: keep it in fields to join on it.";
@@ -1299,14 +1300,16 @@ public static partial class TqlParser
                 Nesting = Depth(value),
                 Reads = TqlTree.Reads(value, recorded: true),
             };
-            if (field.Nodes > MaxPipelineSize)
+            // A fields column, as one with no name: counted where it is used (the query's columns, a later stage), as a
+            // column renamed with as (printed to parse again) must parse wherever the column did.
+            if (pipeline is not null && field.Nodes > MaxPipelineSize)
             {
                 throw new TqlException(
                     string.Create(CultureInfo.InvariantCulture, $"{text} is too large as it runs: {field.Nodes:N0} terms, at most {MaxPipelineSize:N0} (a field counts its definition each time it is used)."),
                     span);
             }
 
-            if (field.Nesting > MaxDepth)
+            if (pipeline is not null && field.Nesting > MaxDepth)
             {
                 throw new TqlException($"{text} is nested too deeply (over {MaxDepth} levels of arithmetic, if, functions and their conditions, with the fields it uses written out).", span);
             }

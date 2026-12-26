@@ -110,7 +110,7 @@ const results: Record<string, AggregateResult> = {
       [t1, null, 1],
     ],
     truncated: false,
-    drilldown: { where: null, keys: [null, '(Elapsed - (Elapsed % 100))', null], bucket: 300_000 },
+    drilldown: { where: null, keys: [null, 'Elapsed - Elapsed % 100', null], bucket: 300_000 },
   },
   'metric rate(requests) group by time(5m), host': {
     columns: [
@@ -396,7 +396,7 @@ describe('Dashboard drilldowns', () => {
     fireEvent.click(container.querySelector('rect[x="0"]')!)
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
     expect(router.state.location.search).toEqual({
-      filter: '(Elapsed - (Elapsed % 100)) = 100',
+      filter: 'Elapsed - Elapsed % 100 = 100',
       signals: 4,
       from: '2026-12-03T10:00:00.000Z',
       to: '2026-12-03T10:05:00.000Z',

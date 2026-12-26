@@ -174,7 +174,7 @@ public sealed class DashboardVariableTests : IAsyncDisposable
 
         var one = await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["app"] = ["api"], ["status"] = ["500"] } });
         Assert.Equal(1, Count(one));
-        Assert.Equal("select count(*) where ((app in ['api']) and (status in [500, '500']))", one.GetProperty("query").GetString());
+        Assert.Equal("select count(*) where app in ['api'] and status in [500, '500']", one.GetProperty("query").GetString());
 
         // Several values; a value that reads as a number matches the number or the text.
         Assert.Equal(2, Count(await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["app"] = ["api", "web"], ["status"] = ["500"] } })));
@@ -211,7 +211,7 @@ public sealed class DashboardVariableTests : IAsyncDisposable
             filters = new[] { new { property = "app", @operator = "=", value = "api" }, new { property = "status", @operator = ">=", value = "500" } },
         });
         Assert.Equal(1, Count(filtered));
-        Assert.Equal("select count(*) where ((@Message != 'z') and (app = 'api') and (status >= 500))", filtered.GetProperty("query").GetString());
+        Assert.Equal("select count(*) where @Message != 'z' and app = 'api' and status >= 500", filtered.GetProperty("query").GetString());
 
         Assert.Equal(1, Count(await RunAsync(client, new { query = "select count(*)", filters = new[] { new { property = "app", @operator = "ci_contains", value = "' OR 1=1" } } })));
 
@@ -272,7 +272,7 @@ public sealed class DashboardVariableTests : IAsyncDisposable
 
         var api = await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["app"] = ["api"] } });
         Assert.Equal(2, api.GetProperty("rows")[0][1].GetDouble());
-        Assert.Equal("select count(*), sum(if (app = 'api') then 1 else 0)", api.GetProperty("query").GetString());
+        Assert.Equal("select count(*), sum(if app = 'api' then 1 else 0)", api.GetProperty("query").GetString());
     }
 
     // What fails with every value is refused when saved (checked with every variable All), as it is when run.
