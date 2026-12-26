@@ -365,7 +365,7 @@ internal sealed class WindowsGroupSids(
             {
                 running = new PolicyLookup();
                 _policyLookups[name] = running;
-                running.Found = RunForPolicyAsync(name, running);
+                running.Found = RunForPolicyAsync(name, running, options.Value.GroupLookupTimeout);
             }
         }
 
@@ -401,10 +401,28 @@ internal sealed class WindowsGroupSids(
         }
     }
 
-    /// <summary>Waits for a slot, says when it started, looks the name up, and forgets it once its thread returned.</summary>
-    private async Task<WindowsAccountSid?> RunForPolicyAsync(string name, PolicyLookup state)
+    /// <summary>
+    /// Waits for a slot, says when it started, looks the name up, and forgets it once its thread returned. Stops waiting for a
+    /// slot when the save that started it would have (<see cref="SlotWait"/>), so no lookup runs that nobody waits for, and a
+    /// later save of the name starts one of its own rather than queueing behind it.
+    /// </summary>
+    private async Task<WindowsAccountSid?> RunForPolicyAsync(string name, PolicyLookup state, TimeSpan timeout)
     {
-        await _policySlots.WaitAsync();
+        using (var giveUp = new CancellationTokenSource(SlotWait(timeout), time))
+        {
+            try
+            {
+                await _policySlots.WaitAsync(giveUp.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // Its waiters see the timeout through Started; Found is read only once that succeeded.
+                Forget(name, state);
+                state.Started.TrySetException(new TimeoutException());
+                return null;
+            }
+        }
+
         try
         {
             state.Started.TrySetResult(time.GetUtcNow());
@@ -419,12 +437,17 @@ internal sealed class WindowsGroupSids(
         finally
         {
             _policySlots.Release();
-            lock (_lock)
+            Forget(name, state);
+        }
+    }
+
+    private void Forget(string name, PolicyLookup state)
+    {
+        lock (_lock)
+        {
+            if (_policyLookups.TryGetValue(name, out var current) && current == state)
             {
-                if (_policyLookups.TryGetValue(name, out var current) && current == state)
-                {
-                    _policyLookups.Remove(name);
-                }
+                _policyLookups.Remove(name);
             }
         }
     }

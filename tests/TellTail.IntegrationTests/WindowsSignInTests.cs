@@ -567,6 +567,41 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_policy_lookup_that_waited_for_a_slot_as_long_as_a_save_would_is_never_run()
+    {
+        // 0.01 s each, so a lookup waits at most 0.25 s for a slot (100 names, 4 at a time).
+        var server = Server(("AutoProvision", "true"), ("GroupLookupTimeout", "00:00:00.01"));
+        var admin = server.CreateAuthenticatedClient();
+        var names = Enumerable.Range(1, 5).Select(i => $@"CORP\Crew {i}").ToArray();
+        for (var i = 0; i < names.Length; i++)
+        {
+            _groupLookup.Sids[names[i]] = $"{Domain}-{3101 + i}";
+        }
+
+        // Four lookups a domain controller doesn't answer hold every slot after their saves gave up.
+        using var gate = new ManualResetEventSlim(false);
+        _groupLookup.Gate = gate;
+        await InvalidGroupsAsync(admin, new { name = "Held", groups = names[..4] });
+        while (_groupLookup.Calls < 4)
+        {
+            await Task.Delay(20, Ct);
+        }
+
+        Assert.Contains(
+            @"CORP\Crew 5: couldn't look up its SID (no lookup could start within 0.25 s",
+            await InvalidGroupsAsync(admin, new { name = "Fifth", groups = new[] { names[4] } }),
+            StringComparison.Ordinal);
+
+        // Once the slots are free, the fifth isn't asked for nobody; a new save asks it afresh.
+        gate.Set();
+        await Task.Delay(500, Ct);
+        Assert.Equal(4, _groupLookup.Calls);
+        var saved = await admin.PostAsJsonAsync("/api/access-policies", new { name = "Fifth", groups = new[] { names[4] } }, Ct);
+        Assert.Equal(HttpStatusCode.Created, saved.StatusCode);
+        Assert.Equal(5, _groupLookup.Calls);
+    }
+
+    [Fact]
     public async Task A_windows_name_a_sign_in_is_never_matched_by_is_refused_on_save()
     {
         var server = Server(("AutoProvision", "true"));
