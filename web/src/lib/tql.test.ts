@@ -412,6 +412,10 @@ describe('tqlCompletions in piped queries', () => {
     expect(timeKeys('| stats count(*) by time(1h) as `a.b` | stats count(*) by `a.b` | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
     // A time(60m) column is named time(1h), as the server names it, and offered once (Sol r1).
     expect(timeKeys('| stats count(*) by time(60m) | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    // fields ... as hides it too; Time(1h) and time(120s) columns are offered once, as the server names them (Opus r1).
+    expect(timeKeys('| stats count(*) as n by time(1h) as t | fields n as t | stats sum(t) as m by t | stats count(*) by ‸')).toEqual([])
+    expect(timeKeys('| stats count(*) as n by Time(1h) | stats count(*) by ‸')).toEqual(['time(1h)', 'time(1d)'])
+    expect(timeKeys('| stats count(*) as n by time(120s) | stats count(*) by ‸')).toEqual(['time(2m)', 'time(1h)'])
   })
 
   it('offers the fields earlier stages give, alongside properties', () => {
