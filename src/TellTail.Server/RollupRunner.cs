@@ -682,9 +682,10 @@ public sealed class RollupJob(RollupRunner runner, ILeaderElection leadership, I
 /// Notes, on every node, the hours of events committed late: stamped more than half of <see cref="RollupOptions.Lag"/>
 /// before they were committed, so a rollup may have been built past them. On whatever <see cref="RollupOptions.Enabled"/>
 /// says (an ingest-only node, or rollups off for a while: the hours are built again once the leader builds). Off the
-/// ingest path: the hours, each with where in it its earliest late event is, are kept in memory and saved
-/// (<see cref="RollupLateHour"/>) every <see cref="FlushInterval"/> (<see cref="RollupLateEventsSaver"/>) for the leader's
-/// runner, which builds them again from there. A node that stops between a commit and the next save loses those notes
+/// ingest path (noted just after the ingest is acknowledged: <see cref="BatchWriter"/> runs its listeners then): the
+/// hours, each with where in it its earliest late event is, are kept in memory and saved (<see cref="RollupLateHour"/>)
+/// every <see cref="FlushInterval"/> (<see cref="RollupLateEventsSaver"/>) for the leader's runner, which builds them
+/// again from there. A node that stops between a commit and the next save loses those notes
 /// (rebuild the rollup to count such events).
 /// </summary>
 public sealed partial class RollupLateEvents(IServiceScopeFactory scopes, IOptions<RollupOptions> options, TimeProvider time, ILogger<RollupLateEvents> logger)
