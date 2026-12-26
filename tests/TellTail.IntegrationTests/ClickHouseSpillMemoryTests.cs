@@ -274,12 +274,17 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
 
         // A spilled set still counts 16 bytes an id against the cap (council r1, r2): at the
         // 1 MiB minimum, spilling at 512 KiB, these 120,000 traces are still refused, the same 400 (26.11 took 50,000 and
-        // refused 80,000 so, against 8,000 and 9,000 in memory).
+        // refused 80,000 so, against 8,000 and 9,000 in memory), after the set spilled (council r3: its parts, in the
+        // failed query's row).
         if (SpillsCandidateSets)
         {
             store.TraceSpillBytes = 1L << 20;
+            var sent = "";
+            store.TraceSearchSent = (id, _) => sent = id;
             var refused = await Assert.ThrowsAsync<QueryTooLargeException>(() => store.ListTracesAsync(search, Ct));
+            store.TraceSearchSent = null;
             Assert.Equal(ClickHouseEventStore.TooManyTraces, refused.Message);
+            Assert.True(await RefusedSetPartsAsync(connectionString, sent) > 0, $"The refused search {sent} didn't spill its set.");
         }
     }
 
@@ -1000,6 +1005,33 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         var since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
         var result = JsonSerializer.Serialize(await read());
         return (result, Assert.Single(await ClickHouseQueryLog.SpillsAsync(client, since, spillBytes, expected: 1, Ct, dispose: false)));
+    }
+
+    // The parts of IN sets a failed query wrote (ExternalSetWritePart in its query_log exception row: 26.11 logs a set
+    // refused as it is built, in CreatingSetsTransform, as ExceptionBeforeStart), read again
+    // for up to 10 seconds until the row is there.
+    private static async Task<long> RefusedSetPartsAsync(string connectionString, string queryId)
+    {
+        using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
+        var parameters = new ClickHouse.Driver.ADO.Parameters.ClickHouseParameterCollection();
+        parameters.AddParameter("id", queryId);
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
+            var parts = await client.ExecuteScalarAsync(
+                """
+                SELECT ProfileEvents['ExternalSetWritePart'] FROM system.query_log
+                WHERE type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing') AND query_id = {id:String} LIMIT 1
+                """,
+                parameters, null, Ct);
+            if (parts is not null and not DBNull || waited.Elapsed >= TimeSpan.FromSeconds(10))
+            {
+                return parts is null or DBNull ? 0 : Convert.ToInt64(parts, CultureInfo.InvariantCulture);
+            }
+
+            await Task.Delay(200, Ct);
+        }
     }
 
     private async Task<(ClickHouseEventStore Store, string ConnectionString)> OpenAsync()
