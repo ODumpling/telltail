@@ -500,6 +500,16 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         var admitted = await Task.WhenAll(Enumerable.Range(0, 3 * TenantRegistry.MaxFailedSignIns).Select(_ => registry.AdmitCodeAsync(ann.Id, 0, Ct)));
         Assert.Equal(TenantRegistry.MaxFailedSignIns, admitted.Count(a => a));
         Assert.NotNull((await registry.FindSuperAdminAsync(ann.Id, Ct))!.LockedUntil);
+
+        // Wrong passwords counted meanwhile don't cut a longer lock short.
+        await ExecuteAsync(settings, $"""UPDATE {Schema}."SuperAdmins" SET "LockedUntil" = now() + interval '1 day' WHERE "Id" = {ann.Id}""");
+        var codeLock = (await registry.FindSuperAdminAsync(ann.Id, Ct))!.LockedUntil;
+        for (var i = 0; i < TenantRegistry.MaxFailedSignIns; i++)
+        {
+            await registry.CountFailedSignInAsync(ann.Id, Ct);
+        }
+
+        Assert.Equal(codeLock, (await registry.FindSuperAdminAsync(ann.Id, Ct))!.LockedUntil);
         Assert.Equal("ann", (await registry.RemoveSuperAdminAsync(ann.Id, Ct)).Removed?.UserName);
 
         // Another node is in the middle of making a token (or a session): a removal waits for it, and isn't refused.

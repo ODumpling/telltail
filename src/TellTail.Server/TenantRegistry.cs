@@ -455,9 +455,10 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
     /// <summary>
     /// Counts a wrong password of a super-admin; enough in a row lock them out for <see cref="LockoutTime"/>, always as long:
-    /// anyone who knows the name can make them. Wrong codes are counted apart (<see cref="AdmitCodeAsync"/>).
+    /// anyone who knows the name can make them. Wrong codes are counted apart (<see cref="AdmitCodeAsync"/>), and a longer
+    /// lock of theirs stays: a wrong password checked while one was set mustn't cut it short.
     /// </summary>
-    private async Task CountFailedSignInAsync(int id, CancellationToken cancellationToken)
+    internal async Task CountFailedSignInAsync(int id, CancellationToken cancellationToken)
     {
         // Counted in the database: attempts at once on several nodes all count.
         await using var db = Open();
@@ -465,7 +466,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         await rows.ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, a => a.FailedSignIns + 1), cancellationToken);
         DateTimeOffset? until = time.GetUtcNow() + LockoutTime;
         await rows.Where(a => a.FailedSignIns >= MaxFailedSignIns)
-            .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, until), cancellationToken);
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, a => a.LockedUntil > until ? a.LockedUntil : until), cancellationToken);
     }
 
     /// <summary>Longest a run of two-factor lockouts (<see cref="SuperAdmin.TwoFactorLockouts"/>) grows to.</summary>

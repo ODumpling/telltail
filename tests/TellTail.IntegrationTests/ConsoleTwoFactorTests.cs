@@ -163,6 +163,25 @@ public sealed class ConsoleTwoFactorTests : IAsyncDisposable
             Assert.InRange(admin.LockedUntil!.Value, _clock.GetUtcNow() + TenantRegistry.LockoutTime - TimeSpan.FromSeconds(30), _clock.GetUtcNow() + TenantRegistry.LockoutTime);
             _clock.Advance(TenantRegistry.LockoutTime);
         }
+
+        // Nor does one cut a code lockout short: here the fifth wrong password is counted after the fifth wrong code (checking
+        // its hash, it read the row before the code locked it).
+        for (var i = 1; i < TenantRegistry.MaxFailedSignIns; i++)
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, (await browser.PostAsJsonAsync("/api/console/session", wrongPassword, Ct)).StatusCode);
+        }
+
+        for (var i = 0; i < TenantRegistry.MaxFailedSignIns; i++)
+        {
+            Assert.True(await registry.AdmitCodeAsync(1, 3, Ct));
+        }
+
+        var locked = (await registry.FindSuperAdminAsync(1, Ct))!.LockedUntil;
+        Assert.InRange(locked!.Value, _clock.GetUtcNow() + TenantRegistry.CodeLockoutTime(3) - TimeSpan.FromSeconds(30), _clock.GetUtcNow() + TenantRegistry.CodeLockoutTime(3));
+        await registry.CountFailedSignInAsync(1, Ct);
+        var after = (await registry.FindSuperAdminAsync(1, Ct))!;
+        Assert.Equal(0, after.FailedSignIns);
+        Assert.Equal(locked, after.LockedUntil);
     }
 
     [Fact]
