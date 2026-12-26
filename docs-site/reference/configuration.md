@@ -350,7 +350,27 @@ See [Tenants](/operations/tenants). Read at startup.
 | `Tenants:Console:Oidc:RequireHttpsMetadata` | `true` | `false` only for a provider on plain HTTP in local testing |
 | `Tenants:Console:Oidc:GroupClaim` | `groups` | ID token claim holding the user's groups |
 | `Tenants:Console:Oidc:SuperAdminGroups` | — | List of `GroupClaim` values that make someone a super-admin (`Tenants:Console:Oidc:SuperAdminGroups:0=telltail-super-admins`), checked at every sign-in. Required with `Authority`: the server doesn't start without one |
-| `Tenants:Console:RequireTwoFactor` | `false` | Super-admins with a password must sign in with [two factors](/operations/tenants#two-factor-sign-in): one without is asked to set it up at their next sign-in, and can do nothing else until then, nor can their access tokens; single sign-on's super-admins are left to their identity provider |
+| `Tenants:Console:Saml:IdpMetadataUrl` | — | HTTPS URL of the identity provider's SAML metadata, for the super-admins' [SAML single sign-on](/operations/tenants#with-saml). Setting it (or `IdpSsoUrl`) turns it on; the console's own, apart from `Auth:Saml` |
+| `Tenants:Console:Saml:IdpMetadataRefreshInterval` | `01:00:00` | How long fetched metadata is used before it is fetched again, as `Auth:Saml:IdpMetadataRefreshInterval` |
+| `Tenants:Console:Saml:IdpEntityId` | — | The identity provider's entity ID; required without metadata, checked against it with |
+| `Tenants:Console:Saml:IdpSsoUrl` | — | Without metadata: the identity provider's single sign-on URL (HTTP-Redirect binding) |
+| `Tenants:Console:Saml:IdpCertificate` | — | The identity provider's signing certificate(s), PEM or base64 DER; required without metadata, trusted instead of the metadata's with it |
+| `Tenants:Console:Saml:IdpCertificateFile` | — | File holding `IdpCertificate` instead |
+| `Tenants:Console:Saml:BaseUrl` | — | The console's public URL as browsers reach it; unset, `https://admin.<BaseDomain>`. Its host must be the console's |
+| `Tenants:Console:Saml:EntityId` | — | The console's entity ID at the identity provider; unset, `{BaseUrl}/api/console/saml/metadata`. Never one a tenant's `Auth:Saml:EntityId` sets |
+| `Tenants:Console:Saml:DisplayName` | `SAML single sign-on` | Sign-in button text: "Sign in with …" |
+| `Tenants:Console:Saml:NameIdFormat` | `urn:oasis:names:tc:SAML:2.0:nameid-format:persistent` | NameID format asked for, and the only one accepted (empty: any but transient), as `Auth:Saml:NameIdFormat` |
+| `Tenants:Console:Saml:AllowUnspecifiedNameIdFormat` | `false` | Also accept a NameID with no format, or the unspecified one, as `Auth:Saml:AllowUnspecifiedNameIdFormat` |
+| `Tenants:Console:Saml:UserNameAttribute` | — | Attribute naming a new super-admin; unset, the `EmailAttribute`, else the NameID. Only a name: never matched to an account |
+| `Tenants:Console:Saml:EmailAttribute` | `email` | Attribute giving a new super-admin's email, their name without `UserNameAttribute` |
+| `Tenants:Console:Saml:GroupAttribute` | `groups` | Attribute holding the user's groups |
+| `Tenants:Console:Saml:SuperAdminGroups` | — | List of `GroupAttribute` values that make someone a super-admin (`Tenants:Console:Saml:SuperAdminGroups:0=telltail-super-admins`), checked at every sign-in. Required: the server doesn't start without one |
+| `Tenants:Console:Saml:ClockSkew` | `00:02:00` | Clock difference allowed with the identity provider (at most 10 minutes) |
+| `Tenants:Console:Saml:AllowSha1` | `false` | Accept SHA-1 signatures, which can be forged with enough effort |
+| `Tenants:Console:Saml:CertificateFile` | — | PFX file with the console's own certificate and RSA key: decrypts encrypted assertions, signs requests with `SignAuthnRequests`; published in its metadata |
+| `Tenants:Console:Saml:CertificatePassword` | — | Password of `CertificateFile`; prefer an environment variable |
+| `Tenants:Console:Saml:SignAuthnRequests` | `false` | Sign sign-in requests with `CertificateFile` |
+| `Tenants:Console:RequireTwoFactor` | `false` | Super-admins with a password must sign in with [two factors](/operations/tenants#two-factor-sign-in): one without is asked to set it up at their next sign-in, and can do nothing else until then, nor can their access tokens; single sign-on's super-admins (OIDC or SAML) have no password, and are left to their identity provider |
 | `Tenants:DatabaseUsers:Enabled` | `false` | In scaled mode, each tenant opens its PostgreSQL and ClickHouse databases as a [user of its own](/operations/tenants#database-users) that can use only them. Needs the right to make users. The embedded store and SQLite ignore it |
 | `Tenants:DatabaseUsers:Secret` | — | What the tenants' database passwords are derived from (they aren't stored). Required while `DatabaseUsers:Enabled`, at least 32 characters, the same on every node. A new one gives every tenant new passwords: [stop all nodes first](/operations/tenants#database-users) |
 

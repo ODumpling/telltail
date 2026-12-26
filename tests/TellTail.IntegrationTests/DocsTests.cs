@@ -44,6 +44,10 @@ public sealed partial class DocsTests : IAsyncDisposable
         ["Tenants:Console:Oidc:Authority"] = FakeOidcProvider.Issuer,
         ["Tenants:Console:Oidc:ClientId"] = FakeOidcProvider.ClientId,
         ["Tenants:Console:Oidc:SuperAdminGroups:0"] = "super-admins",
+        ["Tenants:Console:Saml:IdpEntityId"] = FakeSamlIdp.EntityId,
+        ["Tenants:Console:Saml:IdpSsoUrl"] = FakeSamlIdp.SsoUrl,
+        ["Tenants:Console:Saml:IdpCertificate"] = FakeSamlIdp.CreateCertificate("idp.test").ExportCertificatePem(),
+        ["Tenants:Console:Saml:SuperAdminGroups:0"] = "super-admins",
     });
 
     public ValueTask DisposeAsync() => _server.DisposeAsync();

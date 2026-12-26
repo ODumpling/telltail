@@ -12,7 +12,8 @@ namespace TellTail.Server;
 /// <list type="bullet">
 /// <item>a password (<c>POST /api/console/session</c>); for one with two-factor sign-in (<see cref="ConsoleTwoFactor"/>) it
 /// answers with a challenge instead, and the code comes next (<c>POST /api/console/session/two-factor</c>);</item>
-/// <item>single sign-on (<see cref="ConsoleOidc"/>), where the identity provider asks for its own second factor.</item>
+/// <item>single sign-on (<see cref="ConsoleOidc"/>, <see cref="ConsoleSaml"/>), where the identity provider asks for its own
+/// second factor: its super-admins have no password, so none of the console's.</item>
 /// </list>
 /// Where <see cref="ConsoleOptions.RequireTwoFactor"/> is set, a password alone signs in to a session that can only set two
 /// factors up (<see cref="SettingUpPolicy"/>), or sign out.

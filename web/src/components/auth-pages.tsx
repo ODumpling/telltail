@@ -67,6 +67,7 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
   const navigate = useNavigate()
   const mounted = useMounted()
   const target = redirect && isConsolePath(redirect) ? redirect : consoleHome
+  const sso = console.sso ?? []
   // After the right password of one with two-factor sign-in: what goes back with their code.
   const [challenge, setChallenge] = useState<ConsoleChallenge | null>(null)
   const [ranOut, setRanOut] = useState<string | null>(null)
@@ -139,11 +140,13 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
           <code className="font-mono">TellTail.Server tenants super-admin add &lt;name&gt;</code>.
         </p>
       )}
-      {console.sso && (
+      {sso.length > 0 && (
         <>
-          <Button asChild variant="outline">
-            <a href={consoleSsoHref(console.sso, target)}>Sign in with {console.sso.displayName}</a>
-          </Button>
+          {sso.map((provider) => (
+            <Button key={provider.loginUrl} asChild variant="outline">
+              <a href={consoleSsoHref(provider, target)}>Sign in with {provider.displayName}</a>
+            </Button>
+          ))}
           <div className="flex items-center gap-3 text-xs text-muted-foreground">
             <span className="h-px flex-1 bg-border" />
             or use your super-admin password
@@ -154,7 +157,7 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
       <CredentialsForm
         label="Sign in"
         submitLabel="Sign in"
-        autoFocus={!console.sso}
+        autoFocus={sso.length === 0}
         pending={mutation.isPending}
         error={formError ?? ranOut ?? (ssoError ? consoleSsoErrors[ssoError] : null)}
         onSubmit={(credentials) => mutation.mutate(credentials)}

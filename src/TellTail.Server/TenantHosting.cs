@@ -45,6 +45,8 @@ public static class TenantHosting
             throw new InvalidOperationException(string.Join(" ", problems));
         }
 
+        options.Console.Saml.Resolve(TenantOptions.NormalizeHost(options.BaseDomain)!, builder.Environment.ContentRootPath, builder.Configuration);
+
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(sp => new TenantStorage(sp.GetRequiredService<IConfiguration>(), EventStorage.ResolveDataPath(sp)));
         builder.Services.AddSingleton<TenantRegistry>();

@@ -100,26 +100,30 @@ export type AuthState = {
 
 /**
  * The console's sign-in: `user`, the super-admin signed in; `baseDomain`, which tenants' host names end with;
- * `noSuperAdmins`, nobody can sign in yet (the first one is added on the server); `sso`, the console's own single sign-on,
- * when it is set up; `requireTwoFactor`, super-admins with a password must sign in with two factors.
+ * `noSuperAdmins`, nobody can sign in yet (the first one is added on the server); `sso`, the console's own ways of single
+ * sign-on that are set up (OIDC, then SAML), each a button; `requireTwoFactor`, super-admins with a password must sign in
+ * with two factors.
  */
 export type ConsoleState = {
   user: ConsoleUser | null
   baseDomain: string
   noSuperAdmins: boolean
-  sso?: { displayName: string; loginUrl: string } | null
+  sso?: ConsoleSso[] | null
   requireTwoFactor?: boolean
 }
 
+/** A way of the console's single sign-on: "Sign in with `displayName`" starts at `loginUrl`. */
+export type ConsoleSso = { displayName: string; loginUrl: string }
+
 /**
- * A signed-in super-admin. `external`: with single sign-on, so without a password, access tokens or the console's
- * two-factor sign-in. `twoFactor`: signs in with a code of an authenticator app too. `twoFactorSetupRequired`: must set
- * that up before anything else (`Tenants:Console:RequireTwoFactor`).
+ * A signed-in super-admin. `external`: with single sign-on (OIDC or SAML), so without a password, access tokens or the
+ * console's two-factor sign-in. `twoFactor`: signs in with a code of an authenticator app too.
+ * `twoFactorSetupRequired`: must set that up before anything else (`Tenants:Console:RequireTwoFactor`).
  */
 export type ConsoleUser = { userName: string; external?: boolean; twoFactor?: boolean; twoFactorSetupRequired?: boolean }
 
 /** Starts the console's single sign-on (a full-page navigation); comes back to `returnUrl`, one of its pages. */
-export function consoleSsoHref(sso: { loginUrl: string }, returnUrl: string): string {
+export function consoleSsoHref(sso: Pick<ConsoleSso, 'loginUrl'>, returnUrl: string): string {
   return `${sso.loginUrl}?returnUrl=${encodeURIComponent(returnUrl)}`
 }
 

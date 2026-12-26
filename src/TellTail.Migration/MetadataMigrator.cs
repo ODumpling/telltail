@@ -56,7 +56,9 @@ public static class MetadataMigrator
     /// Copies the tenant registry (SQLite) into PostgreSQL as <see cref="CopyToPostgresAsync"/> copies metadata: tenants,
     /// super-admins, their access tokens and the audit log, but not their browser sessions (they sign in again) nor the
     /// console's single sign-on keys (<see cref="ConsoleProtectionKey"/>: maybe bound to this machine, and made again as the
-    /// server starts, in turn on every node; they only protect cookies of a sign-in under way). Without those keys, the key
+    /// server starts, in turn on every node; they only protect cookies of a sign-in under way), nor the SAML messages its
+    /// single sign-on used (<see cref="ConsoleSamlMessage"/>: none can be used again without a sign-in under way, which those
+    /// keys protect). Without those keys, the key
     /// of each super-admin's authenticator app (encrypted with them) can't come along either; their recovery codes (hashes)
     /// do, and one of them lets them set it up again, before anything else. Refuses (<see cref="TargetNotEmptyException"/>) a target that lists tenants unless <paramref name="overwrite"/>.
     /// </summary>
@@ -64,7 +66,7 @@ public static class MetadataMigrator
         SqliteTenantRegistryDbContext source, PostgresTenantRegistryDbContext target, bool overwrite, CancellationToken cancellationToken = default) =>
         CopyAsync(source, target, overwrite ? null : TenantsListedAsync, static row => row switch
         {
-            SuperAdminToken { Kind: SuperAdminTokenKind.Session } or ConsoleProtectionKey => false,
+            SuperAdminToken { Kind: SuperAdminTokenKind.Session } or ConsoleProtectionKey or ConsoleSamlMessage => false,
             SuperAdmin admin => WithoutTwoFactor(admin),
             _ => true,
         }, cancellationToken);

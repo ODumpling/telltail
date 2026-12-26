@@ -136,10 +136,22 @@ public sealed class SamlOptions
     /// <summary><see cref="CertificateFile"/>, loaded at startup.</summary>
     internal X509Certificate2? Certificate { get; set; }
 
-    /// <summary>Checks the settings, failing startup with what to fix, and fills in the derived values.</summary>
-    internal static void Validate(SamlOptions options, string contentRoot)
+    /// <summary>Where these settings are read from, as messages name them: <see cref="SectionName"/>, or the console's own.</summary>
+    internal string Section { get; init; } = SectionName;
+
+    /// <summary>
+    /// What the sign-in's state and tickets are protected for, after the protectors' own purposes: none for a tenant's, so
+    /// a sign-in under way across an upgrade still completes; the console's own for its single sign-on.
+    /// </summary>
+    internal string[] Purposes { get; init; } = [];
+
+    /// <summary>
+    /// Checks the settings, failing startup with what to fix, and fills in the derived values: the service provider's
+    /// endpoints are under <paramref name="basePath"/> (the console's single sign-on has its own).
+    /// </summary>
+    internal static void Validate(SamlOptions options, string contentRoot, string basePath = SamlAuthentication.BasePath)
     {
-        const string section = SectionName;
+        var section = options.Section;
         if (!string.IsNullOrWhiteSpace(options.IdpMetadataUrl) && !string.IsNullOrWhiteSpace(options.IdpSsoUrl))
         {
             throw new InvalidOperationException($"Set {section}:IdpMetadataUrl or {section}:IdpSsoUrl (with IdpEntityId and IdpCertificate), not both.");
@@ -191,8 +203,8 @@ public sealed class SamlOptions
         }
 
         var root = baseUri.GetLeftPart(UriPartial.Path).TrimEnd('/');
-        options.AcsUrl = root + SamlAuthentication.AcsPath;
-        options.MetadataUrl = root + SamlAuthentication.MetadataPath;
+        options.AcsUrl = $"{root}{basePath}/acs";
+        options.MetadataUrl = $"{root}{basePath}/metadata";
         options.EntityId = string.IsNullOrWhiteSpace(options.EntityId) ? options.MetadataUrl : options.EntityId.Trim();
 
         options.NameIdFormat = options.NameIdFormat?.Trim() ?? "";
@@ -268,7 +280,7 @@ public sealed class SamlOptions
 
     private static List<X509Certificate2> ReadIdpCertificates(SamlOptions options, string contentRoot)
     {
-        const string section = SectionName;
+        var section = options.Section;
         if (!string.IsNullOrWhiteSpace(options.IdpCertificate) && !string.IsNullOrWhiteSpace(options.IdpCertificateFile))
         {
             throw new InvalidOperationException($"Set {section}:IdpCertificate or {section}:IdpCertificateFile, not both.");

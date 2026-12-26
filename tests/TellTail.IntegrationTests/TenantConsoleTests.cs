@@ -427,7 +427,8 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         await server.ConsoleAsync();
         var anonymous = server.At(Tenancy.ConsoleHost);
         var console = (await anonymous.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct)).GetProperty("console");
-        Assert.Equal(("Corp SSO", "/api/console/oidc/login"), (console.GetProperty("sso").GetProperty("displayName").GetString(), console.GetProperty("sso").GetProperty("loginUrl").GetString()));
+        var sso = Assert.Single(console.GetProperty("sso").EnumerateArray());
+        Assert.Equal(("Corp SSO", "/api/console/oidc/login"), (sso.GetProperty("displayName").GetString(), sso.GetProperty("loginUrl").GetString()));
         Assert.False(console.GetProperty("noSuperAdmins").GetBoolean());
 
         // A password super-admin of the same name is never linked to: the new one is dana-2.

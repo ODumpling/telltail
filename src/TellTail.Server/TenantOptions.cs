@@ -116,7 +116,7 @@ public sealed partial class TenantOptions
             yield return $"Tenants:MemoryBytes must be at least {StorageOptions.MinMemoryBytes} (640 MiB): sealing a tenant's events needs about that much.";
         }
 
-        foreach (var problem in Console.Oidc.Problems())
+        foreach (var problem in Console.Oidc.Problems().Concat(Console.Saml.Problems(domain)))
         {
             yield return problem;
         }
@@ -149,10 +149,12 @@ public sealed class ConsoleOptions
 {
     public ConsoleOidcOptions Oidc { get; set; } = new();
 
+    public ConsoleSamlOptions Saml { get; set; } = new();
+
     /// <summary>
     /// Super-admins with a password must sign in with a code of an authenticator app too (<see cref="ConsoleTwoFactor"/>): one
     /// who hasn't set it up is asked to at their next sign-in, and can do nothing else until then, nor can their access
-    /// tokens. Single sign-on's super-admins are left to their identity provider.
+    /// tokens. Single sign-on's super-admins (OIDC or SAML) have no password, and are left to their identity provider.
     /// </summary>
     public bool RequireTwoFactor { get; set; }
 }
@@ -224,6 +226,164 @@ public sealed class ConsoleOidcOptions
             yield return $"{Section}:CallbackPath must be a path, starting with /.";
         }
     }
+
+    /// <summary><see cref="SuperAdminGroups"/> without blanks.</summary>
+    internal IReadOnlySet<string> Groups =>
+        (SuperAdminGroups ?? []).Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()).ToHashSet(StringComparer.Ordinal);
+}
+
+/// <summary>
+/// <c>Tenants:Console:Saml:*</c>: SAML 2.0 single sign-on for super-admins (<see cref="ConsoleSaml"/>), on by setting
+/// <see cref="IdpMetadataUrl"/> or <see cref="IdpSsoUrl"/>. The console's own, apart from <c>Auth:Saml</c> (a tenant's, the
+/// default one's included): its own identity provider, certificates, entity ID and endpoints on the console's host, so a
+/// tenant's identity provider never signs anyone in here. The settings it shares with <c>Auth:Saml</c> mean the same.
+/// </summary>
+public sealed class ConsoleSamlOptions
+{
+    // Not SectionName: bound as part of TenantOptions, not on its own.
+    internal const string Section = "Tenants:Console:Saml";
+
+    /// <summary>HTTPS URL of the identity provider's SAML metadata, fetched at the first sign-in and every <see cref="IdpMetadataRefreshInterval"/>.</summary>
+    public string? IdpMetadataUrl { get; set; }
+
+    public TimeSpan IdpMetadataRefreshInterval { get; set; } = TimeSpan.FromHours(1);
+
+    /// <summary>The identity provider's entity ID; required without metadata, checked against it with.</summary>
+    public string? IdpEntityId { get; set; }
+
+    /// <summary>Without metadata: the identity provider's single sign-on URL for the HTTP-Redirect binding.</summary>
+    public string? IdpSsoUrl { get; set; }
+
+    /// <summary>The identity provider's signing certificate(s), PEM or base64 DER; required without metadata.</summary>
+    public string? IdpCertificate { get; set; }
+
+    public string? IdpCertificateFile { get; set; }
+
+    /// <summary>The console's public URL as browsers reach it. Default: <c>https://admin.&lt;BaseDomain&gt;</c>; its host must be that.</summary>
+    public string? BaseUrl { get; set; }
+
+    /// <summary>The console's entity ID at the identity provider. Default: <c>{BaseUrl}/api/console/saml/metadata</c>.</summary>
+    public string? EntityId { get; set; }
+
+    /// <summary>Shown on the console's sign-in page as "Sign in with ...".</summary>
+    public string DisplayName { get; set; } = "SAML single sign-on";
+
+    /// <summary>NameID format asked for, and the only one accepted (empty: any but transient).</summary>
+    public string NameIdFormat { get; set; } = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";
+
+    public bool AllowUnspecifiedNameIdFormat { get; set; }
+
+    /// <summary>Attribute naming a new super-admin (unset: their email, else the NameID). Only a name: never matched to an account.</summary>
+    public string? UserNameAttribute { get; set; }
+
+    /// <summary>Attribute giving a new super-admin's email, which names them when <see cref="UserNameAttribute"/> doesn't.</summary>
+    public string? EmailAttribute { get; set; } = "email";
+
+    /// <summary>Attribute holding the user's groups, matched against <see cref="SuperAdminGroups"/>.</summary>
+    public string GroupAttribute { get; set; } = "groups";
+
+    /// <summary>Values of <see cref="GroupAttribute"/> that make someone a super-admin, checked at every sign-in. Required: never everyone at the provider.</summary>
+    public string[]? SuperAdminGroups { get; set; }
+
+    public TimeSpan ClockSkew { get; set; } = TimeSpan.FromMinutes(2);
+
+    public bool AllowSha1 { get; set; }
+
+    /// <summary>PFX file with the console's own certificate and key: decrypts encrypted assertions, and signs requests with <see cref="SignAuthnRequests"/>.</summary>
+    public string? CertificateFile { get; set; }
+
+    public string? CertificatePassword { get; set; }
+
+    public bool SignAuthnRequests { get; set; }
+
+    public bool Enabled => !string.IsNullOrWhiteSpace(IdpMetadataUrl) || !string.IsNullOrWhiteSpace(IdpSsoUrl);
+
+    /// <summary>The protocol's settings (<see cref="Resolve"/>), once the server checked them at startup; null while off.</summary>
+    internal SamlOptions? Protocol { get; private set; }
+
+    /// <summary>What is wrong with the settings, if anything, for the console of <paramref name="domain"/>.</summary>
+    internal IEnumerable<string> Problems(string domain)
+    {
+        if (!Enabled)
+        {
+            yield break;
+        }
+
+        if (Groups.Count == 0)
+        {
+            yield return $"{Section}:SuperAdminGroups must name at least one group ({Section}:SuperAdminGroups:0): "
+                + "without, everyone the identity provider knows would be a super-admin.";
+        }
+
+        if (string.IsNullOrWhiteSpace(GroupAttribute))
+        {
+            yield return $"{Section}:GroupAttribute must name the attribute that holds a user's groups.";
+        }
+
+        var console = $"{Tenant.ConsoleSlug}.{domain}";
+        if (!string.IsNullOrWhiteSpace(BaseUrl)
+            && Uri.TryCreate(BaseUrl.Trim(), UriKind.Absolute, out var url)
+            && url.Scheme is "https" or "http"
+            && !string.Equals(TenantOptions.NormalizeHost(url.Host), console, StringComparison.Ordinal))
+        {
+            yield return $"{Section}:BaseUrl must be the console's own address, at {console} (not '{BaseUrl}'): its identity provider sends people back there.";
+        }
+    }
+
+    /// <summary>
+    /// Checks the protocol's settings as <c>Auth:Saml</c>'s are, with the console's endpoints, and keeps them
+    /// (<see cref="Protocol"/>); the console's entity ID must be none a tenant's service provider uses in
+    /// <paramref name="configuration"/> (the server's <c>Auth:Saml</c>, and each tenant's).
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The settings can't be used: the server doesn't start.</exception>
+    internal void Resolve(string domain, string contentRoot, IConfiguration configuration)
+    {
+        if (!Enabled)
+        {
+            return;
+        }
+
+        var protocol = new SamlOptions
+        {
+            Section = Section,
+            Purposes = ["console"],
+            IdpMetadataUrl = IdpMetadataUrl,
+            IdpMetadataRefreshInterval = IdpMetadataRefreshInterval,
+            IdpEntityId = IdpEntityId,
+            IdpSsoUrl = IdpSsoUrl,
+            IdpCertificate = IdpCertificate,
+            IdpCertificateFile = IdpCertificateFile,
+            BaseUrl = string.IsNullOrWhiteSpace(BaseUrl) ? $"https://{Tenant.ConsoleSlug}.{domain}" : BaseUrl,
+            EntityId = EntityId,
+            DisplayName = DisplayName,
+            NameIdFormat = NameIdFormat,
+            AllowUnspecifiedNameIdFormat = AllowUnspecifiedNameIdFormat,
+            UserNameAttribute = UserNameAttribute,
+            EmailAttribute = EmailAttribute,
+            RoleAttribute = GroupAttribute.Trim(),
+            ClockSkew = ClockSkew,
+            AllowSha1 = AllowSha1,
+            CertificateFile = CertificateFile,
+            CertificatePassword = CertificatePassword,
+            SignAuthnRequests = SignAuthnRequests,
+        };
+        SamlOptions.Validate(protocol, contentRoot, ConsoleSaml.BasePath);
+        if (TenantEntityIds(configuration).FirstOrDefault(id => string.Equals(id, protocol.EntityId, StringComparison.Ordinal)) is { } taken)
+        {
+            throw new InvalidOperationException(
+                $"{Section}:EntityId {taken} is a tenant's own (Auth:Saml:EntityId): the console needs one of its own, or assertions meant for one could be meant for the other.");
+        }
+
+        Protocol = protocol;
+    }
+
+    /// <summary>The entity IDs tenants' SAML sign-in sets: the server's (the default tenant's), and those of <c>Tenants:Settings:&lt;slug&gt;</c>.</summary>
+    private static IEnumerable<string> TenantEntityIds(IConfiguration configuration) =>
+        new[] { configuration.GetSection(SamlOptions.SectionName) }
+            .Concat(configuration.GetSection("Tenants:Settings").GetChildren().Select(tenant => tenant.GetSection(SamlOptions.SectionName)))
+            .Select(saml => saml["EntityId"]?.Trim())
+            .OfType<string>()
+            .Where(id => id.Length > 0);
 
     /// <summary><see cref="SuperAdminGroups"/> without blanks.</summary>
     internal IReadOnlySet<string> Groups =>
