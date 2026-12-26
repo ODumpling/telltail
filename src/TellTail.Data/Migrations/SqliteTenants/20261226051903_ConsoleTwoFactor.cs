@@ -11,6 +11,13 @@ namespace TellTail.Data.Migrations.SqliteTenants
         protected override void Up(MigrationBuilder migrationBuilder)
         {
             migrationBuilder.AddColumn<bool>(
+                name: "SecondFactor",
+                table: "Tokens",
+                type: "INTEGER",
+                nullable: false,
+                defaultValue: false);
+
+            migrationBuilder.AddColumn<bool>(
                 name: "MustSetUpTwoFactor",
                 table: "SuperAdmins",
                 type: "INTEGER",
@@ -36,6 +43,13 @@ namespace TellTail.Data.Migrations.SqliteTenants
                 type: "TEXT",
                 maxLength: 1024,
                 nullable: true);
+
+            migrationBuilder.AddColumn<long>(
+                name: "TwoFactorUses",
+                table: "SuperAdmins",
+                type: "INTEGER",
+                nullable: false,
+                defaultValue: 0L);
 
             migrationBuilder.CreateTable(
                 name: "RecoveryCodes",
@@ -71,6 +85,10 @@ namespace TellTail.Data.Migrations.SqliteTenants
                 name: "RecoveryCodes");
 
             migrationBuilder.DropColumn(
+                name: "SecondFactor",
+                table: "Tokens");
+
+            migrationBuilder.DropColumn(
                 name: "MustSetUpTwoFactor",
                 table: "SuperAdmins");
 
@@ -84,6 +102,10 @@ namespace TellTail.Data.Migrations.SqliteTenants
 
             migrationBuilder.DropColumn(
                 name: "TwoFactorSecret",
+                table: "SuperAdmins");
+
+            migrationBuilder.DropColumn(
+                name: "TwoFactorUses",
                 table: "SuperAdmins");
         }
     }

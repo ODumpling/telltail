@@ -59,10 +59,10 @@ internal static class ConsoleSignIn
     {
         var name = request.UserName?.Trim() ?? "";
         var (result, admin) = await registry.CheckPasswordAsync(name, request.Password ?? "", cancellationToken);
-        if (result == SuperAdminSignIn.Succeeded && admin!.TwoFactor)
+        if (result == SuperAdminSignIn.Succeeded && ConsoleTwoFactor.AsksForCode(admin!))
         {
             // Nothing recorded yet: the code decides.
-            return TypedResults.Ok(new ChallengeDto(await twoFactor.ChallengeAsync(admin, cancellationToken), ConsoleTwoFactor.ChallengeLifetime.TotalSeconds));
+            return TypedResults.Ok(new ChallengeDto(twoFactor.Challenge(admin!), ConsoleTwoFactor.ChallengeLifetime.TotalSeconds));
         }
 
         var secret = result == SuperAdminSignIn.Succeeded ? await registry.CreateSessionAsync(admin!, cancellationToken) : null;
@@ -82,7 +82,7 @@ internal static class ConsoleSignIn
                 detail: LockoutDetail);
         }
 
-        var setupRequired = options.Console.RequireTwoFactor || admin!.MustSetUpTwoFactor;
+        var setupRequired = options.Console.RequireTwoFactor;
         await StartSessionAsync(http, admin!, secret, setupRequired ? "Password; must set up two-factor sign-in" : null, auth.Value, audit, cancellationToken);
         return TypedResults.Ok(new SuperAdminName(admin!.UserName, External: false, TwoFactor: false, TwoFactorSetupRequired: setupRequired));
     }
@@ -106,17 +106,20 @@ internal static class ConsoleSignIn
             return TypedResults.Problem(statusCode: StatusCodes.Status401Unauthorized, title: InvalidCodeTitle, detail: LockoutDetail);
         }
 
-        if (await registry.CreateSessionAsync(admin, cancellationToken) is not { } secret)
+        if (await registry.CreateSessionAsync(admin, cancellationToken, secondFactor: true) is not { } secret)
         {
             await audit.RecordAsync(TenantAuditActions.SignIn, null, "The password was changed meanwhile", AuditOutcome.Failure, ActorOf(admin), cancellationToken);
             return TypedResults.Problem(statusCode: StatusCodes.Status401Unauthorized, title: InvalidCodeTitle, detail: LockoutDetail);
         }
 
+        // One who must set it up again (a moved registry) signs in with a recovery code they kept, to do that first.
+        var setupRequired = !admin.TwoFactor;
         var details = result == SecondFactor.App
             ? "Password and authenticator code"
-            : $"Password and a recovery code ({await registry.RecoveryCodesLeftAsync(admin.Id, cancellationToken)} left)";
+            : $"Password and a recovery code ({await registry.RecoveryCodesLeftAsync(admin.Id, cancellationToken)} left)"
+                + (setupRequired ? "; must set up two-factor sign-in again" : "");
         await StartSessionAsync(http, admin, secret, details, auth.Value, audit, cancellationToken);
-        return TypedResults.Ok(new SuperAdminName(admin.UserName, External: false, TwoFactor: true, TwoFactorSetupRequired: false));
+        return TypedResults.Ok(new SuperAdminName(admin.UserName, External: false, TwoFactor: admin.TwoFactor, TwoFactorSetupRequired: setupRequired));
     }
 
     /// <summary>

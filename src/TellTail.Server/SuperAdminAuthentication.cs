@@ -62,6 +62,12 @@ internal sealed class SuperAdminAuthentication(
             return AuthenticateResult.Fail("Invalid, expired or revoked sign-in.");
         }
 
+        // A session of one with two-factor sign-in proved it, whichever node (and version) made it.
+        if (kind == SuperAdminTokenKind.Session && admin.TwoFactor && !token.SecondFactor)
+        {
+            return AuthenticateResult.Fail("A session without the second factor.");
+        }
+
         var identity = new ClaimsIdentity(
             [
                 new Claim(ClaimTypes.NameIdentifier, admin.Id.ToString(CultureInfo.InvariantCulture)),

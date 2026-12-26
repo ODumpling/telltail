@@ -489,7 +489,8 @@ internal static class TenantConsole
 
     private static AuditTarget TargetOf(SuperAdminToken token) => new(AuditTargets.AccessToken, token.Id.ToString(CultureInfo.InvariantCulture), token.Name);
 
-    private static SuperAdminDto ToDto(SuperAdmin admin) => new(admin.Id, admin.UserName, admin.CreatedAt, admin.External, admin.TwoFactor);
+    private static SuperAdminDto ToDto(SuperAdmin admin) =>
+        new(admin.Id, admin.UserName, admin.CreatedAt, admin.External, admin.TwoFactor, admin.MustSetUpTwoFactor && !admin.TwoFactor);
 
     private static TokenDto ToDto(SuperAdminToken token) => new(token.Id, token.Name, token.TokenPrefix, token.CreatedAt, token.ExpiresAt);
 
@@ -539,7 +540,8 @@ internal static class TenantConsole
     /// <see cref="External"/>: made by single sign-on, which signs them in; they have no password. <see cref="TwoFactor"/>:
     /// signs in with a code of an authenticator app too.
     /// </summary>
-    internal sealed record SuperAdminDto(int Id, string UserName, DateTimeOffset CreatedAt, bool External, bool TwoFactor);
+    /// <summary><see cref="MustSetUpTwoFactor"/>: theirs was left behind by a moved registry; they set it up again with a recovery code.</summary>
+    internal sealed record SuperAdminDto(int Id, string UserName, DateTimeOffset CreatedAt, bool External, bool TwoFactor, bool MustSetUpTwoFactor);
 
     internal sealed record TokenRequest(string? Name, int? ExpiresInDays);
 

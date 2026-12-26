@@ -166,8 +166,13 @@ public sealed class ConsoleTwoFactorTests : IAsyncDisposable
         browser.DefaultRequestHeaders.Add("Cookie", newCookie);
         Assert.Equal(HttpStatusCode.OK, (await browser.GetAsync("/api/tenants", Ct)).StatusCode);
 
-        // The password checked before makes no session after (it wasn't asked for a code).
+        // The password checked before makes no session after (it wasn't asked for a code); nor does a node that doesn't know
+        // of two-factor sign-in (an older version, during an upgrade): its session gets nowhere.
         Assert.Null(await registry.CreateSessionAsync(checkedBefore, Ct));
+        var oldNode = _server.At(Tenancy.ConsoleHost, cookies: false);
+        var enrolled = (await registry.FindSuperAdminAsync(checkedBefore.Id, Ct))!;
+        oldNode.DefaultRequestHeaders.Add("Cookie", $"{SuperAdminAuthentication.CookieName}={await registry.CreateSessionAsync(enrolled, Ct)}");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await oldNode.GetAsync("/api/tenants", Ct)).StatusCode);
 
         // A code of one app doesn't turn off another, set up meanwhile.
         Assert.False((await registry.RemoveTwoFactorAsync(checkedBefore.Id, Ct, current: "another key")).Had);
@@ -193,6 +198,25 @@ public sealed class ConsoleTwoFactorTests : IAsyncDisposable
         challenge = await ChallengeAsync(browser);
         Assert.Equal(HttpStatusCode.OK, (await CodeAsync(browser, challenge, codes[0])).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await CodeAsync(browser, challenge, codes[1])).StatusCode);
+
+        // Two recovery codes at once with one challenge: one gets in.
+        for (var i = 0; i < 3; i++)
+        {
+            challenge = await ChallengeAsync(browser);
+            var both = await Task.WhenAll(
+                CodeAsync(_server.At(Tenancy.ConsoleHost), challenge, codes[2 + (2 * i)]), CodeAsync(_server.At(Tenancy.ConsoleHost), challenge, codes[3 + (2 * i)]));
+            Assert.Single(both, r => r.StatusCode == HttpStatusCode.OK);
+        }
+
+        // New recovery codes, as many as before, don't bring a used challenge back.
+        challenge = await ChallengeAsync(browser);
+        _clock.Advance(TimeSpan.FromSeconds(Totp.StepSeconds));
+        Assert.Equal(HttpStatusCode.OK, (await CodeAsync(browser, challenge, Code(key))).StatusCode);
+        _clock.Advance(TimeSpan.FromSeconds(Totp.StepSeconds));
+        var renewed = await root.PostAsJsonAsync("/api/console/two-factor/recovery-codes", new { code = Code(key) }, Ct);
+        Assert.Equal(HttpStatusCode.OK, renewed.StatusCode);
+        var newCodes = (await renewed.JsonAsync()).GetProperty("recoveryCodes").EnumerateArray().Select(c => c.GetString()!).ToList();
+        Assert.Equal(HttpStatusCode.BadRequest, (await CodeAsync(browser, challenge, newCodes[0])).StatusCode);
     }
 
     [Fact]

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useBlocker, useNavigate } from '@tanstack/react-router'
 import { Check, Copy, ShieldCheck } from 'lucide-react'
@@ -38,6 +38,8 @@ export function TwoFactorPage() {
   const [notice, setNotice] = useState<string | null>(null)
   // Whether they were made to set it up: once the codes are seen, the console opens.
   const [required] = useState(user?.twoFactorSetupRequired === true)
+  // Whether the recovery codes shown were saved, as they say: then the page may be left without asking.
+  const saved = useRef(false)
 
   // One request at a time: no form opens or closes meanwhile. The state says what is set up now.
   const refresh = () =>
@@ -50,6 +52,7 @@ export function TwoFactorPage() {
     mutationFn: ({ run }: { run: () => Promise<Panel | null>; done?: string; issues?: boolean }) => run(),
     onSuccess: (next, { done }) => {
       if (!mounted()) return
+      if (next?.kind === 'codes') saved.current = false
       setPanel(next)
       setNotice(done ?? null)
     },
@@ -63,10 +66,14 @@ export function TwoFactorPage() {
   const errors = errorsOf(action.error)
 
   // New recovery codes are shown once, on this page: leaving it while they are on their way would lose them (and the old
-  // ones are used up by then), and closing the tab while they are shown asks first.
+  // ones are used up by then), and leaving it (or closing the tab) while they are shown asks first.
   const issuing = action.isPending && action.variables?.issues === true
   useBlocker({
-    shouldBlockFn: () => issuing,
+    shouldBlockFn: () =>
+      issuing ||
+      (panel?.kind === 'codes' &&
+        !saved.current &&
+        !window.confirm('Leave without your new recovery codes? They won’t be shown again, and the ones before them no longer work.')),
     enableBeforeUnload: () => issuing || panel?.kind === 'codes',
   })
 
@@ -115,6 +122,7 @@ export function TwoFactorPage() {
         <RecoveryCodesNotice
           codes={panel.codes}
           onDone={() => {
+            saved.current = true
             show(null)
             if (required) void navigate({ to: consoleHome })
           }}

@@ -153,6 +153,15 @@ export function SuperAdminsPage() {
                         2FA
                       </Badge>
                     )}
+                    {admin.mustSetUpTwoFactor && (
+                      <Badge
+                        variant="outline"
+                        className="ml-2"
+                        title="Their two-factor sign-in was left behind when the registry moved: they set it up again with a recovery code"
+                      >
+                        2FA to set up again
+                      </Badge>
+                    )}
                   </TableCell>
                   <TableCell className="text-xs tabular-nums">
                     <time dateTime={admin.createdAt}>{formatDateTime(admin.createdAt)}</time>
@@ -172,7 +181,7 @@ export function SuperAdminsPage() {
                         </Button>
                       )}
                       {/* Their way back in after losing their app and recovery codes; one's own is turned off with a code. */}
-                      {admin.twoFactor && !you && (
+                      {(admin.twoFactor || admin.mustSetUpTwoFactor) && !you && (
                         <Button
                           variant="outline"
                           size="xs"

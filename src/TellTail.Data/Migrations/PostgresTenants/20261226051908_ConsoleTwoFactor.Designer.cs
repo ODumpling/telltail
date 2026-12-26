@@ -12,7 +12,7 @@ using TellTail.Data.Tenants;
 namespace TellTail.Data.Migrations.PostgresTenants
 {
     [DbContext(typeof(PostgresTenantRegistryDbContext))]
-    [Migration("20261226050620_ConsoleTwoFactor")]
+    [Migration("20261226051908_ConsoleTwoFactor")]
     partial class ConsoleTwoFactor
     {
         /// <inheritdoc />
@@ -160,6 +160,9 @@ namespace TellTail.Data.Migrations.PostgresTenants
                         .HasMaxLength(1024)
                         .HasColumnType("character varying(1024)");
 
+                    b.Property<long>("TwoFactorUses")
+                        .HasColumnType("bigint");
+
                     b.Property<string>("UserName")
                         .IsRequired()
                         .HasMaxLength(100)
@@ -223,6 +226,9 @@ namespace TellTail.Data.Migrations.PostgresTenants
                         .IsRequired()
                         .HasMaxLength(200)
                         .HasColumnType("character varying(200)");
+
+                    b.Property<bool>("SecondFactor")
+                        .HasColumnType("boolean");
 
                     b.Property<int>("SuperAdminId")
                         .HasColumnType("integer");

@@ -145,6 +145,9 @@ namespace TellTail.Data.Migrations.SqliteTenants
                         .HasMaxLength(1024)
                         .HasColumnType("TEXT");
 
+                    b.Property<long>("TwoFactorUses")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("UserName")
                         .IsRequired()
                         .HasMaxLength(100)
@@ -204,6 +207,9 @@ namespace TellTail.Data.Migrations.SqliteTenants
                         .IsRequired()
                         .HasMaxLength(200)
                         .HasColumnType("TEXT");
+
+                    b.Property<bool>("SecondFactor")
+                        .HasColumnType("INTEGER");
 
                     b.Property<int>("SuperAdminId")
                         .HasColumnType("INTEGER");

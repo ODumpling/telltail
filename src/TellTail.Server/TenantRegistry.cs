@@ -503,21 +503,35 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     // Two-factor sign-in (ConsoleTwoFactor)
 
     /// <summary>
-    /// Takes a code of the time step <paramref name="step"/> of the super-admin's key <paramref name="secret"/>: false when a
-    /// code of it, or of a later step, was taken already (on any node), or the key changed meanwhile.
+    /// Takes a code of the time step <paramref name="step"/> of the super-admin's key <paramref name="secret"/>, while
+    /// <paramref name="uses"/> second factors were taken (<see cref="SuperAdmin.TwoFactorUses"/>, as read with the code):
+    /// false when a code of it, or of a later step, was taken already (on any node), another second factor was meanwhile,
+    /// or the key changed.
     /// </summary>
-    public async Task<bool> UseTwoFactorStepAsync(int id, string secret, long step, CancellationToken cancellationToken)
+    public async Task<bool> UseTwoFactorStepAsync(int id, string secret, long step, long uses, CancellationToken cancellationToken)
     {
         await using var db = Open();
-        return await db.SuperAdmins.Where(a => a.Id == id && a.TwoFactorSecret == secret && a.TwoFactorLastStep < step)
-            .ExecuteUpdateAsync(s => s.SetProperty(a => a.TwoFactorLastStep, step), cancellationToken) == 1;
+        return await db.SuperAdmins.Where(a => a.Id == id && a.TwoFactorSecret == secret && a.TwoFactorLastStep < step && a.TwoFactorUses == uses)
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.TwoFactorLastStep, step).SetProperty(a => a.TwoFactorUses, uses + 1), cancellationToken) == 1;
     }
 
-    /// <summary>Uses up the super-admin's recovery code with this hash; false when they have none.</summary>
-    public async Task<bool> UseRecoveryCodeAsync(int id, string hash, CancellationToken cancellationToken)
+    /// <summary>
+    /// Uses up the super-admin's recovery code with this hash, while <paramref name="uses"/> second factors were taken (as
+    /// <see cref="UseTwoFactorStepAsync"/>); false when they have no such code, or another second factor was taken meanwhile.
+    /// </summary>
+    public async Task<bool> UseRecoveryCodeAsync(int id, string hash, long uses, CancellationToken cancellationToken)
     {
         await using var db = Open();
-        return await db.RecoveryCodes.Where(c => c.SuperAdminId == id && c.CodeHash == hash).ExecuteDeleteAsync(cancellationToken) == 1;
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (await db.SuperAdmins.Where(a => a.Id == id && a.TwoFactorUses == uses)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.TwoFactorUses, uses + 1), cancellationToken) != 1
+            || await db.RecoveryCodes.Where(c => c.SuperAdminId == id && c.CodeHash == hash).ExecuteDeleteAsync(cancellationToken) != 1)
+        {
+            return false;
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return true;
     }
 
     public async Task<int> RecoveryCodesLeftAsync(int id, CancellationToken cancellationToken)
@@ -544,7 +558,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         // The row is held from here: a new password at once ends the session first, or waits and ends the new one.
         if (await db.SuperAdmins.Where(a => a.Id == id && a.ExternalSubject == null && a.TwoFactorSecret == replacing).ExecuteUpdateAsync(
                 s => s.SetProperty(a => a.TwoFactorSecret, secret).SetProperty(a => a.TwoFactorLastStep, step).SetProperty(a => a.TwoFactorEnabledAt, now)
-                    .SetProperty(a => a.MustSetUpTwoFactor, false),
+                    .SetProperty(a => a.MustSetUpTwoFactor, false).SetProperty(a => a.TwoFactorUses, a => a.TwoFactorUses + 1),
                 cancellationToken) != 1
             || (settingUp is { } session && !await db.Tokens.AnyAsync(
                 t => t.Id == session && t.SuperAdminId == id && t.Kind == SuperAdminTokenKind.Session && t.ExpiresAt > now, cancellationToken)))
@@ -558,7 +572,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         string? newSession = null;
         if (settingUp is not null)
         {
-            db.Tokens.Add(NewSession(id, out newSession));
+            db.Tokens.Add(NewSession(id, secondFactor: true, out newSession));
             await db.SaveChangesAsync(cancellationToken);
         }
 
@@ -644,13 +658,14 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     /// A new browser session for <paramref name="admin"/>, as <see cref="CheckPasswordAsync"/> (or a second factor) found
     /// them; returns what its cookie holds, or null when their password or two-factor key was changed since: a password
     /// checked just before two-factor sign-in was set up, say, doesn't get in without a code after it.
+    /// <paramref name="secondFactor"/>: they gave one (<see cref="SuperAdminToken.SecondFactor"/>).
     /// </summary>
-    public async Task<string?> CreateSessionAsync(SuperAdmin admin, CancellationToken cancellationToken)
+    public async Task<string?> CreateSessionAsync(SuperAdmin admin, CancellationToken cancellationToken, bool secondFactor = false)
     {
         var now = time.GetUtcNow();
         await using var db = Open();
         await db.Tokens.Where(t => t.Kind == SuperAdminTokenKind.Session && t.ExpiresAt <= now).ExecuteDeleteAsync(cancellationToken);
-        var session = NewSession(admin.Id, out var secret);
+        var session = NewSession(admin.Id, secondFactor, out var secret);
         return await IssueAsync(
             db,
             session,
@@ -658,7 +673,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             cancellationToken) ? secret : null;
     }
 
-    private SuperAdminToken NewSession(int adminId, out string secret)
+    private SuperAdminToken NewSession(int adminId, bool secondFactor, out string secret)
     {
         var now = time.GetUtcNow();
         secret = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
@@ -671,6 +686,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             TokenPrefix = "",
             CreatedAt = now,
             ExpiresAt = now + SessionLifetime,
+            SecondFactor = secondFactor,
         };
     }
 

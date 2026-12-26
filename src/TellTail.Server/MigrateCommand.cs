@@ -813,7 +813,7 @@ public static class MigrateCommand
             {
                 // Their keys are encrypted with the console's key ring, which stays behind.
                 await output.WriteLineAsync(
-                    $"Two-factor sign-in was reset for {string.Join(", ", twoFactor)}: with their password they can only set it up again in the console, until they have.");
+                    $"Two-factor sign-in was reset for {string.Join(", ", twoFactor)}: they sign in with their password and one of their recovery codes, and set it up again before anything else (or another super-admin resets it).");
             }
         }
         catch (TargetNotEmptyException)

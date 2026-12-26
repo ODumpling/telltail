@@ -52,13 +52,20 @@ public sealed class SuperAdmin
     /// <summary>The time step of the last code that was taken: no code of it, or of an earlier one, is taken again.</summary>
     public long TwoFactorLastStep { get; set; }
 
+    /// <summary>
+    /// Second factors taken so far (codes of their app, recovery codes), only ever counting up: a sign-in waiting for its
+    /// code holds the number, and gets in only while it is still the same, adding one; so it gets in once.
+    /// </summary>
+    public long TwoFactorUses { get; set; }
+
     /// <summary>Since when they sign in with two factors; null without.</summary>
     public DateTimeOffset? TwoFactorEnabledAt { get; set; }
 
     /// <summary>
     /// Must set two-factor sign-in up again before anything else, though it may not be required of everyone: they had it,
-    /// and it was left behind (a registry moved to PostgreSQL leaves the key ring that encrypted their key). Ends when they
-    /// set it up, or it is reset.
+    /// and it was left behind (a registry moved to PostgreSQL leaves the key ring that encrypted their key). They sign in with
+    /// the password and one of the recovery codes they kept (which come along), and can do nothing else until they have set
+    /// it up, or it is reset.
     /// </summary>
     public bool MustSetUpTwoFactor { get; set; }
 
@@ -122,4 +129,11 @@ public sealed class SuperAdminToken
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset ExpiresAt { get; set; }
+
+    /// <summary>
+    /// A session that signed in with a second factor (a code, or a recovery code). One without it is refused while its
+    /// super-admin has two-factor sign-in: so a session a node made with the password alone (one running a version from
+    /// before two-factor sign-in, during an upgrade) doesn't get in. Always false on an access token.
+    /// </summary>
+    public bool SecondFactor { get; set; }
 }

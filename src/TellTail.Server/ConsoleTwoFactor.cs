@@ -77,32 +77,39 @@ internal sealed class ConsoleTwoFactor(IDataProtectionProvider protection, Tenan
     public string Protect(byte[] key) => _keys.Protect(Convert.ToBase64String(key));
 
     /// <summary>
-    /// What the browser sends back with the code, after <paramref name="admin"/>'s right password: whose sign-in it is, until
-    /// <see cref="ChallengeLifetime"/> from now, while their password and key are as they are now, and until a code is taken.
+    /// Whether <paramref name="admin"/>'s right password asks for a second factor: they have two-factor sign-in, or must set
+    /// it up again (<see cref="SuperAdmin.MustSetUpTwoFactor"/>), which one of the recovery codes they kept lets them do.
     /// </summary>
-    public async Task<string> ChallengeAsync(SuperAdmin admin, CancellationToken cancellationToken)
-    {
-        var stamp = await StampAsync(admin, cancellationToken);
-        return Protect(_challenges, string.Create(CultureInfo.InvariantCulture, $"{admin.Id}:{stamp}"), ChallengeLifetime);
-    }
+    public static bool AsksForCode(SuperAdmin admin) => admin.TwoFactor || admin.MustSetUpTwoFactor;
+
+    /// <summary>
+    /// What the browser sends back with the code, after <paramref name="admin"/>'s right password: whose sign-in it is, until
+    /// <see cref="ChallengeLifetime"/> from now, while their password and key are as they are now, and until a second
+    /// factor is taken (<see cref="SuperAdmin.TwoFactorUses"/>): it signs in once.
+    /// </summary>
+    public string Challenge(SuperAdmin admin) =>
+        Protect(_challenges, string.Create(CultureInfo.InvariantCulture, $"{admin.Id}:{Stamp(admin)}"), ChallengeLifetime);
 
     /// <summary>
     /// The super-admin whose sign-in <paramref name="challenge"/> goes on; null when it ran out, their password or key
-    /// changed since, or it (or another) got in with a code since: a challenge signs in once.
+    /// changed since, or a second factor was taken since. <see cref="VerifyAsync"/> takes one only while none was taken
+    /// meanwhile, either: of two at once with the same challenge, one gets in.
     /// </summary>
     public async Task<SuperAdmin?> ReadChallengeAsync(string? challenge, CancellationToken cancellationToken) =>
         Unprotect(_challenges, challenge) is { } payload
         && payload.Split(':') is [var id, var stamp]
         && int.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var adminId)
-        && await registry.FindSuperAdminAsync(adminId, cancellationToken) is { TwoFactor: true } admin
-        && CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(await StampAsync(admin, cancellationToken)), Encoding.ASCII.GetBytes(stamp))
+        && await registry.FindSuperAdminAsync(adminId, cancellationToken) is { } admin
+        && AsksForCode(admin)
+        && CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(Stamp(admin)), Encoding.ASCII.GetBytes(stamp))
             ? admin
             : null;
 
     /// <summary>
     /// Checks a second factor of <paramref name="admin"/>, as read just before: a code of their app, or a recovery code,
-    /// which is used up. Each counts toward the lockout before it is checked (<see cref="TenantRegistry.AdmitCodeAsync"/>),
-    /// as wrong passwords do, and while it lasts none is checked. A right one ends the count.
+    /// which is used up; either only while no other was taken since (<see cref="SuperAdmin.TwoFactorUses"/>). Each counts
+    /// toward the lockout before it is checked (<see cref="TenantRegistry.AdmitCodeAsync"/>), as wrong passwords do, and
+    /// while it lasts none is checked. A right one ends the count.
     /// </summary>
     public async Task<SecondFactor> VerifyAsync(SuperAdmin admin, string? code, CancellationToken cancellationToken)
     {
@@ -115,6 +122,12 @@ internal sealed class ConsoleTwoFactor(IDataProtectionProvider protection, Tenan
         var result = SecondFactor.Wrong;
         if (typed.Length == Totp.Digits && typed.All(char.IsAsciiDigit))
         {
+            // One who must set it up again has no app yet: only a recovery code.
+            if (admin.TwoFactorSecret is null)
+            {
+                return SecondFactor.Wrong;
+            }
+
             if (Unprotect(admin.TwoFactorSecret) is not { } key)
             {
                 return SecondFactor.Unreadable;
@@ -122,10 +135,12 @@ internal sealed class ConsoleTwoFactor(IDataProtectionProvider protection, Tenan
 
             if (Totp.Match(key, typed, time.GetUtcNow()) is { } step)
             {
-                result = await registry.UseTwoFactorStepAsync(admin.Id, admin.TwoFactorSecret!, step, cancellationToken) ? SecondFactor.App : SecondFactor.Replayed;
+                result = await registry.UseTwoFactorStepAsync(admin.Id, admin.TwoFactorSecret, step, admin.TwoFactorUses, cancellationToken)
+                    ? SecondFactor.App
+                    : SecondFactor.Replayed;
             }
         }
-        else if (typed.Length > 0 && await registry.UseRecoveryCodeAsync(admin.Id, ApiKeyTokens.Hash(typed), cancellationToken))
+        else if (typed.Length > 0 && await registry.UseRecoveryCodeAsync(admin.Id, ApiKeyTokens.Hash(typed), admin.TwoFactorUses, cancellationToken))
         {
             result = SecondFactor.RecoveryCode;
         }
@@ -154,14 +169,11 @@ internal sealed class ConsoleTwoFactor(IDataProtectionProvider protection, Tenan
 
     /// <summary>
     /// What a pending sign-in of <paramref name="admin"/> holds of their password and key, so that a change to either ends
-    /// it, and of the codes taken (the last time step, the recovery codes left), so that taking one does too.
+    /// it, and of the second factors taken (<see cref="SuperAdmin.TwoFactorUses"/>, which only counts up), so that taking one does too.
     /// </summary>
-    private async Task<string> StampAsync(SuperAdmin admin, CancellationToken cancellationToken)
-    {
-        var codesLeft = await registry.RecoveryCodesLeftAsync(admin.Id, cancellationToken);
-        var state = string.Create(CultureInfo.InvariantCulture, $"{admin.PasswordHash}\n{admin.TwoFactorSecret}\n{admin.TwoFactorLastStep}\n{codesLeft}");
-        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(state)))[..32];
-    }
+    private static string Stamp(SuperAdmin admin) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+            string.Create(CultureInfo.InvariantCulture, $"{admin.PasswordHash}\n{admin.TwoFactorSecret}\n{admin.TwoFactorUses}"))))[..32];
 
     /// <summary>Groups of four, as a key is typed in and recovery codes are read.</summary>
     private static string Group(string text) => string.Join('-', text.Chunk(4).Select(chunk => new string(chunk)));

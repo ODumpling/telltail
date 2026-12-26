@@ -3794,9 +3794,17 @@ export async function resetSuperAdminTwoFactor(id: number): Promise<void> {
 
 /**
  * `external`: made by single sign-on, which signs them in; they have no password. `twoFactor`: signs in with a code of an
- * authenticator app too.
+ * authenticator app too. `mustSetUpTwoFactor`: theirs was left behind by a moved registry, and they set it up again with a
+ * recovery code (or are reset).
  */
-export type SuperAdmin = { id: number; userName: string; createdAt: string; external?: boolean; twoFactor?: boolean }
+export type SuperAdmin = {
+  id: number
+  userName: string
+  createdAt: string
+  external?: boolean
+  twoFactor?: boolean
+  mustSetUpTwoFactor?: boolean
+}
 
 export const superAdminsQuery = queryOptions({
   queryKey: ['console', 'super-admins'],

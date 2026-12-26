@@ -194,9 +194,17 @@ describe('Super-admins’ console: two-factor sign-in', () => {
     answer(Response.json({ recoveryCodes: codes }))
     const shown = await screen.findByTestId('recovery-codes')
     expect(within(shown).getAllByRole('listitem').map((item) => item.textContent)).toEqual(codes)
+
+    // Shown, and not saved yet: leaving asks first.
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    await user.click(within(screen.getByRole('navigation', { name: 'Main' })).getByRole('link', { name: 'Tenants' }))
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(router.state.location.pathname).toBe('/tenants/two-factor')
+    expect(screen.getByTestId('recovery-codes')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'I’ve saved them' }))
     await user.click(within(screen.getByRole('navigation', { name: 'Main' })).getByRole('link', { name: 'Tenants' }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/tenants'))
+    expect(confirm).toHaveBeenCalledOnce()
   })
 
   it('can only be replaced where it is required, and is the identity provider’s with single sign-on', async () => {
@@ -218,9 +226,11 @@ describe('Super-admins’ console: two-factor sign-in', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     const ann: SuperAdmin = { id: 1, userName: 'ann', createdAt: '2026-12-01T10:00:00Z', twoFactor: true }
     let ben: SuperAdmin = { id: 2, userName: 'ben', createdAt: '2026-12-02T10:00:00Z', twoFactor: true }
+    // Hers was left behind by a moved registry: she can be reset too.
+    const cat: SuperAdmin = { id: 3, userName: 'cat', createdAt: '2026-12-03T10:00:00Z', mustSetUpTwoFactor: true }
     const fetchMock = stubConsole({
       'GET /api/auth/state': () => state({ userName: 'ann', twoFactor: true }),
-      'GET /api/console/super-admins': () => Response.json([ann, ben]),
+      'GET /api/console/super-admins': () => Response.json([ann, ben, cat]),
       'DELETE /api/console/super-admins/2/two-factor': () => {
         ben = { ...ben, twoFactor: false }
         return new Response(null, { status: 204 })
@@ -231,6 +241,9 @@ describe('Super-admins’ console: two-factor sign-in', () => {
     const you = (await screen.findByRole('cell', { name: /^ann ?\(you\)/ })).closest('tr')!
     expect(within(you).getByText('2FA')).toBeInTheDocument()
     expect(within(you).queryByRole('button', { name: /Reset two-factor/ })).not.toBeInTheDocument()
+    const catRow = screen.getByRole('cell', { name: /^cat/ }).closest('tr')!
+    expect(within(catRow).getByText('2FA to set up again')).toBeInTheDocument()
+    expect(within(catRow).getByRole('button', { name: 'Reset two-factor sign-in of cat' })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Reset two-factor sign-in of ben' }))
     expect(await screen.findByRole('status')).toHaveTextContent('Two-factor sign-in of ben reset.')
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Reset two-factor sign-in of ben' })).not.toBeInTheDocument())

@@ -157,6 +157,9 @@ namespace TellTail.Data.Migrations.PostgresTenants
                         .HasMaxLength(1024)
                         .HasColumnType("character varying(1024)");
 
+                    b.Property<long>("TwoFactorUses")
+                        .HasColumnType("bigint");
+
                     b.Property<string>("UserName")
                         .IsRequired()
                         .HasMaxLength(100)
@@ -220,6 +223,9 @@ namespace TellTail.Data.Migrations.PostgresTenants
                         .IsRequired()
                         .HasMaxLength(200)
                         .HasColumnType("character varying(200)");
+
+                    b.Property<bool>("SecondFactor")
+                        .HasColumnType("boolean");
 
                     b.Property<int>("SuperAdminId")
                         .HasColumnType("integer");

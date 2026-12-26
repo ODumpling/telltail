@@ -5,6 +5,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.Tenants;
 using TellTail.Migration.Events;
@@ -88,11 +89,12 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
     {
         await MakeAsync("acme");
 
-        // Two-factor sign-in can't come along: its keys are encrypted with the console's key ring, which stays behind.
+        // The key of an authenticator app can't come along (it is encrypted with the console's key ring, which stays behind);
+        // the recovery codes, which are hashes, do.
         await using (var before = TellTailFactory.WithDataPath(_data, Before()))
         {
             await before.ConsoleAsync();
-            Assert.True((await before.Services.GetRequiredService<TenantRegistry>().EnableTwoFactorAsync(1, null, "not a key", 5, [new string('0', 64)], null, Ct)).Enabled);
+            Assert.True((await before.Services.GetRequiredService<TenantRegistry>().EnableTwoFactorAsync(1, null, "not a key", 5, [ApiKeyTokens.Hash("keptkeptkeptkept")], null, Ct)).Enabled);
         }
 
         var after = After();
@@ -104,7 +106,7 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
         var (exitCode, output) = await Migrate(after, "registry", "--to", "postgres");
         Assert.True(exitCode == 0, output);
         Assert.Contains("Tenants: 1 rows", output, StringComparison.Ordinal);
-        Assert.Contains("RecoveryCodes: 0 rows", output, StringComparison.Ordinal);
+        Assert.Contains("RecoveryCodes: 1 rows", output, StringComparison.Ordinal);
         Assert.Contains("Two-factor sign-in was reset for root", output, StringComparison.Ordinal);
         Assert.False(File.Exists(Path.Combine(_data, "tenants", "registry.db")));
         Assert.True(File.Exists(Path.Combine(_data, "tenants", "registry.db.migrated")));
@@ -112,13 +114,20 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
 
         // The super-admin came along.
         await using var server = TellTailFactory.WithDataPath(_data, after);
-        // Without their two-factor sign-in, but the password alone doesn't open the console: it sets it up, until reset.
+        // Without their app, but neither the password alone nor a code gets in: the password and a recovery code they kept
+        // open a session that can only set it up again, until they do or are reset.
         var registry = server.Services.GetRequiredService<TenantRegistry>();
         var moved = Assert.Single(await registry.ListSuperAdminsAsync(Ct));
         Assert.False(moved.TwoFactor);
         Assert.True(moved.MustSetUpTwoFactor);
-        var setUp = await server.SuperAdminAsync();
-        Assert.True((await setUp.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct)).GetProperty("console").GetProperty("user").GetProperty("twoFactorSetupRequired").GetBoolean());
+        await server.ConsoleAsync();
+        var setUp = server.At(Tenancy.ConsoleHost);
+        var signIn = await setUp.PostAsJsonAsync("/api/console/session", new { userName = Tenancy.SuperAdmin, password = Tenancy.SuperAdminPassword }, Ct);
+        var challenge = (await signIn.JsonAsync()).GetProperty("challenge").GetString();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await setUp.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code = "123456" }, Ct)).StatusCode);
+        var kept = await setUp.PostAsJsonAsync("/api/console/session/two-factor", new { challenge, code = "kept-kept-kept-kept" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, kept.StatusCode);
+        Assert.True((await kept.JsonAsync()).GetProperty("twoFactorSetupRequired").GetBoolean());
         Assert.Equal(HttpStatusCode.Forbidden, (await setUp.GetAsync("/api/tenants", Ct)).StatusCode);
         Assert.True((await registry.RemoveTwoFactorAsync(moved.Id, Ct)).Had);
         var root = await server.SuperAdminAsync();

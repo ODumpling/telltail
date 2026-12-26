@@ -13,6 +13,14 @@ namespace TellTail.Data.Migrations.PostgresTenants
         protected override void Up(MigrationBuilder migrationBuilder)
         {
             migrationBuilder.AddColumn<bool>(
+                name: "SecondFactor",
+                schema: "telltail_tenants",
+                table: "Tokens",
+                type: "boolean",
+                nullable: false,
+                defaultValue: false);
+
+            migrationBuilder.AddColumn<bool>(
                 name: "MustSetUpTwoFactor",
                 schema: "telltail_tenants",
                 table: "SuperAdmins",
@@ -42,6 +50,14 @@ namespace TellTail.Data.Migrations.PostgresTenants
                 type: "character varying(1024)",
                 maxLength: 1024,
                 nullable: true);
+
+            migrationBuilder.AddColumn<long>(
+                name: "TwoFactorUses",
+                schema: "telltail_tenants",
+                table: "SuperAdmins",
+                type: "bigint",
+                nullable: false,
+                defaultValue: 0L);
 
             migrationBuilder.CreateTable(
                 name: "RecoveryCodes",
@@ -81,6 +97,11 @@ namespace TellTail.Data.Migrations.PostgresTenants
                 schema: "telltail_tenants");
 
             migrationBuilder.DropColumn(
+                name: "SecondFactor",
+                schema: "telltail_tenants",
+                table: "Tokens");
+
+            migrationBuilder.DropColumn(
                 name: "MustSetUpTwoFactor",
                 schema: "telltail_tenants",
                 table: "SuperAdmins");
@@ -97,6 +118,11 @@ namespace TellTail.Data.Migrations.PostgresTenants
 
             migrationBuilder.DropColumn(
                 name: "TwoFactorSecret",
+                schema: "telltail_tenants",
+                table: "SuperAdmins");
+
+            migrationBuilder.DropColumn(
+                name: "TwoFactorUses",
                 schema: "telltail_tenants",
                 table: "SuperAdmins");
         }

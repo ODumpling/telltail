@@ -11,7 +11,7 @@ using TellTail.Data.Tenants;
 namespace TellTail.Data.Migrations.SqliteTenants
 {
     [DbContext(typeof(SqliteTenantRegistryDbContext))]
-    [Migration("20261226050616_ConsoleTwoFactor")]
+    [Migration("20261226051903_ConsoleTwoFactor")]
     partial class ConsoleTwoFactor
     {
         /// <inheritdoc />
@@ -148,6 +148,9 @@ namespace TellTail.Data.Migrations.SqliteTenants
                         .HasMaxLength(1024)
                         .HasColumnType("TEXT");
 
+                    b.Property<long>("TwoFactorUses")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("UserName")
                         .IsRequired()
                         .HasMaxLength(100)
@@ -207,6 +210,9 @@ namespace TellTail.Data.Migrations.SqliteTenants
                         .IsRequired()
                         .HasMaxLength(200)
                         .HasColumnType("TEXT");
+
+                    b.Property<bool>("SecondFactor")
+                        .HasColumnType("INTEGER");
 
                     b.Property<int>("SuperAdminId")
                         .HasColumnType("INTEGER");
