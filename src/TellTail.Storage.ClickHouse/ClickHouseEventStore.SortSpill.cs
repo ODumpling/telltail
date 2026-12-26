@@ -244,24 +244,149 @@ public sealed partial class ClickHouseEventStore
     internal long QueryMemoryLimit { get; set; }
 
     /// <summary>
-    /// The server's memory limit (<see cref="ServerMemorySetting"/>), found when the store opens; 0 if unknown (a user
-    /// that may not read it). Settable so tests set it.
+    /// The server's memory limit, found when the store opens: the lower of its <see cref="ServerMemorySetting"/> and nine
+    /// tenths of its cgroup's memory (<see cref="CGroupMemory"/>), where each is known (<see cref="ServerLimit"/>); 0 if
+    /// neither is (a user that may read neither). Settable so tests set it.
     /// </summary>
     internal long ServerMemoryLimit { get; set; }
 
     /// <summary>
+    /// The metric that shows the memory of the server's cgroup (<c>CGroupMemoryTotal</c> in system.asynchronous_metrics):
+    /// a container's memory limit (#357). ClickHouse 24.x in a memory-limited container may show its host's memory as its
+    /// <see cref="ServerMemorySetting"/> (24.3 capped at 2 GiB showed 14.9 GB), so the store takes the lower of that and
+    /// nine tenths of this, the share of its memory a server takes by default, as <see cref="ServerMemoryLimit"/>. Read
+    /// when the store opens, in a read of its own: a release without it, a user that may not read it, or a read that
+    /// fails or stalls leaves the setting as read.
+    /// </summary>
+    internal const string CGroupMemoryMetric = "CGroupMemoryTotal";
+
+    /// <summary>
+    /// The memory of the server's cgroup (<see cref="CGroupMemoryMetric"/>), found when the store opens; 0 if unknown.
+    /// Settable so tests set it.
+    /// </summary>
+    internal long CGroupMemory { get; set; }
+
+    /// <summary>
+    /// The share of <see cref="ServerMemoryLimit"/> <see cref="BatchRoom"/> leaves key batches: the limit divided by this
+    /// (#357). Settable so tests measure others.
+    /// </summary>
+    internal long ServerRoomDivisor { get; set; } = DefaultServerRoomDivisor;
+
+    /// <inheritdoc cref="ServerRoomDivisor"/>
+    internal const long DefaultServerRoomDivisor = 4;
+
+    /// <summary>
+    /// The server's memory limit from its <see cref="ServerMemorySetting"/> and its cgroup's memory
+    /// (<see cref="CGroupMemoryMetric"/>), each 0 if unknown: the lower of the setting and nine tenths of the cgroup's
+    /// memory, where they are known; 0 if neither is.
+    /// </summary>
+    internal static long ServerLimit(long serverMemory, long cgroupMemory) =>
+        Lowest(serverMemory, cgroupMemory > 0 ? cgroupMemory / 10 * 9 + cgroupMemory % 10 * 9 / 10 : 0);
+
+    /// <summary>
     /// How far a query may grow before key batches end, whatever <see cref="AggregationSpillGrowth"/>: half of
     /// <see cref="QueryMemoryLimit"/>, since an aggregation's memory grows in steps of up to as much again as it holds (a
-    /// hash table doubles, an arena adds up to 128 MiB at a time), and a quarter of <see cref="ServerMemoryLimit"/>, shared
-    /// with every other query and cache (from 25.1 the server spills an aggregation itself at half the memory free, which
-    /// batches mustn't pass); 0 for no cap known. Measured on ClickHouse 25.8 (4 cores), aggregating after a sort: 7,000
-    /// keys of 32 KiB at a 96 MiB limit under a 180 MiB <c>max_memory_usage</c> passed with the server's defaults (157 MiB)
-    /// and failed at the cap with batches until twice the limit (council r2); so did 128 MiB under a 256 MiB cap once a
-    /// hash table doubled past it, and 512 MiB under a 300 MB cap (council r3). On a server with 1 GiB (a 966 MB limit),
-    /// 4,500 keys of 128 KiB at 512 MiB passed with the defaults (546 to 564 MiB) and failed with batches until twice the
-    /// limit; until half the server's limit, 1 run of 2 passed, until a quarter, 3 of 3.
+    /// hash table doubles, an arena adds up to 128 MiB at a time), and <see cref="ServerMemoryLimit"/> over
+    /// <see cref="ServerRoomDivisor"/> (a quarter), shared with every other query and cache (from 25.1 the server spills an
+    /// aggregation itself at half the memory free, which batches mustn't pass); 0 for no cap known. Measured on ClickHouse
+    /// 25.8 (4 cores), aggregating after a sort: 7,000 keys of 32 KiB at a 96 MiB limit under a 180 MiB
+    /// <c>max_memory_usage</c> passed with the server's defaults (157 MiB) and failed at the cap with batches until twice
+    /// the limit (council r2); so did 128 MiB under a 256 MiB cap once a hash table doubled past it, and 512 MiB under a
+    /// 300 MB cap (council r3). On a server with 1 GiB (a 966 MB limit), 4,500 keys of 128 KiB at 512 MiB passed with the
+    /// defaults (546 to 564 MiB) and failed with batches until twice the limit; until half the server's limit, 1 run of 2
+    /// passed, until a quarter, 3 of 3.
+    /// <para>
+    /// The divisor (#357), measured at the default 512 MiB in containers of 4 cores (<c>ClickHouseSmallServerTests</c>,
+    /// trace search unless named; each run from a server at rest, one data set at a time; a quarter, a third and half of
+    /// the server's limit against no batches). A cell passes when every run finishes, with the result without batches, at
+    /// a peak of at most 75% of the server's limit; "off" sends no batches (the room is under the limit). At 4 GiB, 5 runs
+    /// a cell after one without batches; at 2 GiB, two passes of 5 runs of each, taking turns, the second starting each
+    /// round one setting further on (and a later pass, below the table, with the harness as committed):
+    /// </para>
+    /// <list type="table">
+    /// <listheader><term>Release, server, shape</term><description>No batches | ÷4 | ÷3 | ÷2</description></listheader>
+    /// <item><term>25.8, 4 GiB, 4,500 keys of 128 KiB</term><description>878 MiB | 970 to 973 MiB | 1,853 to 1,857 MiB (÷3 and ÷2: until twice the limit), all passed</description></item>
+    /// <item><term>25.8, 4 GiB, 3,500 keys of 128 KiB</term><description>1,146 MiB | 1,126 to 1,210 MiB at each, all passed</description></item>
+    /// <item><term>25.8, 4 GiB, 10M spans</term><description>694 MiB in 8.8 s | 683 to 736 MiB in 3.3 to 4.8 s | 694 to 727 MiB in 3.0 to 3.5 s, all passed</description></item>
+    /// <item><term>25.8, 4 GiB, operations ranking, 1M operations with 2 KiB names</term><description>704 MiB | 628 to 819 MiB | 625 to 651 MiB, all passed</description></item>
+    /// <item><term>25.8, 4 GiB, service map, 10M spans</term><description>2,021 MiB in 40 s | 1,380 to 1,501 MiB in 21 to 25 s | 1,426 to 1,475 MiB, all passed</description></item>
+    /// <item><term>25.8, 2 GiB, 4,500 keys of 128 KiB</term><description>1 run of 10 failed (241, the server's total), 839 to 885 MiB | off | 2 of 10 failed, 852 to 899 MiB | 1 of 10 failed, 966 to 974 MiB</description></item>
+    /// <item><term>25.8, 2 GiB, 3,500 keys of 128 KiB</term><description>1 of 10 failed, 905 to 1,210 MiB | off | 1 of 10 failed, 999 to 1,210 MiB | 7 of 10 failed, 1,126 to 1,210 MiB</description></item>
+    /// <item><term>25.8, 2 GiB, 10M spans</term><description>694 to 864 MiB in 6.4 to 16.8 s | off | 690 to 844 MiB in 3.0 to 4.2 s | 694 to 730 MiB in 3.1 to 3.8 s, all passed</description></item>
+    /// <item><term>25.8, 2 GiB, operations ranking and service map</term><description>failed (241) without batches (19 runs of 20) and with them (every run)</description></item>
+    /// <item><term>25.8, 1 GiB, every shape</term><description>not measured: the seeding inserts failed (241, at 920 MiB resident) | off | off | off</description></item>
+    /// <item><term>24.8, 4 GiB, 4,500 keys of 128 KiB</term><description>1,434 MiB | 1,497 to 1,588 MiB | 1,501 to 1,588 MiB, all passed</description></item>
+    /// <item><term>24.8, 4 GiB, 3,500 keys of 128 KiB</term><description>1,207 MiB | 1,123 to 1,207 MiB at each, all passed</description></item>
+    /// <item><term>24.8, 4 GiB, 10M spans</term><description>2,203 MiB in 7.0 s | 2,246 to 2,354 MiB in 3.2 to 3.4 s | 2,241 to 2,355 MiB, all passed</description></item>
+    /// <item><term>24.8, 4 GiB, service map, 10M spans</term><description>failed (241) | failed (241), then the server stopped answering | not measured</description></item>
+    /// <item><term>24.8, 4 GiB, operations ranking</term><description>not measured (the server had stopped)</description></item>
+    /// <item><term>24.8, 2 GiB, 4,500 keys of 128 KiB</term><description>1,470 MiB, 80% of the limit, past the bar | off | 3 of 5 failed (241), then the server stopped answering | not measured</description></item>
+    /// <item><term>24.8, 2 GiB, the other shapes</term><description>not measured (the server had stopped) | off | not measured | not measured</description></item>
+    /// <item><term>24.8, 1 GiB, 4,500 keys of 128 KiB</term><description>failed (241) | off | off | off; the other shapes not measured (a seeding failed, or the server stopped)</description></item>
+    /// </list>
+    /// <para>
+    /// So the divisor stays 4, the rule's fallback: no share passed every cell. At 2 GiB a server with 25.8 is at the edge
+    /// of its memory for wide keys with or without batches, a third no better than none (3 runs of 20 failed, against 2)
+    /// and half worse (8 of 20). The ranking and the map fail there without batches too, so they tell the shares nothing
+    /// (council r3). On the 10M-span search a third ran two to four times as fast as no batches, and nothing failed in
+    /// those two passes; but a later pass at 2 GiB, 5 runs of each with the harness as committed (council r6), failed
+    /// 1 run of 5 there with a third (241, the server's total), where no batches passed all 5 (6.3 to 24.6 s, 695 to 862
+    /// MiB); on the wide keys it failed 1 of 5 at 3,500 with a third, and 1 at 4,500 and 2 at 3,500 with half, where no
+    /// batches passed every run; the ranking and the map failed every run again. Three passes before those, each with one
+    /// run without batches first, agreed (a third and half each failed runs of a wide-key search whose run without
+    /// batches passed). At 1 GiB every divisor measured leaves no room (half of 921 MiB is under 512 MiB); there the
+    /// seeding inserts themselves failed (241). 24.8 stopped
+    /// answering mid-query (the connection closed) in its 4 GiB service map, with or without batches, and in its first
+    /// 2 GiB search (4,500 keys: 1,470 MiB without batches, 80% of its limit), so most of its cells weren't measured;
+    /// at 4 GiB its searches passed at every divisor (10M spans: 2,203 to 2,355 MiB). Two 10M-span searches at once at
+    /// 2 GiB on 25.8 (reported, not gating): one or both failed (241) with no batches and with every share.
+    /// </para>
     /// </summary>
-    internal long BatchRoom => Lowest(QueryMemoryLimit / 2, ServerMemoryLimit / 4);
+    internal long BatchRoom => Lowest(QueryMemoryLimit / 2, ServerRoomDivisor > 0 ? ServerMemoryLimit / ServerRoomDivisor : 0);
+
+    /// <summary>
+    /// The spill limits (<see cref="ClickHouseOptions"/> names) whose key batches <see cref="BatchRoom"/> turns off, as
+    /// found when the store opened: on a server whose aggregations spill by the query's memory
+    /// (<see cref="SpillAggregationsByKeys"/>), a limit with no room above it (#357). Their queries run as before #321:
+    /// on 25.8 with 2 GiB a 10M-span trace search took 6.4 to 16.8 s, against 3.0 to 4.2 s with batches until twice
+    /// the limit. For the server's startup log, with <see cref="BatchesOnAtOrBelow"/>; empty where batches run, or
+    /// aren't sent, or where no limit TellTail takes (at least <see cref="ClickHouseOptions.MinSpillBytes"/>) would turn
+    /// them on; or where the user's settings weren't read, so the release may need no batches (26.9 and later; council
+    /// r5).
+    /// </summary>
+    public IReadOnlyList<string> SpillLimitsWithoutBatches =>
+        SpillAggregationsByKeys && ServerSpillingUnread is null && BatchesOnAtOrBelow >= ClickHouseOptions.MinSpillBytes
+            ? [.. new (string Name, long Bytes)[]
+                {
+                    (nameof(ClickHouseOptions.TraceSpillBytes), TraceSpillBytes),
+                    (nameof(ClickHouseOptions.ServicePerformanceSpillBytes), ServicePerformanceSpillBytes),
+                    (nameof(ClickHouseOptions.ServiceMapSpillBytes), ServiceMapSpillBytes),
+                }.Where(limit => limit.Bytes > 0 && !SendsBatches(limit.Bytes)).Select(limit => limit.Name)]
+            : [];
+
+    /// <summary>
+    /// The spill limit at or below which key batches run, for the startup warning of
+    /// <see cref="SpillLimitsWithoutBatches"/>: half of <see cref="BatchRoom"/> (the server's limit divided by twice
+    /// <see cref="ServerRoomDivisor"/>, or a quarter of the user's cap where that is less), at or below which they run
+    /// until twice the limit; where that is under <see cref="ClickHouseOptions.MinSpillBytes"/>, that least limit, if
+    /// the room is above it (batches until the room, council r2); else 0, as with no cap known.
+    /// </summary>
+    public long BatchesOnAtOrBelow =>
+        BatchRoom / BatchGrowth >= ClickHouseOptions.MinSpillBytes ? BatchRoom / BatchGrowth
+        : BatchRoom > ClickHouseOptions.MinSpillBytes ? ClickHouseOptions.MinSpillBytes
+        : 0;
+
+    // How far batches run past their limit, as BatchesOnAtOrBelow counts it: AggregationSpillGrowth (2), at least 2.
+    private long BatchGrowth => Math.Max(2, AggregationSpillGrowth);
+
+    /// <summary>
+    /// Whether the user's cap (half of <see cref="QueryMemoryLimit"/>) sets <see cref="BatchRoom"/> rather than the
+    /// server's limit, so that the startup warning of <see cref="SpillLimitsWithoutBatches"/> names the one that leaves
+    /// no room (council r2).
+    /// </summary>
+    public bool BatchRoomIsTheUsersCap =>
+        QueryMemoryLimit > 0
+        && (ServerRoomDivisor <= 0 || ServerMemoryLimit <= 0 || QueryMemoryLimit / 2 <= ServerMemoryLimit / ServerRoomDivisor);
 
     // The lower of two caps, 0 for none.
     private static long Lowest(long a, long b) => a > 0 && b > 0 ? Math.Min(a, b) : Math.Max(a, b);
@@ -310,42 +435,44 @@ public sealed partial class ClickHouseEventStore
     // decide).
     private void AddAggregationSpill(Dictionary<string, object> settings, long limit)
     {
-        if (!SpillAggregationsByKeys || limit <= 0)
+        if (!SpillAggregationsByKeys || limit <= 0 || !SendsBatches(limit))
         {
             return;
         }
 
+        settings[AggregationKeysSetting] = AggregationSpillKeys;
+        settings[AggregationBytesSetting] = BatchBytes(limit);
+    }
+
+    // The byte threshold of key batches at limit: AggregationSpillGrowth times it, or BatchRoom if that is less.
+    private long BatchBytes(long limit)
+    {
         var growth = AggregationSpillGrowth;
         var bytes = growth > 0 && limit > long.MaxValue / growth ? long.MaxValue : limit * growth;
-        if (BatchRoom is > 0 and var room)
-        {
-            bytes = Math.Min(bytes, room);
-            if (bytes <= limit)
-            {
-                return;
-            }
-        }
-
-        settings[AggregationKeysSetting] = AggregationSpillKeys;
-        settings[AggregationBytesSetting] = bytes;
+        return BatchRoom is > 0 and var room ? Math.Min(bytes, room) : bytes;
     }
+
+    // Whether key batches at limit have room above it (none where BatchRoom is no further: the server's defaults decide).
+    private bool SendsBatches(long limit) => BatchRoom <= 0 || BatchBytes(limit) > limit;
 
     /// <summary>
     /// Finds whether the server keeps LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrder"/>) and
     /// whether its aggregations measure their own size (<see cref="SpillAggregationsByKeys"/>), and the most memory a query
     /// may use (<see cref="QueryMemoryLimit"/>), from its settings (as this user's profile has them, under the operator's
-    /// <see cref="QuerySettings"/>, which may cap a read's memory or pick another profile), and the server's
-    /// memory limit (<see cref="ServerMemoryLimit"/>; unknown to a user that may not read it, or if it fails or doesn't
-    /// come within the deadline, the user's settings standing). A server that won't show
-    /// its settings, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what can't be read gets the
-    /// shapes that give the same results everywhere, with no cap known; a cancelled open is cancelled. Called when the
-    /// store opens; internal for tests.
+    /// <see cref="QuerySettings"/>, which may cap a read's memory or pick another profile); then, each on its own and
+    /// whatever those came to, the server's memory limit (<see cref="ServerMemoryLimit"/>) and its cgroup's memory
+    /// (<see cref="CGroupMemory"/>, of <see cref="CGroupMemoryMetric"/>: nine tenths of it caps the server's limit). Either
+    /// is unknown to a user that may not read it, or if it fails, doesn't come within the deadline or finds it spent. A
+    /// server that won't show its settings, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what
+    /// can't be read gets the shapes that give the same results everywhere, with no cap of the user's known; a cancelled
+    /// open is cancelled. Called when the store opens; internal for tests.
     /// </summary>
     internal async Task ReadServerSpillingAsync(CancellationToken cancellationToken)
     {
         var on = new HashSet<string>(StringComparer.Ordinal);
         long memory = 0;
         long serverMemory = 0;
+        long cgroupMemory = 0;
         TimeSpan? executionTime = null;
         var threads = 0;
         string? unread = null;
@@ -385,24 +512,6 @@ public sealed partial class ClickHouseEventStore
                     on.Add(name);
                 }
             }
-
-            try
-            {
-                var server = new ClickHouseParameterCollection();
-                server.AddParameter("server_memory", ServerMemorySetting);
-                using var serverReader = await _client.ExecuteReaderAsync(
-                    "SELECT name, value FROM system.server_settings WHERE name = {server_memory:String}", server, null, deadline.Token);
-                while (await serverReader.ReadAsync(deadline.Token))
-                {
-                    serverMemory = Bytes(serverReader.GetString(1));
-                }
-            }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested)
-            {
-                // A user that may not read the server's own settings (select_from_system_db_requires_grant), or an answer
-                // that stalls past what is left of the deadline (behind a load balancer, another server): what the user's
-                // settings said stands, with the server's limit unknown.
-            }
         }
         catch (Exception e)
         {
@@ -411,15 +520,65 @@ public sealed partial class ClickHouseEventStore
             // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
             cancellationToken.ThrowIfCancellationRequested();
             on.Clear();
-            (memory, serverMemory, executionTime, threads) = (0, 0, null, 0);
+            (memory, executionTime, threads) = (0, null, 0);
             unread = deadline.IsCancellationRequested
                 ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
                 : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
         }
 
+        // The server's limit and its cgroup's memory, each on its own (council r3, r4): whatever the user's settings came
+        // to, while the deadline lasts. A user that may not read one (select_from_system_db_requires_grant), or an
+        // answer that stalls past what is left of the deadline (behind a load balancer, another server) or can't be
+        // decoded, leaves it unknown; a cancelled open is cancelled (a body read it cut short fails as I/O).
+        if (!deadline.IsCancellationRequested)
+        {
+            try
+            {
+                var server = new ClickHouseParameterCollection();
+                server.AddParameter("server_memory", ServerMemorySetting);
+                using var serverReader = await _client.ExecuteReaderAsync(
+                    "SELECT name, value FROM system.server_settings WHERE name = {server_memory:String}", server, null, deadline.Token);
+                var read = 0L;
+                while (await serverReader.ReadAsync(deadline.Token))
+                {
+                    read = Bytes(serverReader.GetString(1));
+                }
+
+                serverMemory = read;
+            }
+            catch (Exception)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+
+        if (!deadline.IsCancellationRequested)
+        {
+            try
+            {
+                var metric = new ClickHouseParameterCollection();
+                metric.AddParameter("cgroup", CGroupMemoryMetric);
+                using var metricReader = await _client.ExecuteReaderAsync(
+                    "SELECT toString(value) FROM system.asynchronous_metrics WHERE metric = {cgroup:String}", metric, null, deadline.Token);
+                var read = 0L;
+                while (await metricReader.ReadAsync(deadline.Token))
+                {
+                    read = WholeBytes(metricReader.GetString(0));
+                }
+
+                // Only an answer read to its end: one that stalls after its row is no answer (council r2).
+                cgroupMemory = read;
+            }
+            catch (Exception)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
         LimitByInOrder = on.Contains(LimitByInOrderSetting);
         SpillAggregationsByKeys = !on.Contains(AggregationMemoryTrackerSetting);
-        (QueryMemoryLimit, ServerMemoryLimit, ServerThreads) = (memory, serverMemory, threads);
+        (QueryMemoryLimit, ServerMemoryLimit, CGroupMemory, ServerThreads) = (memory, ServerLimit(serverMemory, cgroupMemory), cgroupMemory, threads);
         QueryExecutionTimeLimit = executionTime;
         ServerSpillingUnread = unread;
     }
@@ -450,6 +609,13 @@ public sealed partial class ClickHouseEventStore
     [GeneratedRegex(@"^'?(?:auto\()?([0-9]+)\)?'?$", RegexOptions.CultureInvariant)]
     private static partial Regex ThreadCount();
 
+    // A metric's value (a Float64, as text) as whole bytes: 0 (unknown) for less than a byte, more than a long holds, or not
+    // a number.
+    private static long WholeBytes(string value) =>
+        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var bytes) && bytes is >= 1 and < 9e18
+            ? (long)bytes
+            : 0;
+
     // A memory setting's value (bytes, a UInt64) as a cap: 0 (none) for 0, more than a long holds, or not a number of bytes.
     private static long Bytes(string value) =>
         long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var bytes) ? bytes : 0;
@@ -469,7 +635,8 @@ public sealed partial class ClickHouseEventStore
         $"trace search keeps first copies with {(LimitByInOrder ? "LIMIT 1 BY" : "a window")}; aggregations spill " +
         $"{(SpillAggregationsByKeys ? "in key batches" : "by the server's settings")}; query memory cap " +
         $"{(QueryMemoryLimit > 0 ? QueryMemoryLimit.ToString(CultureInfo.InvariantCulture) : "none")}; server memory " +
-        $"limit {(ServerMemoryLimit > 0 ? ServerMemoryLimit.ToString(CultureInfo.InvariantCulture) : "unknown")}; query " +
+        $"limit {(ServerMemoryLimit > 0 ? ServerMemoryLimit.ToString(CultureInfo.InvariantCulture) : "unknown")}; cgroup " +
+        $"memory {(CGroupMemory > 0 ? CGroupMemory.ToString(CultureInfo.InvariantCulture) : "unknown")}; query " +
         $"threads {(ServerThreads > 0 ? ServerThreads.ToString(CultureInfo.InvariantCulture) : "unknown")}");
 
     /// <summary>
