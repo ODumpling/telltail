@@ -960,6 +960,8 @@ public sealed class ClickHouseSpillSettingsTests
         await store.ReadServerSpillingAsync(Ct);
 
         Assert.Equal((0L, 536_870_912L, 2_147_483_648L), (store.QueryMemoryLimit, store.ServerMemoryLimit, store.CGroupMemory));
+        // A release it couldn't read may spill aggregations by their own size (26.9 and later): no batches-off warning.
+        Assert.Empty(store.SpillLimitsWithoutBatches);
         Assert.Contains("ACCESS_DENIED", store.ServerSpillingUnread, StringComparison.Ordinal);
     }
 

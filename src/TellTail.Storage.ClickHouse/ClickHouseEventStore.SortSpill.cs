@@ -295,10 +295,11 @@ public sealed partial class ClickHouseEventStore
     /// on 25.8 with 2 GiB a 10M-span trace search took 6.4 to 16.8 s, against 3.0 to 4.2 s with batches until twice
     /// the limit. For the server's startup log, with <see cref="BatchesOnAtOrBelow"/>; empty where batches run, or
     /// aren't sent, or where no limit TellTail takes (at least <see cref="ClickHouseOptions.MinSpillBytes"/>) would turn
-    /// them on.
+    /// them on; or where the user's settings weren't read, so the release may need no batches (26.9 and later; council
+    /// r5).
     /// </summary>
     public IReadOnlyList<string> SpillLimitsWithoutBatches =>
-        SpillAggregationsByKeys && BatchesOnAtOrBelow >= ClickHouseOptions.MinSpillBytes
+        SpillAggregationsByKeys && ServerSpillingUnread is null && BatchesOnAtOrBelow >= ClickHouseOptions.MinSpillBytes
             ? [.. new (string Name, long Bytes)[]
                 {
                     (nameof(ClickHouseOptions.TraceSpillBytes), TraceSpillBytes),

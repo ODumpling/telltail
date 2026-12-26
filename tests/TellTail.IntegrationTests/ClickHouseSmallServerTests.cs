@@ -289,12 +289,19 @@ public sealed class ClickHouseSmallServerTests
                             }
                         }
 
-                        var reference = expected.GetValueOrDefault(shape.Name);
+                        // The runs without batches at this size, or where none finished, at another size of this release
+                        // (council r5).
+                        var reference = settings[0].Results.Select(r => r.Result).FirstOrDefault(r => r is not null) ?? expected.GetValueOrDefault(shape.Name);
                         var cells = new List<string> { Cell(settings[0].Results, limit, reference) };
-                        if (Judge(settings[0].Results, limit, reference) is Verdict.Fail)
+                        // Reported (council r3, r5): the cells a divisor turns off are these runs.
+                        switch (Judge(settings[0].Results, limit, reference))
                         {
-                            // Reported (council r3): the cells a divisor turns off are these runs.
-                            withoutBatchesFailed.Add($"{version}, {size / GiB} GiB, {shape.Name}");
+                            case Verdict.Fail:
+                                withoutBatchesFailed.Add($"{version}, {size / GiB} GiB, {shape.Name}");
+                                break;
+                            case Verdict.NotMeasured:
+                                inconclusive.Add($"{version}, {size / GiB} GiB, {shape.Name}, no batches");
+                                break;
                         }
 
                         foreach (var divisor in divisors)
@@ -441,8 +448,8 @@ public sealed class ClickHouseSmallServerTests
     // Each run starts from a server at rest: jemalloc keeps the pages a query freed, and ClickHouse sets its total memory
     // to the process's resident memory every second, so back to back, a run would pay for the one before it (in the first
     // pass, without this, the run without batches failed at 2 GiB for 3 of 5 shapes, "(total) memory limit exceeded").
-    // Purged (where the release can), then until the total holds within 8 MiB either way over two seconds running, for
-    // up to 20 s (council r4); false if it didn't, and the run then isn't measured.
+    // Purged (where the release can), then until the total's last three samples, a second apart, lie within 8 MiB of
+    // one another, all within 20 s (council r4, r5); false if they didn't, and the run then isn't measured.
     private static async Task<bool> SettleAsync(ClickHouseClient client)
     {
         try
@@ -454,22 +461,25 @@ public sealed class ClickHouseSmallServerTests
             // A release or build without it: the wait alone.
         }
 
-        long? last = null;
-        var steady = 0;
-        for (var i = 0; i < 20; i++)
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        var samples = new List<long>();
+        try
         {
-            await Task.Delay(1000, Ct);
-            var tracked = Convert.ToInt64(await client.ExecuteScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'", null, null, Ct), CultureInfo.InvariantCulture);
-            steady = last is { } before && Math.Abs(tracked - before) <= 8 * MiB ? steady + 1 : 0;
-            if (steady == 2)
+            while (true)
             {
-                return true;
+                await Task.Delay(1000, deadline.Token);
+                samples.Add(Convert.ToInt64(await client.ExecuteScalarAsync("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'", null, null, deadline.Token), CultureInfo.InvariantCulture));
+                if (samples.Count >= 3 && samples[^3..].Max() - samples[^3..].Min() <= 8 * MiB)
+                {
+                    return true;
+                }
             }
-
-            last = tracked;
         }
-
-        return false;
+        catch (OperationCanceledException) when (!Ct.IsCancellationRequested)
+        {
+            return false;
+        }
     }
 
     // An exception as the matrix shows it: ClickHouse's error code (241 for MEMORY_LIMIT_EXCEEDED: "241 total" where the
@@ -668,15 +678,33 @@ public sealed class ClickHouseSmallServerTests
         }
 
         // Whether the server still answers: the kernel may kill it past its container's memory.
-        // Whether the server answers within 10 s: one that closed the connection or hangs has stopped (council r4).
+        // Whether the server answers within 10 s: one that closed the connection or hangs has stopped (council r4). The
+        // probe is waited on for 10 s whatever it does (council r5): the driver reads a body with blocking reads, which
+        // its token can't stop, so a server that stalls after its headers would hold it.
         public async Task<bool> AliveAsync()
         {
             using var wait = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-            wait.CancelAfter(TimeSpan.FromSeconds(10));
+            var probe = ProbeAsync(wait.Token);
+            if (await Task.WhenAny(probe, Task.Delay(TimeSpan.FromSeconds(10), Ct)) != probe)
+            {
+                await wait.CancelAsync();
+                return false;
+            }
+
+            return await probe;
+        }
+
+        private async Task<bool> ProbeAsync(CancellationToken cancellationToken)
+        {
             try
             {
                 using var client = new ClickHouseClient(ClickHouseConnections.Settings(ConnectionString("default")));
-                await client.ExecuteScalarAsync("SELECT 1", null, null, wait.Token);
+                await client.ExecuteScalarAsync("SELECT 1", null, null, cancellationToken);
+                return true;
+            }
+            catch (ClickHouseServerException)
+            {
+                // An error is an answer (241 right after a heavy shape, say): the server is alive (council r5).
                 return true;
             }
             catch (Exception e) when (!Ct.IsCancellationRequested && e is HttpRequestException or OperationCanceledException or TimeoutException or IOException)
