@@ -108,18 +108,71 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// The setting that caps the bytes of a set a query builds for IN from a subquery (<c>max_bytes_in_set</c>; none by
-    /// default): a trace search's candidate trace ids (#349), which don't spill before ClickHouse 26.10, nor after, by
-    /// default, before the query passes half the server's or user's memory free when it starts. Sent at
-    /// <see cref="TraceSpillBytes"/> (none at 0) with <see cref="CandidateSetOverflowSetting"/> at <c>throw</c>, so a
-    /// search with more candidates fails with SET_SIZE_LIMIT_EXCEEDED, refused as too large (a 400), rather than holding
-    /// a set that grows with the traces in its range: at 512 MiB, about 6 million candidate traces on ClickHouse 26.11
-    /// and 10 million on 25.8 (87 and 52 bytes a trace id, in a set of 120,000). A server whose profile rejects either
-    /// gets the query again without both, as for the spill settings.
+    /// default): a trace search's candidate trace ids (#349). Sent at <see cref="TraceSpillBytes"/> (none at 0) with
+    /// <see cref="CandidateSetOverflowSetting"/> at <c>throw</c>, so a search with more candidates than fit in memory fails
+    /// with SET_SIZE_LIMIT_EXCEEDED, refused as too large (a 400), rather than holding a set that grows with the traces in
+    /// its range: at 512 MiB, about 6 million candidate traces in memory on ClickHouse 26.11 (where it can't spill them)
+    /// and 10 million on 25.8 (87 and 52 bytes a trace id, in a set of 120,000). It counts the set's memory while it is
+    /// in memory: from ClickHouse 26.10 the set spills to disk before it reaches the cap (<see cref="ExternalSetSetting"/>),
+    /// and a set spilled while it is built still counts 16 bytes an id against the cap as it merges its parts back (an
+    /// accounting of ids on disk, not memory the query holds), so the cap refuses one of about 5 times as many (one
+    /// spilled once built already fit, and isn't checked again). A server whose profile rejects either gets the query
+    /// again without both, as for the spill settings.
     /// </summary>
     internal const string CandidateSetSetting = "max_bytes_in_set";
 
     /// <inheritdoc cref="CandidateSetSetting"/>
     internal const string CandidateSetOverflowSetting = "set_overflow_mode";
+
+    /// <summary>
+    /// The setting with which ClickHouse spills the set of an IN with a subquery to disk once the query holds more than
+    /// this many bytes, or would: while the set is built, with its next block (its table's growth and what spilling
+    /// takes); once built, while the query uses it, with what the set takes on disk (its Bloom filter and index)
+    /// (<c>max_bytes_before_external_set</c>, from ClickHouse 26.10; a set smaller than this or 16 MiB, whichever is
+    /// less, stays in memory): a trace search's candidate trace ids (#414). Sent at <see cref="ExternalSetThreshold"/> of
+    /// the search's cap on them (<see cref="CandidateSetSetting"/>), so a set spills before its memory reaches the cap
+    /// (the query's memory, which the threshold measures, holds the set and more), and while it is built as late as the
+    /// threshold allows (<see cref="ExternalSetThreshold"/>), with a quarter of the cap each for the Bloom filter
+    /// (<see cref="ExternalSetBloomFilterSetting"/>) and the cache of
+    /// blocks (<see cref="ExternalSetCacheSetting"/>) a spilled set keeps in memory: at the default 512 MiB, those two at
+    /// ClickHouse's own 128 MiB. A spilled set is slower to look up: over a day of 10 million spans (a million candidate
+    /// traces of ten, of 20 million spans read) on 26.11, 0.8 to 1.1 s against 0.3 to 0.45 s in memory, at 215 to 275 MiB
+    /// against 385 to 411. A set spilled while it is built gives up the trace id skip index, which 26.11 checks only
+    /// against a set in memory (200 candidates among 20 million spans read all 2,442 granules against 565). It still
+    /// counts 16 bytes an id against the cap (a 128-bit key; below 8 MiB, a block of distinct ids may pass it before the
+    /// set spills): on 26.11, at a 64 MiB cap, 4 million
+    /// trace ids passed and 5 million were refused (under a million in memory); at 8 MiB, 500,000 and 700,000 (60,000
+    /// and 70,000); at 1 MiB, 50,000 and 80,000 (8,000 and 9,000). The budgets are limits, not allocations: 2 GiB each
+    /// peaked as 8 MiB did. ClickHouse 25.8 and 26.9 don't know the settings (UNKNOWN_SETTING, naming the first), and a
+    /// settings profile may forbid them: such a server gets the query again without all three, as for the spill
+    /// settings, and the cap refuses a search whose set passes it.
+    /// </summary>
+    internal const string ExternalSetSetting = "max_bytes_before_external_set";
+
+    /// <summary>
+    /// The <see cref="ExternalSetSetting"/> sent for a candidate set capped at <paramref name="setBytes"/> (none at 0): the
+    /// cap less 16 MiB (ClickHouse's own run of a spilled set, which it sorts in memory as it spills), and no less than
+    /// half of it, as a set under the threshold or 16 MiB, whichever is less, never spills (32 MiB and under: half). As
+    /// near the cap as that, so a set spills while it is built as late as it can (council r7): one spilled then gives up
+    /// the trace id skip index, and the search's read of the candidates' spans has no time bound (whole traces), so it
+    /// reads every span kept where a set in memory read the granules holding a candidate. ClickHouse spills it once its
+    /// hash table's next growth, counted with both its old and new buffers, would take the query past the threshold, so
+    /// well short of the cap (council r9): on 26.11 at a 512 MiB cap, from about 2.2 million ids at this threshold (a
+    /// 278 MiB peak) against 1.5 million at half, where the cap refused about 6 million held in memory. A threshold
+    /// above the cap (768 MiB) kept 4 million in memory and spilled 6 million, but at a 740 MiB peak, and at 1 GiB the
+    /// cap refused 6 million first: that rides on the table's growth steps, so the threshold stays under the cap. With
+    /// the threshold at the cap itself, sets past 32, 64 and 256 MiB caps (a million ids of 87 MiB, 12 million of 1 GiB)
+    /// spilled before the cap refused them, and every search passed. A smaller set can still spill once built, when the
+    /// search's sort and aggregation (spilling at the cap) take the query past the threshold (council r8): it keeps what
+    /// the index skipped, and only its lookups slow.
+    /// </summary>
+    internal static long ExternalSetThreshold(long setBytes) => setBytes <= 0 ? 0 : Math.Max(setBytes / 2, setBytes - (16L << 20));
+
+    /// <inheritdoc cref="ExternalSetSetting"/>
+    internal const string ExternalSetBloomFilterSetting = "max_bytes_for_external_set_bloom_filter";
+
+    /// <inheritdoc cref="ExternalSetSetting"/>
+    internal const string ExternalSetCacheSetting = "max_bytes_for_external_set_cache";
 
     /// <summary>
     /// The setting that caps a query's threads (<c>max_threads</c>; by default one per core, shown as <c>auto(N)</c>).
@@ -622,6 +675,7 @@ public sealed partial class ClickHouseEventStore
     private readonly SpillSetting _sharedSnapshot = new(SharedSnapshotSetting, SharedSnapshotName());
     private readonly SpillSetting _threads = new(ThreadsSetting, ThreadsName());
     private readonly SpillSetting _candidateSet = new(CandidateSetSetting, CandidateSetName(), CandidateSetOverflowSetting);
+    private readonly SpillSetting _externalSet = new(ExternalSetSetting, ExternalSetName(), ExternalSetBloomFilterSetting, ExternalSetCacheSetting);
 
     // The settings of the shapes #321 picks for the server, which a query sets among its own (AddAggregationSpill,
     // AddFirstCopySettings, and the tests' AddTwoLevelAggregation): ReadSpillingSortAsync sends each group with the same
@@ -671,14 +725,17 @@ public sealed partial class ClickHouseEventStore
     /// the first two as one: a settings profile may forbid changing them. A read that spills at
     /// <paramref name="threadsFor"/> (its spill limit; 0 for none) runs on at most <see cref="SpillThreadCap"/> threads
     /// where the user's queries would run on more (<see cref="ThreadsSetting"/>), with the same fallback. A read whose IN
-    /// set is capped (<paramref name="setBytes"/> above 0) sends <see cref="CandidateSetSetting"/> at it, with the same
+    /// set is capped (<paramref name="setBytes"/> above 0) sends <see cref="CandidateSetSetting"/> at it, and one whose IN
+    /// set may spill (<paramref name="externalSetBytes"/> above 0) sends <see cref="ExternalSetSetting"/> at it with its
+    /// Bloom filter's and cache's budgets at <paramref name="externalSetBudget"/> each (at least a byte), with the same
     /// fallback. Each query sent is announced to <paramref name="sending"/> (its id and settings) first.
     /// </summary>
     private async Task<T> ReadSpillingSortAsync<T>(
         string sql, ClickHouseParameterCollection parameters, Func<DbDataReader, Task<T>> read,
         Dictionary<string, object> settings, bool smallSortBlocks, CancellationToken cancellationToken,
         bool oldAnalyzer = false, Action<string, IReadOnlyDictionary<string, object>>? sending = null,
-        bool sortByBytes = true, bool sharedSnapshot = false, long threadsFor = 0, long setBytes = 0)
+        bool sortByBytes = true, bool sharedSnapshot = false, long threadsFor = 0, long setBytes = 0, long externalSetBytes = 0,
+        long externalSetBudget = 0)
     {
         // The settings this query sends that a server may reject, each with its values and the state it saw (see
         // SpillSetting.ToSend); the rest are always sent.
@@ -712,6 +769,14 @@ public sealed partial class ClickHouseEventStore
         if (setBytes > 0 && _candidateSet.ToSend(Time) is { } set)
         {
             optional.Add((_candidateSet, [(CandidateSetSetting, setBytes), (CandidateSetOverflowSetting, "throw")], set));
+        }
+
+        if (externalSetBytes > 0 && _externalSet.ToSend(Time) is { } external)
+        {
+            // A budget of 0 would turn the filter or the cache off: at least a byte (tests spill an uncapped set).
+            var budget = Math.Max(externalSetBudget, 1);
+            optional.Add((_externalSet,
+                [(ExternalSetSetting, externalSetBytes), (ExternalSetBloomFilterSetting, budget), (ExternalSetCacheSetting, budget)], external));
         }
 
         foreach (var shape in _shapeSettings)
@@ -777,8 +842,17 @@ public sealed partial class ClickHouseEventStore
             optional[rejected].Setting.Rejected(Time);
             optional.RemoveAt(rejected);
 
-            // Not run again once cancelled (nor a kill sent for a query that never started).
-            cancellationToken.ThrowIfCancellationRequested();
+            // Not run again once cancelled (nor a kill sent for a query that never started). The others' probes got no
+            // answer, so the next query tries them, as after any other failure (council r1, #414).
+            if (cancellationToken.IsCancellationRequested)
+            {
+                foreach (var (setting, _, seen) in optional)
+                {
+                    setting.Unsettled(seen, Time);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+            }
         }
     }
 
@@ -821,6 +895,10 @@ public sealed partial class ClickHouseEventStore
     // Either of the settings that cap the candidate trace ids' set.
     [GeneratedRegex($"(?<![A-Za-z0-9_])(?:{CandidateSetSetting}|{CandidateSetOverflowSetting})(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex CandidateSetName();
+
+    // Any of the settings that spill the candidate trace ids' set.
+    [GeneratedRegex($"(?<![A-Za-z0-9_])(?:{ExternalSetSetting}|{ExternalSetBloomFilterSetting}|{ExternalSetCacheSetting})(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex ExternalSetName();
 
     // Either of the settings that have an aggregation spill by its keys.
     [GeneratedRegex($"(?<![A-Za-z0-9_]){AggregationKeysSetting}(?:_bytes)?(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]

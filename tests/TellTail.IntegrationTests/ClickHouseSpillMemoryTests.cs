@@ -27,6 +27,8 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : Clic
 
     protected override (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling => (false, true);
 
+    protected override bool SpillsCandidateSets => false;
+
     // 3 runs on 16 cores, 2 on 4 and one on a CI runner (#350): operations 0.457 to 0.465, map 0.543 to 0.639 (0.62 to
     // 0.64 on 4, 0.553 on CI), long root names 0.432 to 0.449; trace search 0.664 to 0.811, reported.
     protected override IReadOnlyDictionary<string, double> ThreadCapPeaks { get; } = new Dictionary<string, double>
@@ -47,6 +49,8 @@ public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend f
     protected override bool UsageByEventTypeStaysFlat => true;
 
     protected override (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling => (true, false);
+
+    protected override bool SpillsCandidateSets => true;
 
     // 3 runs on 16 cores, 2 on 4 and one on a CI runner (#350), all reported: operations 0.511 to 0.532 locally (64 sort
     // files against 128), but 0.758 on CI (64 against 85: the run without the cap wrote fewer files there); map 0.439 to
@@ -105,6 +109,12 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     /// (before 26.9), so the heavy reads have them spill by their keys.
     /// </summary>
     protected abstract (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling { get; }
+
+    /// <summary>
+    /// Whether this release spills a trace search's candidate trace ids to disk (<c>max_bytes_before_external_set</c>,
+    /// from ClickHouse 26.10; #414), so a search with more than fit under its cap runs rather than being refused.
+    /// </summary>
+    protected abstract bool SpillsCandidateSets { get; }
 
     /// <summary>
     /// The reads whose peak on a server of 16 cores, spilling at 32 MiB, the thread cap must lower on this release (#350),
@@ -172,7 +182,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     }
 
     [Fact]
-    public async Task A_newest_first_trace_search_reads_its_newest_window_first_and_refuses_too_many_candidate_traces()
+    public async Task A_newest_first_trace_search_reads_its_newest_window_first_and_spills_or_refuses_too_many_candidate_traces()
     {
         // 120,000 traces of ten spans over a day (one every 720 ms), searched newest first up to the end of the data
         // (#349): its last 15 minutes hold 1,250 traces, which fill the page, so the search with windows reads their
@@ -234,14 +244,48 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         ClickHouseQueryLog.Note($"ClickHouse {await VersionAsync(connectionString)} trace search, the set of {traces} candidate trace ids",
             string.Create(CultureInfo.InvariantCulture, $"fits in {fits / 1048576.0:F2} MiB, not in {fails / 1048576.0:F2} MiB: {fits / (double)traces:F0} bytes a trace"));
 
-        // Past TraceSpillBytes, the candidates' set is refused (SET_SIZE_LIMIT_EXCEEDED), newest first or longest first: a
-        // 400 (newest first, read over the whole range at once, as when no window fills the page).
-        store.TraceSpillBytes = fails;
+        // Past TraceSpillBytes, newest first or longest first (newest first, read over the whole range at once, as when no
+        // window fills the page): from ClickHouse 26.10 the candidates' set spills to disk once the query holds half of it
+        // (a cap of 32 MiB or less; #414), and passes the cap at 16 bytes an id; before, the set is refused
+        // (SET_SIZE_LIMIT_EXCEEDED), a 400, the server having rejected the spill settings and run the search again without
+        // them.
         store.TraceSearchWindows = false;
         foreach (var sort in (TraceSort[])[TraceSort.Start, TraceSort.Duration])
         {
-            var refused = await Assert.ThrowsAsync<QueryTooLargeException>(() => store.ListTracesAsync(search with { Sort = sort }, Ct));
+            Task<IReadOnlyList<TraceSummary>> Sorted() => store.ListTracesAsync(search with { Sort = sort }, Ct);
+            store.TraceSpillBytes = fails;
+            if (SpillsCandidateSets)
+            {
+                var spilled = await RunAsync(connectionString, fails, Sorted);
+                (store.CandidateSetBytes, store.ExternalSetBytes) = (0, 0);
+                var inMemory = await RunAsync(connectionString, fails, Sorted);
+                (store.CandidateSetBytes, store.ExternalSetBytes) = (null, null);
+                ClickHouseQueryLog.Note($"ClickHouse {await VersionAsync(connectionString)} trace search {sort}, {traces} candidate traces past a {fails / 1048576.0:F2} MiB cap, the set spilled and in memory",
+                    $"{spilled.Spill} | {inMemory.Spill} | memory {Ratio(spilled.Spill.MemoryBytes, inMemory.Spill.MemoryBytes)}, duration {Ratio(spilled.Spill.DurationMs, inMemory.Spill.DurationMs)}");
+                Assert.Equal(inMemory.Result, spilled.Result);
+                Assert.Equal(101, JsonSerializer.Deserialize<TraceSummary[]>(spilled.Result)!.Length);
+                Assert.True(spilled.Spill.SetParts > 0 && inMemory.Spill.SetParts == 0, $"spilled: {spilled.Spill}; in memory: {inMemory.Spill}");
+            }
+            else
+            {
+                var refused = await Assert.ThrowsAsync<QueryTooLargeException>(Sorted);
+                Assert.Equal(ClickHouseEventStore.TooManyTraces, refused.Message);
+            }
+        }
+
+        // A set spilled while it is built still counts 16 bytes an id against the cap (council r1, r2): at the
+        // 1 MiB minimum, spilling at 512 KiB, these 120,000 traces are still refused, the same 400 (26.11 took 50,000 and
+        // refused 80,000 so, against 8,000 and 9,000 in memory), after the set spilled (council r3: its parts, in the
+        // failed query's row).
+        if (SpillsCandidateSets)
+        {
+            store.TraceSpillBytes = 1L << 20;
+            var sent = "";
+            store.TraceSearchSent = (id, _) => sent = id;
+            var refused = await Assert.ThrowsAsync<QueryTooLargeException>(() => store.ListTracesAsync(search, Ct));
+            store.TraceSearchSent = null;
             Assert.Equal(ClickHouseEventStore.TooManyTraces, refused.Message);
+            Assert.True(await RefusedSetPartsAsync(connectionString, sent) > 0, $"The refused search {sent} didn't spill its set.");
         }
     }
 
@@ -962,6 +1006,33 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         var since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
         var result = JsonSerializer.Serialize(await read());
         return (result, Assert.Single(await ClickHouseQueryLog.SpillsAsync(client, since, spillBytes, expected: 1, Ct, dispose: false)));
+    }
+
+    // The parts of IN sets a failed query wrote (ExternalSetWritePart in its query_log exception row: 26.11 logs a set
+    // refused as it is built, in CreatingSetsTransform, as ExceptionBeforeStart), read again
+    // for up to 10 seconds until the row is there.
+    private static async Task<long> RefusedSetPartsAsync(string connectionString, string queryId)
+    {
+        using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
+        var parameters = new ClickHouse.Driver.ADO.Parameters.ClickHouseParameterCollection();
+        parameters.AddParameter("id", queryId);
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
+            var parts = await client.ExecuteScalarAsync(
+                """
+                SELECT ProfileEvents['ExternalSetWritePart'] FROM system.query_log
+                WHERE type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing') AND query_id = {id:String} LIMIT 1
+                """,
+                parameters, null, Ct);
+            if (parts is not null and not DBNull || waited.Elapsed >= TimeSpan.FromSeconds(10))
+            {
+                return parts is null or DBNull ? 0 : Convert.ToInt64(parts, CultureInfo.InvariantCulture);
+            }
+
+            await Task.Delay(200, Ct);
+        }
     }
 
     private async Task<(ClickHouseEventStore Store, string ConnectionString)> OpenAsync()

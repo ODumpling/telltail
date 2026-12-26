@@ -100,6 +100,33 @@ internal static class ClickHouseQueryLog
         }
     }
 
+    /// <summary>
+    /// How the server answers a query that sends the settings that spill a trace search's candidate set
+    /// (<see cref="ClickHouseEventStore.ExternalSetSetting"/> and its budgets, #414): null when it takes them (26.10 and
+    /// later), else its error (UNKNOWN_SETTING before).
+    /// </summary>
+    public static async Task<ClickHouseServerException?> ExternalSetRefusalAsync(Dataset data, CancellationToken cancellationToken)
+    {
+        using var client = Client(data);
+        try
+        {
+            await client.ExecuteScalarAsync("SELECT 1", null, new QueryOptions
+            {
+                CustomSettings = new Dictionary<string, object>
+                {
+                    [ClickHouseEventStore.ExternalSetSetting] = 1L << 28,
+                    [ClickHouseEventStore.ExternalSetBloomFilterSetting] = 1L << 27,
+                    [ClickHouseEventStore.ExternalSetCacheSetting] = 1L << 27,
+                },
+            }, cancellationToken);
+            return null;
+        }
+        catch (ClickHouseServerException e)
+        {
+            return e;
+        }
+    }
+
     /// <summary>The server's ClickHouse version (of <c>version()</c>, its first two numbers).</summary>
     public static async Task<Version> VersionAsync(Dataset data, CancellationToken cancellationToken)
     {
@@ -195,8 +222,9 @@ internal static class ClickHouseQueryLog
     /// (<c>memory_usage</c>), its duration, its aggregation's byte limit (0 if none), and the key count and byte threshold at
     /// which its aggregation becomes two-level (<c>group_by_two_level_threshold</c> and <c>_bytes</c>, 0 if not set: the
     /// key batches, #321), and the threads it ran on (<c>max_threads</c>, as sent or the server's own: the cap on a read that spills, #350).
+    /// And the parts it wrote of its IN sets (<c>ExternalSetWritePart</c>: a trace search's candidates, from ClickHouse 26.10, #414).
     /// </summary>
-    public readonly record struct Spill(long SortBytes, double? SortRatio, long SortBlockBytes, long AggregationParts, long SortParts, long MemoryBytes, long DurationMs, long GroupByBytes, long AggregationKeys, long AggregationKeyBytes, long Threads)
+    public readonly record struct Spill(long SortBytes, double? SortRatio, long SortBlockBytes, long AggregationParts, long SortParts, long MemoryBytes, long DurationMs, long GroupByBytes, long AggregationKeys, long AggregationKeyBytes, long Threads, long SetParts)
     {
         /// <summary>Whether its sort spilled at its byte limit alone, whatever the server's memory.</summary>
         public bool SortByBytesAlone => SortRatio is null or 0;
@@ -205,7 +233,7 @@ internal static class ClickHouseQueryLog
         public bool SmallSortBlocks => SortBlockBytes == 1024 * 1024;
 
         public override string ToString() => string.Create(CultureInfo.InvariantCulture,
-            $"Spill {{ SortBytes = {SortBytes}, GroupByBytes = {GroupByBytes}, SortRatio = {SortRatio}, SortBlockBytes = {SortBlockBytes}, AggregationParts = {AggregationParts}, SortParts = {SortParts}, Memory = {MemoryBytes / (1024.0 * 1024):F1} MiB, Duration = {DurationMs} ms, AggregationKeys = {AggregationKeys}, AggregationKeyBytes = {AggregationKeyBytes}, Threads = {Threads} }}");
+            $"Spill {{ SortBytes = {SortBytes}, GroupByBytes = {GroupByBytes}, SortRatio = {SortRatio}, SortBlockBytes = {SortBlockBytes}, AggregationParts = {AggregationParts}, SortParts = {SortParts}, Memory = {MemoryBytes / (1024.0 * 1024):F1} MiB, Duration = {DurationMs} ms, AggregationKeys = {AggregationKeys}, AggregationKeyBytes = {AggregationKeyBytes}, Threads = {Threads}, SetParts = {SetParts} }}");
     }
 
     /// <summary>
@@ -249,7 +277,8 @@ internal static class ClickHouseQueryLog
                        toInt64OrZero(Settings['group_by_two_level_threshold']), toInt64OrZero(Settings['group_by_two_level_threshold_bytes']),
                        -- The same for max_threads: one the query sent at the server's own (auto(N), its cores) isn't listed.
                        if(mapContains(Settings, 'max_threads'), toInt64OrZero(Settings['max_threads']),
-                          (SELECT any(toInt64OrZero(extract(value, '[0-9]+'))) FROM system.settings WHERE name = 'max_threads'))
+                          (SELECT any(toInt64OrZero(extract(value, '[0-9]+'))) FROM system.settings WHERE name = 'max_threads')),
+                       ProfileEvents['ExternalSetWritePart']
                 FROM system.query_log
                 WHERE type = 'QueryFinish' AND current_database = currentDatabase()
                   AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
@@ -271,13 +300,57 @@ internal static class ClickHouseQueryLog
                         Convert.ToInt64(reader.GetValue(7), CultureInfo.InvariantCulture),
                         Convert.ToInt64(reader.GetValue(8), CultureInfo.InvariantCulture),
                         Convert.ToInt64(reader.GetValue(9), CultureInfo.InvariantCulture),
-                        Convert.ToInt64(reader.GetValue(10), CultureInfo.InvariantCulture)));
+                        Convert.ToInt64(reader.GetValue(10), CultureInfo.InvariantCulture),
+                        Convert.ToInt64(reader.GetValue(11), CultureInfo.InvariantCulture)));
                 }
             }
 
             if (spills.Count >= expected || waited.Elapsed >= TimeSpan.FromSeconds(10))
             {
                 return spills;
+            }
+
+            await Task.Delay(200, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// The parts each query that finished on <paramref name="data"/> since <paramref name="since"/> with
+    /// <c>max_bytes_before_external_set</c> at <paramref name="setBytes"/> wrote of its IN sets
+    /// (<c>ExternalSetWritePart</c>, #414): none on a server before ClickHouse 26.10, which rejects the setting before
+    /// the query starts. Read again for up to 10 seconds while there are fewer than <paramref name="expected"/>, as
+    /// <see cref="SpillsAsync(Dataset, long, long, int, CancellationToken)"/>.
+    /// </summary>
+    public static async Task<IReadOnlyList<long>> SetSpillsAsync(Dataset data, long since, long setBytes, int expected, CancellationToken cancellationToken)
+    {
+        using var client = Client(data);
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("since", since);
+        parameters.AddParameter("set", setBytes.ToString(CultureInfo.InvariantCulture));
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, cancellationToken);
+            var parts = new List<long>();
+            using (var reader = await client.ExecuteReaderAsync(
+                """
+                SELECT ProfileEvents['ExternalSetWritePart']
+                FROM system.query_log
+                WHERE type = 'QueryFinish' AND current_database = currentDatabase()
+                  AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
+                  AND Settings['max_bytes_before_external_set'] = {set:String}
+                """,
+                parameters, null, cancellationToken))
+            {
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    parts.Add(Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture));
+                }
+            }
+
+            if (parts.Count >= expected || waited.Elapsed >= TimeSpan.FromSeconds(10))
+            {
+                return parts;
             }
 
             await Task.Delay(200, cancellationToken);
