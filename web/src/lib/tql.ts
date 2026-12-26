@@ -750,8 +750,8 @@ function stageParts(stage: string, tokens: Token[]): StagePart[] {
   tokens.forEach((t, i) => {
     const part = parts.at(-1)!
     const word = t.type === 'name' ? t.text.toLowerCase() : ''
-    // A contextual word after a value (not as the name after as).
-    const afterValue = i > 0 && isOperand(tokens[i - 1].type) && !(part.as && part.name === undefined)
+    // A contextual word after a value of its part (not as the name after as, nor a field called as right after by or a comma).
+    const afterValue = i > 0 && isOperand(tokens[i - 1].type) && !(part.as && part.name === undefined) && (part.tokens.length > 0 || part.as)
     const close = t.type === 'close' && depth > 0
     if (depth > 0 || t.type === 'open') {
       depth += t.type === 'open' ? 1 : close ? -1 : 0

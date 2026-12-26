@@ -434,6 +434,8 @@ describe('tqlCompletions in piped queries', () => {
     expect(unnamed('fields (time(60m)) as u | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
     expect(unnamed('eval u = time(1h) + 1 | stats count(*) by u')).toEqual([])
     expect(kept('eval u = time(1h) | stats count(*) by u')).toEqual([])
+    // A field called as right after by is a key, not the as keyword (Sol r4).
+    expect(unnamed('eval AS = time(1h) | stats count(*) by AS')).toEqual(['time(1h)', 'time(1d)'])
   })
 
   it('offers the fields earlier stages give, alongside properties', () => {
