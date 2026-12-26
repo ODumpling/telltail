@@ -114,7 +114,7 @@ public sealed partial class ClickHouseEventStore
     /// its range: at 512 MiB, about 6 million candidate traces in memory on ClickHouse 26.11 (where it can't spill them)
     /// and 10 million on 25.8 (87 and 52 bytes a trace id, in a set of 120,000). It counts the set's memory alone: from
     /// ClickHouse 26.10 the set spills to disk before it reaches the cap (<see cref="ExternalSetSetting"/>), and a spilled
-    /// set keeps about 13 bytes of each id in memory, so the cap refuses one of 6 to 7 times as many. A server whose
+    /// set counts 16 bytes an id against the cap, so the cap refuses one of about 5 times as many. A server whose
     /// profile rejects either gets the query again without both, as for the spill settings.
     /// </summary>
     internal const string CandidateSetSetting = "max_bytes_in_set";
@@ -132,7 +132,7 @@ public sealed partial class ClickHouseEventStore
     /// blocks (<see cref="ExternalSetCacheSetting"/>) a spilled set keeps in memory: at the default 512 MiB, those two at
     /// ClickHouse's own 128 MiB. A spilled set is slower to look up: over a day of 10 million spans (a million candidate
     /// traces of ten, of 20 million spans read) on 26.11, 0.8 to 1.1 s against 0.3 to 0.45 s in memory, at 215 to 275 MiB
-    /// against 385 to 411. A spilled set still keeps about 13 bytes of each id in memory, which the cap counts: on 26.11,
+    /// against 385 to 411. A spilled set still counts 16 bytes an id against the cap (a 128-bit key; below 8 MiB, a block of distinct ids may pass it before the set spills): on 26.11,
     /// at a 64 MiB cap, 4 million trace ids passed and 5 million were refused (under a million in memory); at 8 MiB,
     /// 500,000 and 700,000 (60,000 and 70,000); at 1 MiB, 50,000 and 80,000 (8,000 and 9,000). The budgets are limits,
     /// not allocations: 2 GiB each peaked as 8 MiB did. ClickHouse 25.8 and 26.9 don't know the settings

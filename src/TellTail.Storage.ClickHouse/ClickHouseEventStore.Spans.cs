@@ -434,8 +434,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         catch (ClickHouseServerException e) when (ServerErrorCode(e) == SetSizeLimitExceeded)
         {
             // The candidate trace ids passed CandidateSetSetting (TraceSpillBytes): in memory, on a server that doesn't
-            // spill them (before 26.10, or a profile that forbids ExternalSetSetting), or spilled, at 6 to 7 times as many
-            // (about 13 bytes of each id stay in memory): a bounded refusal, a 400, rather than a
+            // spill them (before 26.10, or a profile that forbids ExternalSetSetting), or spilled, at about 5 times as many
+            // (16 bytes an id counted): a bounded refusal, a 400, rather than a
             // set that grows with the traces in range.
             throw new QueryTooLargeException(TooManyTraces);
         }
