@@ -421,6 +421,7 @@ describe('tqlCompletions in piped queries', () => {
     // A field made of the time column is it again (Sol r2), in order within a stage.
     const kept = (between: string) => timeKeys(`| stats count(*) as n by time(1h) as t | ${between} | stats count(*) by ‸`)
     expect(kept('fields t as t | stats count(*) by t')).toEqual(['time(1h)', 'time(1d)'])
+    expect(kept('eval t = t | stats count(*) by t')).toEqual(['time(1h)', 'time(1d)'])
     expect(kept('fields t as u, n | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
     expect(kept('eval u = (t) | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
     expect(kept('eval u = t, t = n | stats count(*) by u')).toEqual(['time(1h)', 'time(1d)'])
