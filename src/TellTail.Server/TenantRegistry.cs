@@ -367,24 +367,28 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
     /// <summary>
     /// Sets a super-admin's password, ends their sessions and deletes their tokens, and lifts a lockout; null when there is none
-    /// with this id. <c>External</c>: they sign in with single sign-on, and nothing was changed.
+    /// with this id. <c>External</c>: they sign in with single sign-on, and nothing was changed. With
+    /// <paramref name="resetTwoFactor"/>, ends their two-factor sign-in too, at once (<c>TwoFactorReset</c>: they had it).
     /// </summary>
-    public async Task<(SuperAdmin? Admin, bool External)> SetPasswordAsync(int id, string password, CancellationToken cancellationToken)
+    public async Task<(SuperAdmin? Admin, bool External, bool TwoFactorReset)> SetPasswordAsync(
+        int id, string password, CancellationToken cancellationToken, bool resetTwoFactor = false)
     {
         var hash = Hasher.HashPassword(null!, password);
         await using var db = Open();
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await db.SuperAdmins.Where(a => a.Id == id && a.ExternalSubject == null).ExecuteUpdateAsync(
-            s => s.SetProperty(a => a.PasswordHash, hash).SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null),
+            s => s.SetProperty(a => a.PasswordHash, hash).SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null)
+                .SetProperty(a => a.FailedCodes, 0).SetProperty(a => a.TwoFactorLockouts, 0),
             cancellationToken) != 1)
         {
-            return (null, await db.SuperAdmins.AnyAsync(a => a.Id == id, cancellationToken));
+            return (null, await db.SuperAdmins.AnyAsync(a => a.Id == id, cancellationToken), false);
         }
 
         await db.Tokens.Where(t => t.SuperAdminId == id).ExecuteDeleteAsync(cancellationToken);
+        var reset = resetTwoFactor && await RemoveTwoFactorAsync(db, id, current: null, cancellationToken);
         var admin = await db.SuperAdmins.AsNoTracking().SingleAsync(a => a.Id == id, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return (admin, false);
+        return (admin, false, reset);
     }
 
     /// <summary>Removes a super-admin with their sessions and tokens, unless they are the last one.</summary>
@@ -437,19 +441,221 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             return (locked ? SuperAdminSignIn.LockedOut : SuperAdminSignIn.Failed, admin);
         }
 
-        var rows = db.SuperAdmins.Where(a => a.Id == admin!.Id);
         if (valid)
         {
-            await rows.ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null), cancellationToken);
+            // Ends the count of wrong passwords; of wrong codes (counted apart) only a right code does: else a known password
+            // would let anyone try codes without end, a few at a time.
+            await (ConsoleTwoFactor.AsksForCode(admin!) ? ResetFailedPasswordsAsync(admin!.Id, cancellationToken) : ResetFailedSignInsAsync(admin!.Id, cancellationToken));
             return (SuperAdminSignIn.Succeeded, admin);
         }
 
-        // Counted in the database: attempts at once on several nodes all count.
-        await rows.ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, a => a.FailedSignIns + 1), cancellationToken);
-        DateTimeOffset? until = now + LockoutTime;
-        await rows.Where(a => a.FailedSignIns >= MaxFailedSignIns)
-            .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, until), cancellationToken);
+        await CountFailedSignInAsync(admin!.Id, cancellationToken);
         return (SuperAdminSignIn.Failed, admin);
+    }
+
+    /// <summary>
+    /// Counts a wrong password of a super-admin; enough in a row lock them out for <see cref="LockoutTime"/>, always as long:
+    /// anyone who knows the name can make them. Wrong codes are counted apart (<see cref="AdmitCodeAsync"/>), and a longer
+    /// lock of theirs stays: a wrong password checked while one was set mustn't cut it short.
+    /// </summary>
+    internal async Task CountFailedSignInAsync(int id, CancellationToken cancellationToken)
+    {
+        // Counted in the database: attempts at once on several nodes all count.
+        await using var db = Open();
+        var rows = db.SuperAdmins.Where(a => a.Id == id);
+        await rows.ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, a => a.FailedSignIns + 1), cancellationToken);
+        DateTimeOffset? until = time.GetUtcNow() + LockoutTime;
+        await rows.Where(a => a.FailedSignIns >= MaxFailedSignIns)
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, a => a.LockedUntil > until ? a.LockedUntil : until), cancellationToken);
+    }
+
+    /// <summary>Longest a run of two-factor lockouts (<see cref="SuperAdmin.TwoFactorLockouts"/>) grows to.</summary>
+    public static readonly TimeSpan MaxCodeLockoutTime = TimeSpan.FromDays(1);
+
+    /// <summary>
+    /// How long wrong codes lock an account after <paramref name="lockouts"/> lockouts in a row: <see cref="LockoutTime"/>,
+    /// twice as long each time, up to <see cref="MaxCodeLockoutTime"/>.
+    /// </summary>
+    public static TimeSpan CodeLockoutTime(int lockouts) =>
+        lockouts >= 16 ? MaxCodeLockoutTime : TimeSpan.FromTicks(Math.Min(LockoutTime.Ticks << lockouts, MaxCodeLockoutTime.Ticks));
+
+    /// <summary>
+    /// Lets a two-factor code of a super-admin be checked, counting it as wrong (<see cref="SuperAdmin.FailedCodes"/>, apart
+    /// from wrong passwords) until <see cref="ResetFailedSignInsAsync"/> says it was right; false while they are locked out.
+    /// Counted before it is checked, in one update: attempts at once, on any node, all wait their turn, and the one that
+    /// makes <see cref="MaxFailedSignIns"/> locks the account for the rest, for <see cref="CodeLockoutTime"/> after the
+    /// <paramref name="lockouts"/> before it (as read with the code).
+    /// </summary>
+    public async Task<bool> AdmitCodeAsync(int id, int lockouts, CancellationToken cancellationToken)
+    {
+        var now = time.GetUtcNow();
+        DateTimeOffset? until = now + CodeLockoutTime(lockouts);
+        await using var db = Open();
+
+        // Each SET reads the row as it was.
+        return await db.SuperAdmins.Where(a => a.Id == id && (a.LockedUntil == null || a.LockedUntil <= now)).ExecuteUpdateAsync(
+            s => s.SetProperty(a => a.LockedUntil, a => a.FailedCodes + 1 >= MaxFailedSignIns ? until : a.LockedUntil)
+                .SetProperty(a => a.TwoFactorLockouts, a => a.FailedCodes + 1 >= MaxFailedSignIns ? a.TwoFactorLockouts + 1 : a.TwoFactorLockouts)
+                .SetProperty(a => a.FailedCodes, a => a.FailedCodes + 1 >= MaxFailedSignIns ? 0 : a.FailedCodes + 1),
+            cancellationToken) == 1;
+    }
+
+    /// <summary>Ends the counts of wrong passwords and codes, a lockout, and a run of them, after a sign-in got through.</summary>
+    public async Task ResetFailedSignInsAsync(int id, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        await db.SuperAdmins.Where(a => a.Id == id).ExecuteUpdateAsync(
+            s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.FailedCodes, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null)
+                .SetProperty(a => a.TwoFactorLockouts, 0),
+            cancellationToken);
+    }
+
+    /// <summary>Ends the count of wrong passwords (not of codes) after a right one.</summary>
+    private async Task ResetFailedPasswordsAsync(int id, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        await db.SuperAdmins.Where(a => a.Id == id).ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0), cancellationToken);
+    }
+
+    public async Task<SuperAdmin?> FindSuperAdminAsync(int id, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        return await db.SuperAdmins.AsNoTracking().SingleOrDefaultAsync(a => a.Id == id, cancellationToken);
+    }
+
+    // Two-factor sign-in (ConsoleTwoFactor)
+
+    /// <summary>
+    /// Takes a code of the time step <paramref name="step"/> of the super-admin's key <paramref name="secret"/>, while
+    /// <paramref name="uses"/> second factors were taken (<see cref="SuperAdmin.TwoFactorUses"/>, as read with the code):
+    /// false when a code of it, or of a later step, was taken already (on any node), another second factor was meanwhile,
+    /// or the key changed.
+    /// </summary>
+    public async Task<bool> UseTwoFactorStepAsync(int id, string secret, long step, long uses, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        return await db.SuperAdmins.Where(a => a.Id == id && a.TwoFactorSecret == secret && a.TwoFactorLastStep < step && a.TwoFactorUses == uses)
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.TwoFactorLastStep, step).SetProperty(a => a.TwoFactorUses, uses + 1), cancellationToken) == 1;
+    }
+
+    /// <summary>
+    /// Uses up the super-admin's recovery code with this hash, while <paramref name="uses"/> second factors were taken (as
+    /// <see cref="UseTwoFactorStepAsync"/>); false when they have no such code, or another second factor was taken meanwhile.
+    /// </summary>
+    public async Task<bool> UseRecoveryCodeAsync(int id, string hash, long uses, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (await db.SuperAdmins.Where(a => a.Id == id && a.TwoFactorUses == uses)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.TwoFactorUses, uses + 1), cancellationToken) != 1
+            || await db.RecoveryCodes.Where(c => c.SuperAdminId == id && c.CodeHash == hash).ExecuteDeleteAsync(cancellationToken) != 1)
+        {
+            return false;
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    public async Task<int> RecoveryCodesLeftAsync(int id, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        return await db.RecoveryCodes.CountAsync(c => c.SuperAdminId == id, cancellationToken);
+    }
+
+    /// <summary>
+    /// Gives a super-admin with a password the key <paramref name="secret"/> (encrypted), whose code of the time step
+    /// <paramref name="step"/> confirmed it, and recovery codes with these hashes, in place of any they had; ends all their
+    /// sessions. When the session <paramref name="settingUp"/> set it up, returns a new one in its place, for that browser:
+    /// it held a session of the password alone, and copies of that one's cookie don't get in with the new key. Not enabled
+    /// when their key isn't <paramref name="replacing"/> (null: none) any more, <paramref name="settingUp"/> has ended (a new
+    /// password, say), or they are gone.
+    /// </summary>
+    public async Task<(bool Enabled, string? Session)> EnableTwoFactorAsync(
+        int id, string? replacing, string secret, long step, IReadOnlyList<string> hashes, int? settingUp, CancellationToken cancellationToken)
+    {
+        var now = Now();
+        await using var db = Open();
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+
+        // The row is held from here: a new password at once ends the session first, or waits and ends the new one.
+        if (await db.SuperAdmins.Where(a => a.Id == id && a.ExternalSubject == null && a.TwoFactorSecret == replacing).ExecuteUpdateAsync(
+                s => s.SetProperty(a => a.TwoFactorSecret, secret).SetProperty(a => a.TwoFactorLastStep, step).SetProperty(a => a.TwoFactorEnabledAt, now)
+                    .SetProperty(a => a.MustSetUpTwoFactor, false).SetProperty(a => a.TwoFactorUses, a => a.TwoFactorUses + 1),
+                cancellationToken) != 1
+            || (settingUp is { } session && !await db.Tokens.AnyAsync(
+                t => t.Id == session && t.SuperAdminId == id && t.Kind == SuperAdminTokenKind.Session && t.ExpiresAt > now, cancellationToken)))
+        {
+            return (false, null);
+        }
+
+        // Sessions of the password alone (or of the key replaced), by whoever had it, end; access tokens are for scripts, and stay.
+        await db.Tokens.Where(t => t.SuperAdminId == id && t.Kind == SuperAdminTokenKind.Session).ExecuteDeleteAsync(cancellationToken);
+        await ReplaceRecoveryCodesAsync(db, id, hashes, cancellationToken);
+        string? newSession = null;
+        if (settingUp is not null)
+        {
+            db.Tokens.Add(NewSession(id, secondFactor: true, out newSession));
+            await db.SaveChangesAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return (true, newSession);
+    }
+
+    /// <summary>New recovery codes, with these hashes, for a super-admin whose key is <paramref name="secret"/>; false when it isn't any more.</summary>
+    public async Task<bool> SetRecoveryCodesAsync(int id, string secret, IReadOnlyList<string> hashes, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (await db.SuperAdmins.Where(a => a.Id == id && a.TwoFactorSecret == secret)
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.TwoFactorSecret, a => a.TwoFactorSecret), cancellationToken) != 1)
+        {
+            return false;
+        }
+
+        await ReplaceRecoveryCodesAsync(db, id, hashes, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    /// Ends a super-admin's two-factor sign-in, with their recovery codes, and a lockout wrong codes caused; they sign in
+    /// with the password alone again (or set it up again, where it is required). Only while their key is <paramref name="current"/>, when that is given: a code of
+    /// one app doesn't remove another, set up meanwhile. Null when there is no super-admin with this id; <c>Had</c>: whether
+    /// they had it (and it was removed).
+    /// </summary>
+    public async Task<(SuperAdmin? Admin, bool Had)> RemoveTwoFactorAsync(int id, CancellationToken cancellationToken, string? current = null)
+    {
+        await using var db = Open();
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var had = await RemoveTwoFactorAsync(db, id, current, cancellationToken);
+        var admin = await db.SuperAdmins.AsNoTracking().SingleOrDefaultAsync(a => a.Id == id, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return (admin, had);
+    }
+
+    private static async Task<bool> RemoveTwoFactorAsync(TenantRegistryDbContext db, int id, string? current, CancellationToken cancellationToken)
+    {
+        // One who must set it up again (MustSetUpTwoFactor) has it too, as far as a reset goes: no longer.
+        if (await db.SuperAdmins.Where(a => a.Id == id && (a.TwoFactorSecret != null || (current == null && a.MustSetUpTwoFactor)) && (current == null || a.TwoFactorSecret == current)).ExecuteUpdateAsync(
+            s => s.SetProperty(a => a.TwoFactorSecret, (string?)null).SetProperty(a => a.TwoFactorLastStep, 0).SetProperty(a => a.TwoFactorEnabledAt, (DateTimeOffset?)null)
+                .SetProperty(a => a.MustSetUpTwoFactor, false)
+                .SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null).SetProperty(a => a.FailedCodes, 0).SetProperty(a => a.TwoFactorLockouts, 0),
+            cancellationToken) != 1)
+        {
+            return false;
+        }
+
+        await db.RecoveryCodes.Where(c => c.SuperAdminId == id).ExecuteDeleteAsync(cancellationToken);
+        return true;
+    }
+
+    private static async Task ReplaceRecoveryCodesAsync(TenantRegistryDbContext db, int id, IReadOnlyList<string> hashes, CancellationToken cancellationToken)
+    {
+        await db.RecoveryCodes.Where(c => c.SuperAdminId == id).ExecuteDeleteAsync(cancellationToken);
+        db.RecoveryCodes.AddRange(hashes.Select(hash => new SuperAdminRecoveryCode { SuperAdminId = id, CodeHash = hash }));
+        await db.SaveChangesAsync(cancellationToken);
     }
 
     // Sessions and tokens
@@ -473,27 +679,39 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     }
 
     /// <summary>
-    /// A new browser session for <paramref name="admin"/>, as <see cref="CheckPasswordAsync"/> returned them; returns what its
-    /// cookie holds, or null when their password was changed since.
+    /// A new browser session for <paramref name="admin"/>, as <see cref="CheckPasswordAsync"/> (or a second factor) found
+    /// them; returns what its cookie holds, or null when their password or two-factor key was changed since: a password
+    /// checked just before two-factor sign-in was set up, say, doesn't get in without a code after it.
+    /// <paramref name="secondFactor"/>: they gave one (<see cref="SuperAdminToken.SecondFactor"/>).
     /// </summary>
-    public async Task<string?> CreateSessionAsync(SuperAdmin admin, CancellationToken cancellationToken)
+    public async Task<string?> CreateSessionAsync(SuperAdmin admin, CancellationToken cancellationToken, bool secondFactor = false)
     {
         var now = time.GetUtcNow();
-        var secret = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
         await using var db = Open();
         await db.Tokens.Where(t => t.Kind == SuperAdminTokenKind.Session && t.ExpiresAt <= now).ExecuteDeleteAsync(cancellationToken);
-        var session = new SuperAdminToken
+        var session = NewSession(admin.Id, secondFactor, out var secret);
+        return await IssueAsync(
+            db,
+            session,
+            () => db.SuperAdmins.AnyAsync(a => a.Id == admin.Id && a.PasswordHash == admin.PasswordHash && a.TwoFactorSecret == admin.TwoFactorSecret, cancellationToken),
+            cancellationToken) ? secret : null;
+    }
+
+    private SuperAdminToken NewSession(int adminId, bool secondFactor, out string secret)
+    {
+        var now = time.GetUtcNow();
+        secret = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
+        return new SuperAdminToken
         {
-            SuperAdminId = admin.Id,
+            SuperAdminId = adminId,
             Kind = SuperAdminTokenKind.Session,
             Name = "",
             TokenHash = ApiKeyTokens.Hash(secret),
             TokenPrefix = "",
             CreatedAt = now,
             ExpiresAt = now + SessionLifetime,
+            SecondFactor = secondFactor,
         };
-        return await IssueAsync(
-            db, session, () => db.SuperAdmins.AnyAsync(a => a.Id == admin.Id && a.PasswordHash == admin.PasswordHash, cancellationToken), cancellationToken) ? secret : null;
     }
 
     /// <summary>A new access token, made in the session <paramref name="sessionId"/>; null when that has ended.</summary>

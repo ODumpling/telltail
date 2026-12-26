@@ -3,7 +3,7 @@ import { createRootRouteWithContext, redirect } from '@tanstack/react-router'
 import { PlaceholderPage } from '@/components/placeholder-page'
 import { RootLayout } from '@/components/root-layout'
 import { authStateQuery } from '@/lib/api'
-import { consoleHome, isConsolePath, publicPaths, safeRedirect } from '@/lib/auth'
+import { consoleHome, consoleTwoFactorPath, isConsolePath, publicPaths, safeRedirect } from '@/lib/auth'
 
 export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()({
   // Fresh install → /setup; signed out → /login (back to where they were after); signed in → away from both. The
@@ -16,6 +16,8 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
     const onConsolePage = isConsolePath(location.pathname)
     if (auth.console?.user) {
       if (!onConsolePage) throw redirect({ to: consoleHome })
+      // Where two-factor sign-in is required and they haven't set it up, nothing else works until they have.
+      if (auth.console.user.twoFactorSetupRequired && location.pathname !== consoleTwoFactorPath) throw redirect({ to: consoleTwoFactorPath })
     } else if (auth.enabled && auth.setupRequired) {
       if (location.pathname !== '/setup') throw redirect({ to: '/setup' })
     } else if (auth.enabled && !auth.user) {

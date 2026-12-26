@@ -6,6 +6,9 @@ export const publicPaths = ['/login', '/setup']
 /** Where the super-admins' console is, on its own host (`AuthState.console`); no other host has these pages. */
 export const consoleHome = '/tenants'
 
+/** The console's page for the signed-in super-admin's two-factor sign-in: the only one while they must set it up. */
+export const consoleTwoFactorPath = '/tenants/two-factor'
+
 /**
  * Whether a same-app path (its query included) is one of the console's pages: as the server's check, no `\` and no `.`
  * or `..` segment (`%2e` too), which would resolve to a page outside them.

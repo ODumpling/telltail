@@ -34,6 +34,7 @@
     <PackageReference Include="Grpc.AspNetCore.Server" Version="2.76.0" />
     <PackageReference Include="ITfoxtec.Identity.Saml2" Version="4.22.3" />
     <PackageReference Include="MaxMind.Db" Version="5.3.0" />
+    <PackageReference Include="QRCoder" Version="1.9.0" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.Negotiate" Version="10.0.16" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="10.0.16" />
     <!-- Only for NuGet audit (GHSA-jhxf-6qff-p2jg): on net10.0 the fix is the 10.0.16 runtime. Remove once Microsoft.IdentityModel.Tokens depends on 10.0.16 or later (8.25.0 still brings 10.0.2). -->
