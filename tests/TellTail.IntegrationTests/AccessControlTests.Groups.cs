@@ -37,6 +37,8 @@ public sealed partial class AccessControlTests
     [InlineData("s-1-5-21-1-2-3-1107", "S-1-5-21-1-2-3-1107", true)]
     [InlineData("S-1-5-21-1-2-3-1107", "S-1-5-21-1-2-3-11070", false)]
     [InlineData(" contractors ", "contractors", false)]
+    [InlineData(@"CORP\Contractors", @"corp\contractors", true)]
+    [InlineData(@"CORP\Contractors", @"CORP\Contractors2", false)]
     public void A_listed_group_names_a_stored_one_by_value_dn_group_name_or_sid(string listed, string stored, bool matches)
     {
         Assert.Equal(matches, PolicyGroups.Matches(listed, stored));
@@ -44,9 +46,33 @@ public sealed partial class AccessControlTests
     }
 
     [Fact]
+    public void A_windows_group_listed_by_name_matches_its_sid_and_the_very_name_a_single_sign_on_records()
+    {
+        // As saved (#403): the SID looked up, the name beside it.
+        const string Sid = "S-1-5-21-1-2-3-1107";
+        var policy = new AccessPolicy { Id = 1, Name = "Contractors", Filter = "Tenant = 'a'", Groups = [Sid], GroupNames = new() { [Sid] = @"CORP\Contractors" } };
+
+        // A Windows sign-in records the SID; an identity provider sending domain-qualified names, the name.
+        Assert.True(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [Sid.ToLowerInvariant()]).IsRestricted);
+        Assert.True(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [@"CORP\Contractors"]).IsRestricted);
+        // Ignoring case, as Windows names are: a name typed in other case than the identity provider sends still matches.
+        Assert.True(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [@"corp\contractors"]).IsRestricted);
+        Assert.False(AccessPolicyService.ScopeForUser([policy], "u", Role.Viewer, [@"CORP\Contractors2", @"OTHER\Contractors", "S-1-5-21-1-2-3-1108"]).IsRestricted);
+
+        // Of more groups than are kept, both are kept first.
+        var sent = Enumerable.Range(0, TellTailUser.MaxGroups).Select(i => $"g{i}").Append(@"CORP\Contractors").Append(Sid).ToList();
+        var kept = PolicyGroups.Cap(sent, [.. policy.MatchedGroups()], out _);
+        Assert.Contains(@"CORP\Contractors", kept);
+        Assert.Contains(Sid, kept);
+    }
+
+    [Fact]
     public async Task Policy_groups_are_validated_and_their_changes_audited()
     {
-        await AssertInvalidAsync(new { name = "x", groups = new[] { @"CORP\Contractors" } }, "groups", "SID or DN");
+        // Without Windows sign-in nothing looks a DOMAIN\Group name up (#403); other values with a \ are never groups.
+        await AssertInvalidAsync(new { name = "x", groups = new[] { @"CORP\Contractors" } }, "groups", "looked up only with Windows sign-in on");
+        await AssertInvalidAsync(new { name = "x", groups = new[] { @"CORP\Ops\EU" } }, "groups", "one \\, with the domain before it");
+        await AssertInvalidAsync(new { name = "x", groups = new[] { @"\Ops" } }, "groups", "DOMAIN\\Group name");
         await AssertInvalidAsync(new { name = "x", groups = new[] { " " } }, "groups", "1–512");
         await AssertInvalidAsync(new { name = "x", groups = new[] { new string('g', 513) } }, "groups", "1–512");
         await AssertInvalidAsync(new { name = "x", groups = new[] { "a\nb" } }, "groups", "control characters");

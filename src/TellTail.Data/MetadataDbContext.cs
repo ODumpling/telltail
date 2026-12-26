@@ -526,6 +526,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         policy.Property(p => p.Roles).HasConversion(StringListConverter, StringListComparer);
         policy.Property(p => p.UserIds).HasConversion(StringListConverter, StringListComparer);
         policy.Property(p => p.Groups).HasConversion(StringListConverter, StringListComparer).HasDefaultValue(new List<string>());
+        policy.Property(p => p.GroupNames).HasConversion(StringMapConverter, StringMapComparer).HasDefaultValue(new Dictionary<string, string>());
         policy.Property(p => p.ApiKeyIds).HasConversion(IntListConverter, IntListComparer);
 
         var apiKey = modelBuilder.Entity<ApiKey>();
@@ -561,6 +562,16 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
     private static readonly ValueComparer<List<string>> StringListComparer = new(
         (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, s) => HashCode.Combine(hash, s)), v => v.ToList());
+
+    // A map of strings as one JSON text column: {"a":"b"}.
+    private static readonly ValueConverter<Dictionary<string, string>, string> StringMapConverter = new(
+        v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+        v => JsonSerializer.Deserialize<Dictionary<string, string>>(v, (JsonSerializerOptions?)null) ?? new());
+
+    private static readonly ValueComparer<Dictionary<string, string>> StringMapComparer = new(
+        (a, b) => a!.Count == b!.Count && !a.Except(b).Any(),
+        v => v.Aggregate(0, (hash, kv) => HashCode.Combine(hash, kv.Key, kv.Value)),
+        v => new Dictionary<string, string>(v));
 
     private static readonly ValueConverter<List<int>, string> IntListConverter = new(
         v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
