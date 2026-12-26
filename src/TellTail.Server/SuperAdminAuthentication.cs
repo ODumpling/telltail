@@ -36,8 +36,8 @@ internal sealed class SuperAdminAuthentication(
     /// <summary>
     /// Claim present on a session that must set two factors up before anything else (<see cref="ConsoleOptions.RequireTwoFactor"/>,
     /// or <see cref="SuperAdmin.MustSetUpTwoFactor"/>):
-    /// decided on every request, so a session from before the setting was turned on owes it too. Not on an access token,
-    /// which a script uses.
+    /// decided on every request, so a session from before the setting was turned on owes it too. On an access token too,
+    /// which can't set anything up: one made with the password alone (before it was required) waits for its super-admin.
     /// </summary>
     private const string SetupRequiredClaim = "telltail:super_admin_two_factor_setup";
 
@@ -83,7 +83,7 @@ internal sealed class SuperAdminAuthentication(
         {
             identity.AddClaim(new Claim(TwoFactorClaim, "true"));
         }
-        else if (kind == SuperAdminTokenKind.Session && !admin.External && (tenants.Console.RequireTwoFactor || admin.MustSetUpTwoFactor))
+        else if (!admin.External && (tenants.Console.RequireTwoFactor || admin.MustSetUpTwoFactor))
         {
             identity.AddClaim(new Claim(SetupRequiredClaim, "true"));
         }

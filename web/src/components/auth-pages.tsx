@@ -85,6 +85,8 @@ function ConsoleLogin({ console }: { console: ConsoleState }) {
     onSuccess: (result) => {
       if (!('challenge' in result)) return signedIn(result)
       if (!mounted()) return
+      // The new code step starts clean: not with the error that ended the last one.
+      code.reset()
       setRanOut(null)
       setChallenge(result.challenge)
     },

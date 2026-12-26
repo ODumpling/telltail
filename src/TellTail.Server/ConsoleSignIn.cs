@@ -339,9 +339,12 @@ internal static class ConsoleSignIn
         await audit.RecordAsync(action, TenantConsole.TargetOf(admin), Reason(result), AuditOutcome.Failure, cancellationToken: cancellationToken);
         return Invalid(
             field,
-            result == SecondFactor.LockedOut
-                ? $"Too many wrong codes: try again in {TenantRegistry.LockoutTime.TotalMinutes:0} minutes."
-                : "Enter the code your app shows now, or one of your recovery codes.");
+            result switch
+            {
+                SecondFactor.LockedOut => $"Too many wrong codes: try again in {TenantRegistry.LockoutTime.TotalMinutes:0} minutes.",
+                SecondFactor.Replayed => "That code was used already: wait for the next one your app shows.",
+                _ => "Enter the code your app shows now, or one of your recovery codes.",
+            });
     }
 
     private static string Reason(SecondFactor result) => result switch

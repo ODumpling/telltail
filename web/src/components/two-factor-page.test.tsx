@@ -88,6 +88,13 @@ describe('Super-admins’ console: two-factor sign-in', () => {
     await user.type(await screen.findByLabelText('Code'), '123456{Enter}')
     expect(await screen.findByRole('heading', { name: 'Super-admin sign in' })).toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent('Your sign-in ran out. Enter your password again.')
+
+    // The next code step starts without that error.
+    await user.clear(screen.getByLabelText('User name'))
+    await user.clear(screen.getByLabelText('Password'))
+    await signIn(user)
+    expect(await screen.findByLabelText('Code')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('where it is required, has them set it up before anything else, and shows the recovery codes once', async () => {

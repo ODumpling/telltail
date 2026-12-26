@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Data.Audit;
+using TellTail.Data.Tenants;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -224,12 +225,22 @@ public sealed class ConsoleTwoFactorTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.Forbidden, (await root.PostAsJsonAsync("/api/console/tokens", new { name = "ci" }, Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await root.PostAsJsonAsync("/api/console/super-admins", new { userName = "eve", password = "a long enough password" }, Ct)).StatusCode);
 
+        // An access token made before it was required (by a password, maybe stolen) waits for it too.
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        var signedIn = (await registry.CheckPasswordAsync(Tenancy.SuperAdmin, Tenancy.SuperAdminPassword, Ct)).Admin!;
+        var session = (await registry.FindTokenAsync((await registry.CreateSessionAsync(signedIn, Ct))!, SuperAdminTokenKind.Session, Ct))!;
+        var script = server.CreateClient(new() { BaseAddress = new Uri($"http://{Tenancy.ConsoleHost}/"), HandleCookies = false });
+        script.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Bearer", (await registry.CreateTokenAsync(signedIn.Id, session.Id, "old script", TimeSpan.FromDays(1), Ct))!.Value.Secret);
+        Assert.Equal(HttpStatusCode.Forbidden, (await script.GetAsync("/api/tenants", Ct)).StatusCode);
+
         // Set up in this very session, which then does everything; anyone else's sessions, from before, ended.
         var before = server.At(Tenancy.ConsoleHost);
         Assert.Equal(HttpStatusCode.OK, (await SignInAsync(before)).StatusCode);
         var key = await SetUpAsync(root);
         Assert.Equal(HttpStatusCode.OK, (await root.GetAsync("/api/tenants", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await before.GetAsync("/api/tenants", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await script.GetAsync("/api/tenants", Ct)).StatusCode);
 
         // It can't be turned off here, only replaced.
         _clock.Advance(TimeSpan.FromSeconds(Totp.StepSeconds));

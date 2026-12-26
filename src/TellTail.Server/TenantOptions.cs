@@ -151,8 +151,8 @@ public sealed class ConsoleOptions
 
     /// <summary>
     /// Super-admins with a password must sign in with a code of an authenticator app too (<see cref="ConsoleTwoFactor"/>): one
-    /// who hasn't set it up is asked to at their next sign-in, and can do nothing else until then. Their access tokens go on
-    /// working. Single sign-on's super-admins are left to their identity provider.
+    /// who hasn't set it up is asked to at their next sign-in, and can do nothing else until then, nor can their access
+    /// tokens. Single sign-on's super-admins are left to their identity provider.
     /// </summary>
     public bool RequireTwoFactor { get; set; }
 }
