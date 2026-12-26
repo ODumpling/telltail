@@ -483,7 +483,10 @@ describe('tqlCompletions in piped queries', () => {
     expect(piped('| join (| stats count(*) as n by time(1h) as t | eval u = t | stats sum(n) as s by u) on u = ‸')).toEqual(['@Timestamp'])
     expect(piped('| join (| stats count(*) as n by time(1h) as t | fields t as u, n | stats sum(n) as s by u) on u = ‸')).toEqual(['@Timestamp'])
     expect(piped('| join (| stats count(*) as n by time(1h) as t | eval t = 1 | stats sum(n) as s by t) on t = ‸')).not.toEqual(['@Timestamp'])
-    expect(piped('| stats count(*) as c by time(1h) | join (| stats count(*) as n by time(1h)) on time(1h) = ‸')).toContain('time(1h)')
+    expect(piped('| stats count(*) as c by time(1h) | join (| stats count(*) as n by time(1h)) on time(1h) = ‸')).toEqual(['time(1h)'])
+    // After stats only these rows' time columns, under their as names (Opus r6).
+    expect(piped('| stats count(*) as c by time(1h) as w, @Service | join (| stats count(*) as n by time(1h) as t | stats sum(n) as s by t) on t = ‸')).toEqual(['w'])
+    expect(piped('| stats count(*) as c by @Service | join (| stats count(*) as n by time(1h)) on time(1h) = ‸')).toEqual([])
     expect(piped('| join (| stats count(*) as n by @Service) on @Service = ‸')).toContain('@Service')
     // A key named by an eval of itself stays the key; one parse names anew isn't (Sol r4).
     expect(piped('| join (| stats count(*) as n by svc | eval svc = svc) on ‸')).toEqual(['svc'])

@@ -463,12 +463,16 @@ export function tqlCompletions(
     const stage = piped?.stage
     // Where a stage takes a name of its own (eval x =, as x, lookup's table and columns) or a number (limit): nothing to offer.
     const stageAt = stage !== undefined ? stageSlot(stage, before, text) : undefined
-    // A joined time key's value is a time (Sol r4): @Timestamp, or after stats one of these rows' columns. Another name
-    // of a time before stats (eval t = @Timestamp) is taken too but not offered: the server says which are (Opus r5).
-    if (stageAt === 'time' && !piped?.columnsOnly) {
-      return typing || context.explicit ? { from, to, options: [{ label: '@Timestamp', type: 'constant' }] } : null
+    // A joined time key's value is a time (Sol r4): @Timestamp, or after stats these rows' time columns (Opus r6). Another
+    // name of a time (eval t = @Timestamp, an earlier join's time column) is taken too but not offered: the server says
+    // which are (Opus r5).
+    if (stageAt === 'time') {
+      if (!typing && !context.explicit) return null
+      const { keys, times } = joinedColumns(preceding)
+      const labels = piped?.columnsOnly ? [...keys].filter(([, key]) => times.has(key)).map(([label]) => label) : ['@Timestamp']
+      return labels.length > 0 ? { from, to, options: labels.map((label) => ({ label, type: piped?.columnsOnly ? 'variable' : 'constant' })) } : null
     }
-    const slot = stageAt === 'time' ? 'value' : stageAt
+    const slot = stageAt
     if (slot === 'none') return null
     if (slot && typeof slot === 'object') {
       if (!typing && !context.explicit) return null

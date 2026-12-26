@@ -152,6 +152,10 @@ public sealed class JoinTests
         Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| join (| stats count(*) as n by time(1h)) on time(1h) = @Service"));
         Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| join (| stats count(*) as n, max(Elapsed) by @Service) on @Service"));
 
+        // After stats, a time key's value is a time column of the rows, by its as name (Opus r6).
+        Assert.Single(TqlParser.ParseAggregate("| stats count(*) as c by time(1h) as w, @Service | join (| stats count(*) as n by time(1h) as t | stats sum(n) as s by t) on t = w").Pipeline!.Joins);
+        Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| stats count(*) as c by time(1h) as w | join (| stats count(*) as n by time(1h)) on time(1h) = c"));
+
         // A key grouping an earlier time column is a time too (Opus r5).
         foreach (var joined in (string[])[
             "| stats count(*) as n by time(1h) as t | stats sum(n) as s by t",
