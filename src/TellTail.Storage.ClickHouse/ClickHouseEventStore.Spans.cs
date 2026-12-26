@@ -39,7 +39,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
     /// <summary>
     /// Tests: the query memory past which a trace search's candidate ids spill to disk (<see cref="ExternalSetSetting"/>,
-    /// from ClickHouse 26.10; 0 sends none) in place of half their cap, so a few thousand candidates spill uncapped.
+    /// from ClickHouse 26.10; 0 sends none) in place of <see cref="ExternalSetThreshold"/> of their cap, so a few thousand
+    /// candidates spill uncapped.
     /// </summary>
     internal long? ExternalSetBytes { get; set; }
 
@@ -304,8 +305,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// by its keys (<see cref="SpillAggregationsByKeys"/>), on one thread. What still grows with the data: the candidate
     /// ids (a set of every candidate trace's id: newest first, a light search reads the newest of them first,
     /// <see cref="TraceSearchWindowSteps"/>; past <see cref="TraceSpillBytes"/> in memory the search is refused,
-    /// <see cref="CandidateSetSetting"/>, but from ClickHouse 26.10 the set spills to disk once the query holds half of
-    /// it or would with its next block, <see cref="ExternalSetSetting"/>, and is refused only at about 5 times as many
+    /// <see cref="CandidateSetSetting"/>, but from ClickHouse 26.10 the set spills to disk once the query holds about
+    /// it or would with its next block, <see cref="ExternalSetThreshold"/>, and is refused only at about 5 times as many
     /// ids, 16 bytes an id) and, merging a spilled sort, a block and a read buffer per file (the sorted spans over the
     /// limit's share of a thread). (A GROUP BY with argMin, as the service map keeps its copies,
     /// measured four to ten times slower, and four times the memory without spilling.) The filter
@@ -564,5 +565,6 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             return traces;
         }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent, sortByBytes: TraceSpillBytes > 0,
             threadsFor: TraceSpillBytes, setBytes: CandidateSetBytes ?? TraceSpillBytes,
-            externalSetBytes: ExternalSetBytes ?? (CandidateSetBytes ?? TraceSpillBytes) / 2);
+            externalSetBytes: ExternalSetBytes ?? ExternalSetThreshold(CandidateSetBytes ?? TraceSpillBytes),
+            externalSetBudget: (CandidateSetBytes ?? TraceSpillBytes) / 4);
 }

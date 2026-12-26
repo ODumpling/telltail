@@ -562,18 +562,22 @@ public sealed class ClickHouseSpillSettingsTests
 
         Assert.Equal([null, "23068672", null, null, null], Sent(server, ClickHouseEventStore.CandidateSetSetting));
         Assert.Equal([null, "throw", null, null, null], Sent(server, ClickHouseEventStore.CandidateSetOverflowSetting));
-        // From ClickHouse 26.10 the set spills to disk once the query holds half the cap, with a quarter of it each for
-        // the spilled set's Bloom filter and cache of blocks (#414).
+        // From ClickHouse 26.10 the set spills to disk once the query holds the cap less 16 MiB, at least half of it (here,
+        // half), with a quarter of it each for the spilled set's Bloom filter and cache of blocks (#414).
         Assert.Equal([null, "11534336", null, null, null], Sent(server, ClickHouseEventStore.ExternalSetSetting));
         Assert.Equal([null, "5767168", null, null, null], Sent(server, ClickHouseEventStore.ExternalSetBloomFilterSetting));
         Assert.Equal([null, "5767168", null, null, null], Sent(server, ClickHouseEventStore.ExternalSetCacheSetting));
 
-        // At the default 512 MiB: the spilled set's budgets at ClickHouse's own (128 MiB).
+        // At the default 512 MiB: the set spills at 496 MiB, about where the cap would refuse it (council r7), its budgets
+        // at ClickHouse's own (128 MiB).
         store.TraceSpillBytes = ClickHouseOptions.DefaultSpillBytes;
         await Reads["trace search"](store);
-        Assert.Equal(["268435456"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: Reads.Count));
+        Assert.Equal(["520093696"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: Reads.Count));
         Assert.Equal(["134217728"], Sent(server, ClickHouseEventStore.ExternalSetBloomFilterSetting, skip: Reads.Count));
         Assert.Equal(["134217728"], Sent(server, ClickHouseEventStore.ExternalSetCacheSetting, skip: Reads.Count));
+        // Half up to 32 MiB (a set under the threshold or 16 MiB never spills), 16 MiB under the cap past it.
+        Assert.Equal([0, 512L << 10, 16L << 20, 32L << 20, 496L << 20],
+            ((long[])[0, 1L << 20, 32L << 20, 48L << 20, 512L << 20]).Select(ClickHouseEventStore.ExternalSetThreshold));
 
         // None at 0.
         store.TraceSpillBytes = 0;
@@ -635,7 +639,7 @@ public sealed class ClickHouseSpillSettingsTests
         // Rejected, the search runs again without all three, the cap and the spill settings kept; the next leaves them out.
         await Reads["trace search"](store);
         await Reads["trace search"](store);
-        Assert.Equal(["268435456", null, null], Sent(server, ClickHouseEventStore.ExternalSetSetting));
+        Assert.Equal(["520093696", null, null], Sent(server, ClickHouseEventStore.ExternalSetSetting));
         Assert.Equal(["134217728", null, null], Sent(server, ClickHouseEventStore.ExternalSetBloomFilterSetting));
         Assert.Equal(["134217728", null, null], Sent(server, ClickHouseEventStore.ExternalSetCacheSetting));
         Assert.Equal(Enumerable.Repeat<string?>("536870912", 3), Sent(server, ClickHouseEventStore.CandidateSetSetting));
@@ -647,7 +651,7 @@ public sealed class ClickHouseSpillSettingsTests
         time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
         await Reads["trace search"](store);
         await Reads["trace search"](store);
-        Assert.Equal(["268435456", "268435456"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: 3));
+        Assert.Equal(["520093696", "520093696"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: 3));
     }
 
     [Fact]
@@ -667,7 +671,7 @@ public sealed class ClickHouseSpillSettingsTests
         var time = new ManualTime();
         using var store = server.Connect(time);
         await Reads["trace search"](store);
-        Assert.Equal(["268435456", "268435456", null], Sent(server, ClickHouseEventStore.ExternalSetSetting));
+        Assert.Equal(["520093696", "520093696", null], Sent(server, ClickHouseEventStore.ExternalSetSetting));
 
         rejectSpill = false;
         time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
@@ -692,12 +696,12 @@ public sealed class ClickHouseSpillSettingsTests
             }
         };
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.ListTracesAsync(new TraceSearch(), cancel.Token));
-        Assert.Equal(["268435456"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: 3));
+        Assert.Equal(["520093696"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: 3));
         (cancelling, time.OnTimestamp) = (false, null);
 
         // The next search sends the spill settings (the server takes them now); the cap stays out, rejected just now.
         await Reads["trace search"](store);
-        Assert.Equal(["268435456"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: 4));
+        Assert.Equal(["520093696"], Sent(server, ClickHouseEventStore.ExternalSetSetting, skip: 4));
         Assert.Equal([null], Sent(server, ClickHouseEventStore.CandidateSetSetting, skip: 4));
     }
 
@@ -714,7 +718,7 @@ public sealed class ClickHouseSpillSettingsTests
 
         await Reads["trace search"](store);
         Assert.Equal(["536870912", null], Sent(server, ClickHouseEventStore.CandidateSetSetting));
-        Assert.Equal(["268435456", "268435456"], Sent(server, ClickHouseEventStore.ExternalSetSetting));
+        Assert.Equal(["520093696", "520093696"], Sent(server, ClickHouseEventStore.ExternalSetSetting));
     }
 
     // RowBinaryWithNamesAndTypes: the trace search's columns, a row per trace (its id and start; one root span).

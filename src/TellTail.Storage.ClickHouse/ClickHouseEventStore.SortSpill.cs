@@ -128,11 +128,12 @@ public sealed partial class ClickHouseEventStore
     /// The setting with which ClickHouse spills the set of an IN with a subquery to disk once the query holds more than
     /// this many bytes, or would: while the set is built, with its next block (its table's growth and what spilling
     /// takes); once built, while the query uses it, with what the set takes on disk (its Bloom filter and index)
-    /// (<c>max_bytes_before_external_set</c>, from
-    /// ClickHouse 26.10; a set smaller than this or 16 MiB, whichever is less, stays in memory): a trace search's
-    /// candidate trace ids (#414). Sent at half the search's cap on them (<see cref="CandidateSetSetting"/>), so a set
-    /// spills before its memory reaches the cap (the query's memory, which the threshold measures, holds the set and
-    /// more), with a quarter each for the Bloom filter (<see cref="ExternalSetBloomFilterSetting"/>) and the cache of
+    /// (<c>max_bytes_before_external_set</c>, from ClickHouse 26.10; a set smaller than this or 16 MiB, whichever is
+    /// less, stays in memory): a trace search's candidate trace ids (#414). Sent at <see cref="ExternalSetThreshold"/> of
+    /// the search's cap on them (<see cref="CandidateSetSetting"/>), so a set spills before its memory reaches the cap
+    /// (the query's memory, which the threshold measures, holds the set and more), and one that fit under the cap before
+    /// still stays in memory, with a quarter of the cap each for the Bloom filter
+    /// (<see cref="ExternalSetBloomFilterSetting"/>) and the cache of
     /// blocks (<see cref="ExternalSetCacheSetting"/>) a spilled set keeps in memory: at the default 512 MiB, those two at
     /// ClickHouse's own 128 MiB. A spilled set is slower to look up: over a day of 10 million spans (a million candidate
     /// traces of ten, of 20 million spans read) on 26.11, 0.8 to 1.1 s against 0.3 to 0.45 s in memory, at 215 to 275 MiB
@@ -147,6 +148,18 @@ public sealed partial class ClickHouseEventStore
     /// settings, and the cap refuses a search whose set passes it.
     /// </summary>
     internal const string ExternalSetSetting = "max_bytes_before_external_set";
+
+    /// <summary>
+    /// The <see cref="ExternalSetSetting"/> sent for a candidate set capped at <paramref name="setBytes"/> (none at 0): the
+    /// cap less 16 MiB (ClickHouse's own run of a spilled set, which it sorts in memory as it spills), and no less than
+    /// half of it, as a set under the threshold or 16 MiB, whichever is less, never spills (32 MiB and under: half). The
+    /// set spills only about where the cap would have refused it, not sooner (council r7): one spilled while it is built
+    /// gives up the trace id skip index, and the search's read of the candidates' spans has no time bound (whole traces),
+    /// so it would read every span kept where a set in memory read the granules holding a candidate. Measured on 26.11:
+    /// with the threshold at the cap itself, a set past 32, 64 and 256 MiB caps (a million ids of 87 MiB, 12 million of
+    /// 1 GiB) spilled before the cap refused it, and every search passed.
+    /// </summary>
+    internal static long ExternalSetThreshold(long setBytes) => setBytes <= 0 ? 0 : Math.Max(setBytes / 2, setBytes - (16L << 20));
 
     /// <inheritdoc cref="ExternalSetSetting"/>
     internal const string ExternalSetBloomFilterSetting = "max_bytes_for_external_set_bloom_filter";
@@ -540,14 +553,15 @@ public sealed partial class ClickHouseEventStore
     /// where the user's queries would run on more (<see cref="ThreadsSetting"/>), with the same fallback. A read whose IN
     /// set is capped (<paramref name="setBytes"/> above 0) sends <see cref="CandidateSetSetting"/> at it, and one whose IN
     /// set may spill (<paramref name="externalSetBytes"/> above 0) sends <see cref="ExternalSetSetting"/> at it with its
-    /// Bloom filter's and cache's budgets at half of it, each with the same fallback. Each query sent is announced to
-    /// <paramref name="sending"/> (its id and settings) first.
+    /// Bloom filter's and cache's budgets at <paramref name="externalSetBudget"/> each (at least a byte), with the same
+    /// fallback. Each query sent is announced to <paramref name="sending"/> (its id and settings) first.
     /// </summary>
     private async Task<T> ReadSpillingSortAsync<T>(
         string sql, ClickHouseParameterCollection parameters, Func<DbDataReader, Task<T>> read,
         Dictionary<string, object> settings, bool smallSortBlocks, CancellationToken cancellationToken,
         bool oldAnalyzer = false, Action<string, IReadOnlyDictionary<string, object>>? sending = null,
-        bool sortByBytes = true, bool sharedSnapshot = false, long threadsFor = 0, long setBytes = 0, long externalSetBytes = 0)
+        bool sortByBytes = true, bool sharedSnapshot = false, long threadsFor = 0, long setBytes = 0, long externalSetBytes = 0,
+        long externalSetBudget = 0)
     {
         // The settings this query sends that a server may reject, each with its values and the state it saw (see
         // SpillSetting.ToSend); the rest are always sent.
@@ -585,8 +599,8 @@ public sealed partial class ClickHouseEventStore
 
         if (externalSetBytes > 0 && _externalSet.ToSend(Time) is { } external)
         {
-            // A budget of 0 would turn the filter or the cache off: at least a byte (a threshold of 1 byte is tests').
-            var budget = Math.Max(externalSetBytes / 2, 1);
+            // A budget of 0 would turn the filter or the cache off: at least a byte (tests spill an uncapped set).
+            var budget = Math.Max(externalSetBudget, 1);
             optional.Add((_externalSet,
                 [(ExternalSetSetting, externalSetBytes), (ExternalSetBloomFilterSetting, budget), (ExternalSetCacheSetting, budget)], external));
         }
