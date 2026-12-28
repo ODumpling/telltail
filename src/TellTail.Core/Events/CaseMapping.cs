@@ -28,30 +28,50 @@ public sealed partial class CaseMapping
 
     /// <summary>
     /// What tells how a store evaluates filters that change case from how another does (#432): the store's kind and a
-    /// hash of its mapping (<c>embedded:…</c>, <c>clickhouse:…</c>). The same on every node of one store and after a
-    /// restart; another only for another kind of store, or one whose Unicode data changes what it lower- or upper-cases,
-    /// never for an upgrade that changes neither. The kind is in it as well as the mapping, as the store's other Unicode
-    /// data (the words <c>search</c> finds) is its own too.
+    /// hash of its mapping and of the code points <c>search</c> reads as part of a word (<see cref="WordsKey"/>), which
+    /// its Unicode data decides too (<c>embedded:…</c>, <c>clickhouse:…</c>). The same on every node of one store and
+    /// after a restart; another only for another kind of store, or one whose Unicode data changes what it lower- or
+    /// upper-cases or reads as words, never for an upgrade that changes none of that.
     /// </summary>
     public string Key { get; }
 
     /// <summary>
     /// A mapping from the lower- and upper-case forms of each code point (U+0080 and up) a store changes; ASCII letters
     /// always change to <c>a</c>-<c>z</c> and <c>A</c>-<c>Z</c>, and every other code point is left alone.
-    /// <paramref name="store"/>: the kind of store it is (<c>clickhouse</c>), which <see cref="Key"/> starts with.
+    /// <paramref name="store"/>: the kind of store it is (<c>clickhouse</c>), which <see cref="Key"/> starts with;
+    /// <paramref name="words"/>: the code points (U+0080 and up) its <c>search</c> reads as part of a word, for the key
+    /// (null when not known).
     /// </summary>
-    public static CaseMapping FromCodePoints(string store, IEnumerable<KeyValuePair<int, string>> lower, IEnumerable<KeyValuePair<int, string>> upper)
+    public static CaseMapping FromCodePoints(
+        string store, IEnumerable<KeyValuePair<int, string>> lower, IEnumerable<KeyValuePair<int, string>> upper, IEnumerable<int>? words = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(store);
         ArgumentNullException.ThrowIfNull(lower);
         ArgumentNullException.ThrowIfNull(upper);
         var (lowered, uppered) = (lower.Where(p => p.Key >= 0x80).ToFrozenDictionary(), upper.Where(p => p.Key >= 0x80).ToFrozenDictionary());
-        return new(KeyOf(store, lowered, uppered), lowered, uppered);
+        return new(KeyOf(store, lowered, uppered, words is null ? "" : WordsKey(words)), lowered, uppered);
     }
 
-    // The embedded tables' key: what they map, as a store's mapping is hashed (not how the runs encode it), so tables
-    // regenerated from a DuckDB that changes case otherwise get another key, and only those.
-    private static string EmbeddedKey() => KeyOf("embedded", Expand(LowerRuns.ToArray()), Expand(UpperRuns.ToArray()));
+    /// <summary>
+    /// The code points (U+0080 and up) a store's <c>search</c> reads as part of a word (those its regular expressions
+    /// don't take for <see cref="TellTail.Query.SearchQuery.Separators"/>), hashed in code point order: 32 hex digits.
+    /// </summary>
+    public static string WordsKey(IEnumerable<int> words)
+    {
+        ArgumentNullException.ThrowIfNull(words);
+        var text = new StringBuilder();
+        foreach (var code in words.Where(c => c >= 0x80).Distinct().Order())
+        {
+            text.Append(code.ToString("X", CultureInfo.InvariantCulture)).Append(',');
+        }
+
+        return Hash(text.ToString());
+    }
+
+    // The embedded tables' key: what they map, as a store's mapping is hashed (not how the runs encode it), and the
+    // embedded store's words (EmbeddedWords), so tables regenerated from a DuckDB that changes case or words otherwise get
+    // another key, and only those.
+    private static string EmbeddedKey() => KeyOf("embedded", Expand(LowerRuns.ToArray()), Expand(UpperRuns.ToArray()), EmbeddedWords);
 
     // Every code point a table's runs change, and what to.
     private static IEnumerable<KeyValuePair<int, string>> Expand(int[] runs)
@@ -66,8 +86,8 @@ public sealed partial class CaseMapping
         }
     }
 
-    // The store's kind and its mapping (code points from U+0080, each once), hashed in code point order.
-    private static string KeyOf(string store, IEnumerable<KeyValuePair<int, string>> lower, IEnumerable<KeyValuePair<int, string>> upper)
+    // The store's kind, its mapping (code points from U+0080, each once) in code point order and its words, hashed.
+    private static string KeyOf(string store, IEnumerable<KeyValuePair<int, string>> lower, IEnumerable<KeyValuePair<int, string>> upper, string words)
     {
         var text = new StringBuilder();
         foreach (var mapping in new[] { lower, upper })
@@ -80,8 +100,10 @@ public sealed partial class CaseMapping
             text.Append('\u001d');
         }
 
-        return store + ":" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())))[..32];
+        return store + ":" + Hash(text.Append(words).ToString());
     }
+
+    private static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..32];
 
     /// <summary>The lower-case form of <paramref name="text"/>; the same instance when nothing changes.</summary>
     public string ToLower(string text) => Map(text, _lower, LowerRuns, upper: false);

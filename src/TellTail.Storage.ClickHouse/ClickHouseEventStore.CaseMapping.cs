@@ -2,6 +2,7 @@ using System.Collections;
 using System.Diagnostics;
 using System.Globalization;
 using TellTail.Core.Events;
+using TellTail.Query;
 using TellTail.Query.Sql;
 
 namespace TellTail.Storage.ClickHouse;
@@ -10,11 +11,13 @@ public sealed partial class ClickHouseEventStore
 {
     // One row: every code point (U+0080 and up, without surrogates) whose lower-case form (as ci_contains and lower() have
     // it) differs, and that form; then the same for the upper-case form (upper()). The server's own Unicode data
-    // decides, so it may know newer characters than ours. One row, built from arrays rather than a table, so a profile
-    // limit or result filter can only drop all of it, never a part.
+    // decides, so it may know newer characters than ours. Then the code points search reads as part of a word (those
+    // its regular expressions don't take for a separator, as ClickHouseDialect.SearchWords splits words). One row, built
+    // from arrays rather than a table, so a profile limit or result filter can only drop all of it, never a part.
     private static readonly string CaseMappingSql =
         "SELECT arrayFilter((l, t) -> l != t, lowered, texts) AS changed, arrayFilter((c, l, t) -> l != t, codes, lowered, texts) AS changed_codes, "
-        + "arrayFilter((u, t) -> u != t, uppered, texts) AS upper_changed, arrayFilter((c, u, t) -> u != t, codes, uppered, texts) AS upper_codes "
+        + "arrayFilter((u, t) -> u != t, uppered, texts) AS upper_changed, arrayFilter((c, u, t) -> u != t, codes, uppered, texts) AS upper_codes, "
+        + $"arrayFilter((c, t) -> NOT match(t, '{SearchQuery.Separators.Replace("\\", "\\\\", StringComparison.Ordinal)}'), codes, texts) AS words "
         + "FROM (SELECT arrayFilter(c -> c < 0xD800 OR c > 0xDFFF, arrayMap(c -> toUInt32(c), range(128, 1114112))) AS codes, "
         + "arrayMap(c -> multiIf("
         + "c < 0x800, char(bitOr(0xC0, bitShiftRight(c, 6)), bitOr(0x80, bitAnd(c, 0x3F))), "
@@ -140,14 +143,16 @@ public sealed partial class ClickHouseEventStore
 
             var lower = Mapping((IList)reader.GetValue(0), (IList)reader.GetValue(1));
             var upper = Mapping((IList)reader.GetValue(2), (IList)reader.GetValue(3));
+            var words = ((IList)reader.GetValue(4)).Cast<object>().Select(c => Convert.ToInt32(c, CultureInfo.InvariantCulture)).ToList();
             if (await reader.ReadAsync(token))
             {
                 throw new InvalidDataException("The server returned an unexpected result.");
             }
 
-            // Every lowerUTF8 lower-cases Ä, and upperUTF8 upper-cases ä; a mapping without them isn't the server's.
-            return lower.GetValueOrDefault('Ä') == "ä" && upper.GetValueOrDefault('ä') == "Ä"
-                ? (lower, upper)
+            // Every lowerUTF8 lower-cases Ä, and upperUTF8 upper-cases ä, and é is part of a word; a mapping without them
+            // isn't the server's.
+            return lower.GetValueOrDefault('Ä') == "ä" && upper.GetValueOrDefault('ä') == "Ä" && words.Contains('é')
+                ? (lower, upper, words)
                 : throw new InvalidDataException("The server returned an unexpected result.");
 
             static Dictionary<int, string> Mapping(IList changed, IList codes)
@@ -171,9 +176,9 @@ public sealed partial class ClickHouseEventStore
         {
             // The deadline bounds the wait and ends the read: the query is killed on the server, and a body that has
             // stalled is read with the token (ClickHouseHttp), so the read fails and its connection closes.
-            var (lower, upper) = await read.WaitAsync(token);
+            var (lower, upper, words) = await read.WaitAsync(token);
             Interlocked.Exchange(ref _caseMappingReadAt, Stopwatch.GetTimestamp());
-            return CaseMapping.FromCodePoints("clickhouse", lower, upper);
+            return CaseMapping.FromCodePoints("clickhouse", lower, upper, words);
         }
         catch (Exception ex)
         {

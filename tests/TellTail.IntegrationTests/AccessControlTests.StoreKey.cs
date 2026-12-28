@@ -139,18 +139,30 @@ public sealed partial class AccessControlTests
         await AssertSeenAsync(vic, vics, T0.AddSeconds(30));
 
         // ...and then it is what they read now: still met, firing since then, with groups and a baseline of the store's.
-        await EvaluateAsync(T0.AddSeconds(40));
+        // The grouped rule reads a window without tenant a's api event, as a store that no longer lets it through would:
+        // its group resolves as one a policy no longer lets through does.
+        var groupedAt = T0.AddSeconds(60.5);
+        foreach (var id in all)
+        {
+            await Runner.EvaluateAsync(id, id == anomaly ? end : id == grouped ? groupedAt : T0.AddSeconds(40), Ct);
+        }
+
         var after = await KeysAsync();
         Assert.All(eds.Append(anomaly), id => Assert.NotEqual(keys[id], after[id]));
         Assert.Equal((keys[vics], keys[errors], (string?)null), (after[vics], after[errors], after[admins]));
         foreach (var id in eds)
         {
+            var since = id == grouped ? groupedAt : T0.AddSeconds(40);
             var state = await AlertStateAsync(ed, id);
-            Assert.Equal(("firing", T0.AddSeconds(40)), (state.GetProperty("status").GetString(), state.GetProperty("firingSince").GetDateTimeOffset()));
-            Assert.DoesNotContain(await HistoryAsync(ed, id), e => e.At < T0.AddSeconds(40));
+            Assert.Equal(("firing", since), (state.GetProperty("status").GetString(), state.GetProperty("firingSince").GetDateTimeOffset()));
+            Assert.DoesNotContain(await HistoryAsync(ed, id), e => e.At < since);
         }
 
-        Assert.Equal(["Tenant = a", "Tenant = b"], (await GroupsAsync(ed, grouped)).Select(Name).Order(StringComparer.Ordinal));
+        Assert.Equal(["Tenant = b"], (await GroupsAsync(ed, grouped)).Select(Name));
+        Assert.DoesNotContain(await HistoryAsync(ed, grouped), e => e.GroupName?.Contains('a') == true);
+        Assert.Contains(
+            await HistoryAsync(_admin, grouped),
+            e => e.Kind == "resolved" && e.GroupName == "Tenant = a" && e.Detail?.Contains(AlertScopes.ScopeChangedReason, StringComparison.Ordinal) == true);
         Assert.True(await LearnAsync());
         Assert.NotEqual(basis, await BasisAsync());
         await AssertSeenAsync(vic, vics, T0.AddSeconds(30));
