@@ -81,6 +81,10 @@ public sealed class TqlTreeTests
         Assert.Equal(["email", "user.email"], absent.Properties().Select(r => Assert.IsType<AttributeProperty>(r.Property).Path.Single()).Order(StringComparer.Ordinal));
         Assert.Equal("(((not has(email)) and (typeof(email) = null)) and ((not has(`user.email`)) and (typeof(`user.email`) = null)))", absent.ToString());
         Assert.Equal(absent.Expanded().ToString(), TqlParser.Parse(absent.ToString(), TqlTarget.Metrics).ToString());
+
+        // Many keys: and-ed as a balanced tree, so the text nests within the parser's depth limit (a chain of 70 doesn't).
+        var many = new AttributesAbsent([.. Enumerable.Range(0, 70).Select(i => $"k{i}")], default);
+        Assert.Equal(many.Expanded().ToString(), TqlParser.Parse(many.ToString(), TqlTarget.Metrics).ToString());
     }
 
     // Equal by its keys' content; a copy of the keys, so a change to the caller's list changes neither what runs nor what is read.
@@ -95,6 +99,7 @@ public sealed class TqlTreeTests
         Assert.Equal(new AttributesAbsent(["email", "user.email"], default).GetHashCode(), absent.GetHashCode());
         Assert.NotEqual(new AttributesAbsent(["user.email", "email"], default), absent);
         Assert.Equal(["email", "user.email"], absent.Keys);
-        Assert.Equal(["email", "user.email"], absent.Properties.Select(p => p.Path.Single()));
+        Assert.Equal(["email", "user.email"], absent.KeyProperties.Select(p => p.Path.Single()));
+        Assert.Throws<ArgumentException>(() => new AttributesAbsent(["email", null!], default));
     }
 }

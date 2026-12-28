@@ -190,41 +190,51 @@ public sealed record HasPredicate(Property Property, TextSpan Span) : Predicate(
 /// </summary>
 public sealed record AttributesAbsent : Predicate
 {
-    /// <exception cref="ArgumentException">No keys (no test: leave the predicate out instead).</exception>
+    /// <exception cref="ArgumentException">No keys (no test: leave the predicate out instead), or a null key.</exception>
     public AttributesAbsent(IReadOnlyList<string> keys, TextSpan span)
         : base(span)
     {
         ArgumentNullException.ThrowIfNull(keys);
-        // A copy, so what runs (Keys) and what is checked and printed (Properties) can't come apart.
+        // A copy, so what runs (Keys) and what is checked and printed (KeyProperties) can't come apart.
         Keys = Array.AsReadOnly(keys.ToArray());
         if (Keys.Count == 0)
         {
             throw new ArgumentException("Absent keys need at least one key.", nameof(keys));
         }
 
-        Properties = [.. Keys.Select(k => new AttributeProperty([k], span))];
+        // A null key would bind SQL NULL, which a list test skips (DuckDB keeps every row): never a key.
+        if (Keys.Any(k => k is null))
+        {
+            throw new ArgumentException("An absent key can't be null.", nameof(keys));
+        }
+
+        KeyProperties = [.. Keys.Select(k => new AttributeProperty([k], span))];
     }
 
     /// <summary>The keys, each a whole top-level name (dots and all), never a path.</summary>
     public IReadOnlyList<string> Keys { get; }
 
     /// <summary>Each key as the attribute it reads: what the predicate reads (<see cref="TqlTree.Properties"/>).</summary>
-    public IReadOnlyList<AttributeProperty> Properties { get; }
+    public IReadOnlyList<AttributeProperty> KeyProperties { get; }
 
     /// <summary>The same condition written with <c>has()</c> and <c>typeof()</c>.</summary>
-    public Predicate Expanded()
+    public Predicate Expanded() => Expanded(0, KeyProperties.Count);
+
+    // The keys from start (count of them), and-ed as a balanced tree: as deep as the log of the keys, so a policy's many
+    // keys print within the parser's nesting limit.
+    private Predicate Expanded(int start, int count)
     {
-        Predicate? expanded = null;
-        foreach (var property in Properties)
+        if (count == 1)
         {
-            Predicate absent = new AndPredicate(
+            var property = KeyProperties[start];
+            return new AndPredicate(
                 new NotPredicate(new HasPredicate(property, Span), Span),
                 new ValueComparison(new FunctionCall(TqlFunction.TypeOf, [property], Span), ComparisonOperator.Equal, new NullLiteral(Span), Span),
                 Span);
-            expanded = expanded is null ? absent : new AndPredicate(expanded, absent, Span);
         }
 
-        return expanded!;
+        var left = count / 2;
+        return new AndPredicate(Expanded(start, left), Expanded(start + left, count - left), Span);
     }
 
     // Equal for the same keys in the same order (the lists compared by content, not by reference).

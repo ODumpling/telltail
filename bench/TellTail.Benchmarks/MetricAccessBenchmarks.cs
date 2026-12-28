@@ -16,7 +16,8 @@ namespace TellTail.Benchmarks;
 /// the fourth as a JSON null) every 10 s for about 2.8 hours. DuckDB reads them sealed (Parquet segments) or hot (the
 /// table); ClickHouse runs only when <c>TELLTAIL_BENCH_CLICKHOUSE</c> holds a connection string without a database (one
 /// is made per width). The data is written once and kept for later runs (temp folders, databases of their own), since
-/// each case runs in a process of its own: bump <see cref="Version"/> when the data or a store's format changes.
+/// each case runs in a process of its own: bump <see cref="Version"/> when the data or a store's format changes. Two runs
+/// at once never both write the data (a named mutex), but DuckDB's folder lock refuses the second while the first reads it.
 /// </summary>
 [MemoryDiagnoser]
 public class MetricAccessBenchmarks
