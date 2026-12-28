@@ -25,7 +25,7 @@ public sealed record AccessRule(int Id, string Name, string? Filter, IReadOnlyLi
 /// </summary>
 /// <remarks>
 /// Reads go through the scoped read services (<see cref="ScopedEventQuery"/> and its siblings), which apply the scope
-/// whoever calls them. Data that a row filter can't narrow (storage totals; profiles unless the filter reads only where
+/// whoever calls them. Storage totals are refused to any restricted caller. Data that a row filter can't narrow (profiles unless the filter reads only where
 /// they were sent from: <see cref="ResourceFilter"/>; metrics unless it reads only what is fixed per series:
 /// <see cref="SeriesFilter"/>) is refused to a caller with one (<see cref="Demand"/>): an <see cref="AccessDeniedException"/>.
 /// A policy that no longer parses refuses everything (<see cref="Problem"/>) rather than being skipped.
@@ -599,10 +599,14 @@ public enum AccessNeed
     /// </summary>
     Series,
 
-    /// <summary>Data a row filter can't narrow (storage totals, HTTP checks): refused when the scope filters rows.</summary>
+    /// <summary>Data a row filter can't narrow (HTTP checks): refused when the scope filters rows.</summary>
     Unfiltered,
 
-    /// <summary>Data neither a row filter nor hidden attributes can be applied to (storage usage): refused when any policy applies.</summary>
+    /// <summary>
+    /// Data neither a row filter nor hidden names can be applied to (storage totals and usage: everything stored, less the
+    /// metric points the caller can count, would count those of the series a hidden name leaves out): refused when any
+    /// policy applies.
+    /// </summary>
     Unrestricted,
 }
 

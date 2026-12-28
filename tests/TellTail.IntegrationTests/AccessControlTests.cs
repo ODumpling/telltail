@@ -473,7 +473,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task A_policy_that_only_hides_attributes_keeps_unfiltered_reads_and_metrics()
+    public async Task A_policy_that_only_hides_attributes_keeps_unfiltered_reads_and_metrics_but_not_storage_totals()
     {
         await SeedAsync();
         await PolicyAsync(new { name = "No emails", hiddenAttributes = new[] { "Email" }, roles = new[] { Role.Viewer } });
@@ -482,8 +482,10 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.Equal(4, (await EventsAsync(viewer)).Count);
         Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/errors", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/traces/services", Ct)).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/admin/storage", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/http-checks", Ct)).StatusCode);
+        // Storage totals, less the metric points the caller can count, would count those of the series a hidden name
+        // leaves out (council r1).
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync("/api/admin/storage", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/metrics", Ct)).StatusCode);
     }
 
@@ -1198,11 +1200,11 @@ public sealed partial class AccessControlTests : IAsyncDisposable
             ["profiles", "httpChecks", "storage", "metrics"],
             edAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
 
-        // A policy that only hides an attribute the service map is made from: the map is refused, not other unfiltered reads
-        // (nor metrics, read without the series that carry a hidden name).
+        // A policy that only hides an attribute the service map is made from: the map is refused, and storage totals (any
+        // policy), not other unfiltered reads (nor metrics, read without the series that carry a hidden name).
         var (vic, vicAccess) = await SignInWithAnswerAsync("vic");
         Assert.False(vicAccess.GetProperty("filtersRows").GetBoolean());
-        Assert.Equal(["serviceMap"], vicAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
+        Assert.Equal(["serviceMap", "storage"], vicAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
         Assert.Equal(HttpStatusCode.Forbidden, (await vic.GetAsync("/api/traces/service-map", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await vic.GetAsync("/api/traces/services", Ct)).StatusCode);
 
@@ -1423,8 +1425,8 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         // The read services, and what reads around a scope (allowed only where named).
         Type[] scopedReads = [typeof(IEventQuery), typeof(ITraceQuery), typeof(IMetricQuery), typeof(IProfileQuery), typeof(IServicePerformanceQuery), typeof(IErrorGroupQuery)];
         Type[] unscopedReads = [typeof(StoreReads), typeof(DuckDbEventStore), typeof(TellTail.Storage.ClickHouse.ClickHouseEventStore), typeof(IEventStore)];
-        // Pinning copies the whole event once the scoped read found it; storage totals are refused to a caller whose rows are
-        // filtered; an error group's status is set (its row made from every occurrence) once a scoped read found one.
+        // Pinning copies the whole event once the scoped read found it; storage totals are refused to any caller a policy
+        // restricts; an error group's status is set (its row made from every occurrence) once a scoped read found one.
         string[] readsAroundScope = ["PinEvent", "GetStorage", "SetErrorGroupStatus"];
         // These take the rollup store (the event store, which is one) for how far each rollup is built: no events, nor counts of them.
         string[] readsProgress = ["ListRollups", "GetRollup", "CreateRollup", "UpdateRollup", "RebuildRollup", "DeleteRollup"];

@@ -279,6 +279,14 @@ describe('Access policies for a restricted user', () => {
     expect(nav).toHaveTextContent('Metrics')
   })
 
+  it('explain storage totals refused to a policy that only hides attributes', async () => {
+    stubApi({}, restricted(false, ['storage']))
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Storage totals count everything stored, including what an access policy keeps from you')
+  })
+
   it('keep metrics for a row filter only on service, environment and resource attributes', async () => {
     stubApi({}, restricted(true, ['httpChecks', 'storage']))
 

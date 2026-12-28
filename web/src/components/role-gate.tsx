@@ -37,7 +37,9 @@ export function AccessGate({ need, children }: { need: AccessNeed; children: Rea
         ? 'An access policy filters on more than where data was sent from (service, environment, resource attributes), so metrics aren’t available to you.'
         : need === 'profiles' && !data?.user?.access?.problem
           ? 'An access policy filters on more than where data was sent from (service, environment, resource attributes, time), so profiles aren’t available to you.'
-          : data?.user?.access?.problem || (data?.user?.access?.filtersRows && !narrowedByRowFilters.includes(need))
+          : need === 'storage' && !data?.user?.access?.problem
+            ? 'Storage totals count everything stored, including what an access policy keeps from you, so this page isn’t available to you.'
+            : data?.user?.access?.problem || (data?.user?.access?.filtersRows && !narrowedByRowFilters.includes(need))
             ? 'An access policy limits which events and spans you can read, so this page isn’t available to you.'
             : 'An access policy hides attributes this page is made from, so it isn’t available to you.'}{' '}
       Ask an Admin if you need it.
