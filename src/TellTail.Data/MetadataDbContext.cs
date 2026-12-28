@@ -521,6 +521,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         policy.HasIndex(p => p.Name).IsUnique();
         policy.Property(p => p.Description).HasMaxLength(AccessPolicy.MaxDescriptionLength);
         policy.Property(p => p.Filter).HasMaxLength(TellTail.Query.TqlParser.MaxLength);
+        policy.Property(p => p.MetricFilter).HasMaxLength(TellTail.Query.TqlParser.MaxLength);
         policy.Property(p => p.Version).IsConcurrencyToken();
         policy.Property(p => p.HiddenAttributes).HasConversion(StringListConverter, StringListComparer);
         policy.Property(p => p.Roles).HasConversion(StringListConverter, StringListComparer);

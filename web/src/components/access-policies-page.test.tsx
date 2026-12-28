@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { parseHidden } from '@/lib/access-policies'
-import type { AccessPolicy, NamedRead, User } from '@/lib/api'
+import type { AccessPolicy, AccessPolicyInput, NamedRead, User } from '@/lib/api'
 import { renderApp, signedIn } from '@/test/render-app'
 
 function policy(overrides: Partial<AccessPolicy>): AccessPolicy {
@@ -124,6 +124,7 @@ describe('Settings > Access policies', () => {
       name: 'Tenant A',
       description: null,
       filter: "Tenant = 'a'",
+      metricFilter: null,
       hiddenAttributes: ['Email', '`a,b`', '@Resource.host.name'],
       roles: ['Viewer'],
       groups: [],
@@ -131,6 +132,54 @@ describe('Settings > Access policies', () => {
       apiKeyIds: [],
     })
     expect(await screen.findByText('Tenant A')).toBeInTheDocument()
+  })
+
+  it('edits a metric filter, shows its error, and says when a policy keeps metrics from its callers', async () => {
+    const user = userEvent.setup()
+    let policies: AccessPolicy[] = [
+      policy({ metricsRefused: true }),
+      policy({ id: 2, name: 'Host a', metricFilter: "host = 'a'", metricsRefused: false }),
+    ]
+    const bodies: AccessPolicyInput[] = []
+    let refuse = true
+    stubApi({
+      'GET /api/access-policies': () => Response.json(policies),
+      'PUT /api/access-policies/1': (init) => {
+        const body = JSON.parse(String(init?.body)) as AccessPolicyInput
+        bodies.push(body)
+        if (refuse) {
+          refuse = false
+          return Response.json(
+            { title: 'Invalid access policy', errors: { metricFilter: ['A metric filter can’t read the time: …'] } },
+            { status: 400 },
+          )
+        }
+        policies = [policy({ ...body, id: 1, metricsRefused: false }), policies[1]]
+        return Response.json(policies[0])
+      },
+    })
+
+    renderApp('/settings/access-policies')
+    const rows = await screen.findAllByRole('row')
+    expect(rows[1]).toHaveTextContent('Metrics aren’t available to its users and keys: the filter reads more than service, environment and resource attributes. Add a metric filter to allow them; it can’t keep a time condition of the filter, so it lets through each series’ whole history.')
+    expect(within(rows[2]).getByText("host = 'a'")).toBeInTheDocument()
+    expect(rows[2]).not.toHaveTextContent('Metrics aren’t available')
+
+    await user.click(within(rows[1]).getByRole('button', { name: 'Edit Tenant A' }))
+    const form = screen.getByRole('form', { name: 'Edit Tenant A' })
+    const metricFilter = within(form).getByLabelText('Metric filter (optional)')
+    await user.type(metricFilter, 'hour_of_day(@Timestamp) < 12')
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+    expect(await within(form).findByText('A metric filter can’t read the time: …')).toBeInTheDocument()
+    expect(metricFilter).toHaveAttribute('aria-invalid', 'true')
+
+    await user.clear(metricFilter)
+    await user.type(metricFilter, "  tenant = 'a' ")
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(screen.queryByRole('form')).not.toBeInTheDocument())
+    expect(bodies[1]).toMatchObject({ filter: "Tenant = 'a'", metricFilter: "tenant = 'a'" })
+    expect(await screen.findByText("tenant = 'a'")).toBeInTheDocument()
+    expect(screen.queryByText(/Metrics aren’t available/)).not.toBeInTheDocument()
   })
 
   it('lists groups as chips, suggesting the groups users were last seen in', async () => {
@@ -376,7 +425,7 @@ describe('Access policies for a restricted user', () => {
     renderApp('/metrics')
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'An access policy filters on more than where data was sent from (service, environment, resource attributes), so metrics aren’t available to you.',
+      'An access policy filters on more than where data was sent from (service, environment, resource attributes) and has no metric filter, so metrics aren’t available to you.',
     )
   })
 })

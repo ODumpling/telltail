@@ -39,6 +39,14 @@ public sealed class AccessPolicy
     /// <summary>A TQL filter on events and spans (it must parse for both); null for every row.</summary>
     public string? Filter { get; set; }
 
+    /// <summary>
+    /// A TQL filter on metric data points (#428; <see cref="AccessScope.ParseMetricFilter"/>: attributes, <c>@Name</c>,
+    /// <c>@Service</c>, <c>@Environment</c>, <c>@Resource.&lt;key&gt;</c>, never the time), which alone decides what the
+    /// policy lets through of metrics; null for none: then <see cref="Filter"/> applies to metrics when it reads only
+    /// <c>@Service</c>, <c>@Environment</c> and <c>@Resource.&lt;key&gt;</c>, and else metrics are refused.
+    /// </summary>
+    public string? MetricFilter { get; set; }
+
     /// <summary>Attributes and resource attributes hidden, as TQL names them (<c>Email</c>, <c>`user.email`</c>, <c>@Resource.host.name</c>).</summary>
     public List<string> HiddenAttributes { get; set; } = [];
 
@@ -105,5 +113,5 @@ public sealed class AccessPolicy
     public int Version { get; set; }
 
     /// <summary>The policy as a scope reads it.</summary>
-    public AccessRule ToRule() => new(Id, Name, Filter, HiddenAttributes);
+    public AccessRule ToRule() => new(Id, Name, Filter, HiddenAttributes, MetricFilter);
 }
