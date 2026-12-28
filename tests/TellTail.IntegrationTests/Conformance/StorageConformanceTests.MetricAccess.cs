@@ -806,11 +806,12 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData(Before, "metric last(sent)", "2")]
     [InlineData(Before, "metric rate(sent) group by time(1m)", "11:58:00 0.016667; 11:59:00 0.033333")]
     [InlineData(Before, "metric increase(sent) group by tenant", "a 3")]
-    // A delta histogram: the 2 observations (1 to 5) before noon, not the straddling 100 (400 to 900) or the later 50.
+    // A delta histogram: the 2 observations (1 to 5) before noon, not the straddling 100 (0.5 to 900) or the later 50.
     [InlineData(Before, "metric count(wait)", "2")]
     [InlineData(Before, "metric sum(wait)", "6")]
     [InlineData(Before, "metric avg(wait)", "3")]
     [InlineData(Before, "metric max(wait)", "5")]
+    [InlineData(Before, "metric min(wait)", "1")]
     [InlineData(Before, "metric percentile(wait, 99)", "4.96")]
     // A name with a delta series and a cumulative one: the delta's 6 only, not the counter's 1000 → 3000.
     [InlineData(Before, "metric increase(mix)", "6")]
@@ -830,6 +831,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("tenant = 'a' and hour_of_day(@Timestamp) != 12", "metric increase(sent)", "7")]
     [InlineData("tenant = 'a' and not (hour_of_day(@Timestamp) = 12)", "metric increase(sent)", "7")]
     [InlineData("tenant = 'a' and hour_of_day(@Timestamp) != 12", "metric max(wait)", "5")]
+    [InlineData("tenant = 'a' and hour_of_day(@Timestamp) != 12", "metric min(wait)", "1")]
     // Not on Thursday: only Friday's 5; Wednesday to Friday holds Thursday (both its ends are allowed).
     [InlineData("tenant = 'a' and day_of_week(@Timestamp) != 4", "metric increase(sent)", "5")]
     // Branches: a before noon, b from noon (b's straddling 70000 and earlier 800000 aren't).
@@ -947,6 +949,9 @@ public abstract partial class StorageConformanceTests<TBackend>
             ["edge sum 5", "mix sum 1", "sent sum 2", "temp gauge 2", "wait histogram 1"],
             (await metrics.ListMetricsAsync(range, Ct)).Select(m => $"{m.Name} {m.Type.ToString().ToLowerInvariant()} {m.Points}"));
         Assert.Contains("total", (await data.Metrics.ListMetricsAsync(range, Ct)).Select(m => m.Name));
+        // Last seen at the newest point let through, not one left out (council r8).
+        Assert.Equal(B.AddMinutes(-1), Assert.Single(await metrics.ListMetricsAsync(range with { Name = "sent" }, Ct)).LastSeen);
+        Assert.NotEqual(B.AddMinutes(-1), Assert.Single(await data.Metrics.ListMetricsAsync(range with { Name = "sent" }, Ct)).LastSeen);
 
         // late is an attribute only of a series after noon: not listed, nor a label value.
         var names = await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("temp", B.AddDays(-2), B.AddDays(2)), Ct);
@@ -1053,7 +1058,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             Sent("12:02:00", "12:03:00", 300, "b"),
 
             Wait("wait", MetricTemporalities.Delta, "11:58:00", "11:59:00", 2, [2, 0, 0], 6, 1, 5),
-            Wait("wait", MetricTemporalities.Delta, "11:59:30", "12:00:30", 100, [0, 0, 100], 50000, 400, 900),
+            Wait("wait", MetricTemporalities.Delta, "11:59:30", "12:00:30", 100, [1, 0, 99], 50000, 0.5, 900),
             Wait("wait", MetricTemporalities.Delta, "12:01:00", "12:02:00", 50, [0, 50, 0], 2500, 20, 90),
             Wait("wait.total", MetricTemporalities.Cumulative, "11:00:00", "11:58:00", 10, [10, 0, 0], 30, 1, 5),
             Wait("wait.total", MetricTemporalities.Cumulative, "11:00:00", "12:01:00", 70, [10, 0, 60], 30030, 1, 900),

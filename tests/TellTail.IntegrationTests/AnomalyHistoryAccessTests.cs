@@ -145,6 +145,35 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
         await store.AppendAsync([Jobs("a", MetricTemporalities.Delta, Now.AddHours(-6), Now.AddHours(-5), 3)], Ct);
         Assert.Empty((await ReadAsync(metrics, "metric increase(jobs) where @Service = 'checkout'", TimeSpan.FromSeconds(30))).Series);
         Assert.Equal([3d], Assert.Single((await ReadAsync(metrics, "metric increase(jobs)", TimeSpan.FromSeconds(30))).Series).Values.Select(v => v.Value));
+
+        // The lists of the check (the caller's own, then the cumulative one: each of one metric) are read only for a caller
+        // whose metric filter reads the time; others' empty histories cost no more than their ranges (council r8).
+        var counted = new ListCounter(store);
+        Assert.Empty((await ReadAsync(new ScopedMetricQuery(counted, new FixedAccessScope(scope)), "metric increase(jobs) where @Service = 'checkout'", TimeSpan.FromSeconds(30))).Series);
+        Assert.Equal(1, counted.Checks);
+        counted.Checks = 0;
+        var untimed = AccessScope.Of([new AccessRule(1, "Jobs", null, [], "@Name = 'jobs'")]);
+        Assert.Empty((await ReadAsync(new ScopedMetricQuery(counted, new FixedAccessScope(untimed)), "metric increase(jobs) where @Service = 'checkout'", TimeSpan.FromSeconds(30))).Series);
+        Assert.Empty((await ReadAsync(counted, "metric increase(jobs) where @Service = 'checkout'", TimeSpan.FromSeconds(30))).Series);
+        Assert.Equal(0, counted.Checks);
+    }
+
+    // A store's reads, counting the lists of one metric (the check's; a query's own list reads up to the default limit).
+    private sealed class ListCounter(IMetricQuery inner) : IMetricQuery
+    {
+        public int Checks { get; set; }
+
+        public Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default)
+        {
+            Checks += query.Limit == 1 ? 1 : 0;
+            return inner.ListMetricsAsync(query, cancellationToken);
+        }
+
+        public Task<MetricAttributes> ListMetricAttributesAsync(MetricAttributeQuery query, CancellationToken cancellationToken = default) =>
+            inner.ListMetricAttributesAsync(query, cancellationToken);
+
+        public Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default) =>
+            inner.QueryMetricAsync(aggregation, cancellationToken);
     }
 
     // A caller's reads whose check of why a query found none never ends (it would run past the range's timeout).
@@ -161,7 +190,8 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
 
         public Task CheckAsync(MetricQuery query, CancellationToken cancellationToken = default) => inner.CheckAsync(query, cancellationToken);
 
-        public Task ExplainNoneAsync(MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default) =>
+        public Task ExplainNoneAsync(
+            MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default, bool listFirst = false) =>
             Task.Delay(Timeout.Infinite, cancellationToken);
     }
 
