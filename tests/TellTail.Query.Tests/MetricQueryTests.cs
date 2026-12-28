@@ -83,22 +83,6 @@ public sealed class MetricQueryTests
         Assert.Throws<ArgumentException>(() => SqlTranslator.TranslateMetric(
             TqlParser.ParseMetric("metric rate(cpu)"), MetricType.Gauge, DuckDbDialect.Instance, "metric_points", [], "$limit"));
 
-    // A filter on service or environment partitions by them too (redaction can store one series id with more than one):
-    // it keeps or drops whole partitions. Without one, series_id alone, read in ClickHouse's sort order (council r2).
-    [Theory]
-    [InlineData("metric increase(requests) where @Environment = 'prod'", "series_id, service, environment")]
-    [InlineData("metric rate(requests) where not (@Service in ['api'])", "series_id, service, environment")]
-    [InlineData("metric increase(requests) where @Resource.region = 'eu' group by @Service", "series_id")]
-    [InlineData("metric increase(requests)", "series_id")]
-    public void Increases_partition_by_service_and_environment_only_when_filtered_on_them(string query, string partition)
-    {
-        var result = SqlTranslator.TranslateMetric(
-            TqlParser.ParseMetric(query), MetricType.Sum, ClickHouseDialect.Instance, "metric_points", [], "{limit:UInt32}");
-
-        Assert.Contains($"row_number() OVER (PARTITION BY {partition} ORDER BY ", result.Sql, StringComparison.Ordinal);
-        Assert.Contains($"lagInFrame(value, 1) OVER (PARTITION BY {partition} ORDER BY ", result.Sql, StringComparison.Ordinal);
-    }
-
     [Fact]
     public void Increases_come_from_each_series_consecutive_points_on_duckdb()
     {

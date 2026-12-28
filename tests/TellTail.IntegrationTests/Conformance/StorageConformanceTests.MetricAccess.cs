@@ -179,6 +179,69 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("100", await RunMetricAsync(ScopedMetrics(data, both), "metric increase(requests)"));
     }
 
+    /// <summary>
+    /// One series stored under two environments (redaction takes @Environment from the resource as sent, so the same
+    /// stored series can have points of each): a filter on it keeps the points it allows, and every increase, count or
+    /// last value is taken from those points' own values only, as the same filter written in the query would give
+    /// (council r2). A series without an environment is neither.
+    /// </summary>
+    [Fact]
+    public async Task A_series_stored_under_two_environments_shows_only_the_allowed_points()
+    {
+        MetricPoint Split(int seconds, double value, string? environment, string route = "/s") => new()
+        {
+            Name = "split",
+            Unit = "1",
+            Type = MetricType.Sum,
+            Temporality = MetricTemporalities.Cumulative,
+            Monotonic = true,
+            Timestamp = MA0.AddSeconds(seconds),
+            StartTime = MA0.AddHours(-2),
+            Service = "api",
+            Environment = environment,
+            Resource = new Dictionary<string, string> { ["service.name"] = "api", ["region"] = "eu" },
+            Attributes = Attributes(("route", route)),
+            IngestedAt = MA0,
+            Value = value,
+        };
+
+        MetricPoint[] points =
+        [
+            // One series: prod 10 → 30, staging 15 → 40, interleaved.
+            Split(-30, 10, "prod"), Split(0, 15, "staging"), Split(30, 30, "prod"), Split(60, 40, "staging"),
+            // Another, without an environment: 0 → 5.
+            Split(0, 0, null, "/n"), Split(60, 5, null, "/n"),
+        ];
+        var data = await Backend.DatasetAsync("metric-environments", points.Where(p => p.Timestamp <= MA0).ToArray(), points.Where(p => p.Timestamp > MA0).ToArray());
+        IMetricQuery Scoped(string filter) => ScopedMetrics(data, AccessScope.Of([new AccessRule(1, "Scope", filter, [])]));
+
+        // Unrestricted, the series is one counter: 10, 15, 30, 40 (5 + 15 + 10), and the other 5.
+        Assert.Equal("35", await RunMetricAsync(data.Metrics, "metric increase(split)"));
+        foreach (var (filter, increase, count, last) in new[]
+        {
+            ("@Environment = 'prod'", "20", "2", "30"),
+            ("@Environment = 'staging'", "25", "2", "40"),
+            ("@Environment in ['prod', 'staging']", "30", "4", "40"),
+        })
+        {
+            var scoped = Scoped(filter);
+            Assert.Equal(increase, await RunMetricAsync(scoped, "metric increase(split)"));
+            Assert.Equal(count, await RunMetricAsync(scoped, "metric count(split)"));
+            Assert.Equal(last, await RunMetricAsync(scoped, "metric last(split)"));
+            // As the same filter in the query.
+            Assert.Equal(increase, await RunMetricAsync(data.Metrics, $"metric increase(split) where {filter}"));
+        }
+
+        // Filters on a series without an environment too: as the same filter in the query.
+        foreach (var filter in new[] { "@Environment <> 'prod'", "not (@Environment = 'prod')", "@Environment = null" })
+        {
+            Assert.Equal(await RunMetricAsync(data.Metrics, $"metric increase(split) where {filter}"), await RunMetricAsync(Scoped(filter), "metric increase(split)"));
+            Assert.Equal(
+                await RunMetricAsync(data.Metrics, $"metric count(split) where {filter} group by route"),
+                await RunMetricAsync(Scoped(filter), "metric count(split) group by route"));
+        }
+    }
+
     // Each series twice: at MA0 (sealed) and a minute later (hot), cumulative ones from a start before the range.
     private Task<Dataset> MetricAccessAsync()
     {

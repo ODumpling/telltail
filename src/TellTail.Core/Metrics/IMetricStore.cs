@@ -28,6 +28,12 @@ public interface IMetricQuery
     /// </summary>
     /// <exception cref="ArgumentException">The query's function doesn't apply to the type.</exception>
     Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Refuses <paramref name="query"/> as <see cref="QueryMetricAsync"/> would, before anything about its metric is
+    /// looked up (<see cref="MetricQueries.RunAsync"/>): nothing to refuse but for a caller an access policy restricts.
+    /// </summary>
+    Task CheckAsync(MetricQuery query, CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
 /// <summary>One metric: its name and type, and what its newest points say about it.</summary>

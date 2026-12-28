@@ -1066,8 +1066,9 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
             furthest past the threshold first.
             {isMetricQuery(form.query) && !accessAllows(auth, 'metrics') && (
               <span className="mt-1 block text-destructive">
-                Metric rules aren’t available to you: an access policy filters on more than where data was sent from
-                (service, environment, resource attributes).
+                {auth?.user?.access?.problem
+                  ? `Metric rules aren’t available to you: ${auth.user.access.problem}`
+                  : 'Metric rules aren’t available to you: an access policy filters on more than where data was sent from (service, environment, resource attributes).'}
               </span>
             )}
           </>,

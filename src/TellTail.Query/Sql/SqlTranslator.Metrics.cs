@@ -104,7 +104,7 @@ public static partial class SqlTranslator
         var groups = Enumerable.Range(0, keys.Count).Select(i => $"g{i}").ToList();
         var (sql, shape) = (query.Function, type) switch
         {
-            _ when increases => Windowed(dialect, query.Function, type, source, keys, groups, where, inRange, started, SplitsSeries(query.Where)),
+            _ when increases => Windowed(dialect, query.Function, type, source, keys, groups, where, inRange, started),
             (MetricFunction.Last, _) => (Last(dialect, source, keys, groups, where), MetricRawShape.Value),
             (MetricFunction.Min or MetricFunction.Max, MetricType.Histogram) =>
                 (Plain(source, keys, groups, where, $"{query.Function.ToString().ToLowerInvariant()}(hist_{query.Function.ToString().ToLowerInvariant()}) AS r0"), MetricRawShape.Value),
@@ -160,28 +160,18 @@ public static partial class SqlTranslator
     // value (a histogram's count, sum, bounds, then bucket counts), smaller first, as a counter's would be (#320): any order
     // is a guess, but one guess on every store, so a query's result doesn't hang on the order the rows were read in.
     // Arrays compare element by element on both (a prefix first).
-    // Whether a filter reads what one series id can be stored with more than one of (SeriesId hashes the resource and
-    // attributes as stored, but service and environment are taken from the resource as sent, then redacted on their own).
-    private static bool SplitsSeries(Predicate? where) =>
-        where is not null && where.Properties().Any(r => r.Property is BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment });
-
     private static (string Sql, MetricRawShape Shape) Windowed(
         ISqlDialect dialect, MetricFunction function, MetricType type, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups,
-        IReadOnlyList<string> where, string? inRange, string? started, bool splits)
+        IReadOnlyList<string> where, string? inRange, string? started)
     {
-        // With a filter on service or environment, they partition too: redaction re-derives them from a series' resource,
-        // so one series id can be stored with more than one (a dropped deployment.environment.name, a kept
-        // deployment.environment). The filter (an access policy's) then keeps or drops whole partitions, never a point whose
-        // increase reads one it can't see. Without one, series_id alone, the prefix of ClickHouse's sort key (name,
-        // series_id, timestamp): a series' points are read in order, not sorted.
-        var partition = splits ? "series_id, service, environment" : "series_id";
+        const string Partition = "series_id";
         var order = type == MetricType.Histogram
             ? "timestamp, ingested_at, start_time, hist_count, hist_sum, bounds, bucket_counts"
             : "timestamp, ingested_at, start_time, value";
-        string Previous(string column) => dialect.Previous(column, partition, order);
+        string Previous(string column) => dialect.Previous(column, Partition, order);
         var columns = new List<string>(keys)
         {
-            $"row_number() OVER (PARTITION BY {partition} ORDER BY {order} {ISqlDialect.PreviousFrame}) AS m_rn",
+            $"row_number() OVER (PARTITION BY {Partition} ORDER BY {order} {ISqlDialect.PreviousFrame}) AS m_rn",
             "temporality AS m_temp",
             "timestamp AS m_ts",
             "start_time AS m_st",
