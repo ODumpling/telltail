@@ -272,6 +272,16 @@ public sealed record WholeInterval(Predicate Condition, TextSpan Span) : Predica
 }
 
 /// <summary>
+/// A metric data point (<see cref="TqlTarget.Metrics"/>) of that temporality (<c>Delta</c>, <c>Cumulative</c>,
+/// <c>Unspecified</c>). Never parsed: an access scope's check of whether cumulative points are why a query found none
+/// builds it (#433), and only the SQL translator runs it.
+/// </summary>
+public sealed record MetricTemporality(string Temporality, TextSpan Span) : Predicate(Span)
+{
+    public override string ToString() => $"temporality('{Temporality}')";
+}
+
+/// <summary>
 /// A condition on the elements of an array: true when <see cref="Condition"/> holds for any element
 /// (<see cref="Quantifier.Any"/>, <c>Tags[?] = 'beta'</c>) or for every element (<see cref="Quantifier.Every"/>,
 /// <c>Items[*].Qty &gt; 0</c>), where the condition's <see cref="ElementProperty"/> is that element. The parser builds
@@ -995,6 +1005,10 @@ public sealed record UuidLiteral(Guid Value, TextSpan Span) : Literal(Span)
 /// <summary>A string literal compared with <c>@Timestamp</c>, parsed as an ISO 8601 date/time (UTC unless it has an offset).</summary>
 public sealed record TimestampLiteral(DateTimeOffset Value, TextSpan Span) : Literal(Span)
 {
+    /// <summary>Whether the string had a nonzero digit past the 100 ns <see cref="Value"/> holds, so Value is rounded.</summary>
+    public bool Rounded { get; init; }
+
+
     public override string ToString() => $"'{Value.UtcDateTime:O}'";
 }
 

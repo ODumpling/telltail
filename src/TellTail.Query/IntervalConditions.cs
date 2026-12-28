@@ -36,10 +36,15 @@ public static class IntervalConditions
     public const string Refused =
         "A metric filter can read the time only by comparing @Timestamp with a time (@Timestamp >= '2026-06-01T00:00:00Z'), or through hour_of_day(@Timestamp) and day_of_week(@Timestamp): then each data point is tested over its whole interval.";
 
-    /// <summary>What a filter comparing @Timestamp with a time finer than the microsecond is told: stores keep times to the
-    /// microsecond, so the comparison couldn't be made exactly.</summary>
+    /// <summary>What a filter comparing @Timestamp with a time finer than the microsecond, or outside what the stores can
+    /// compare with, is told: stores keep times to the microsecond, so the comparison couldn't be made exactly, and
+    /// ClickHouse's times (nanoseconds) run from 1900 to 2262.</summary>
     public const string Precision =
-        "A metric filter's times can be to the microsecond at most, as data points' times are stored.";
+        "A metric filter's times can be to the microsecond at most, from 1900 to 2261, as data points' times are stored.";
+
+    // The times a metric filter may compare with (Precision): within ClickHouse's DateTime64(9), whole years.
+    private static readonly DateTimeOffset s_first = new(1900, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly DateTimeOffset s_end = new(2262, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
     /// <summary>How long an interval a <see cref="TimeRead.Hourly"/> atom is tested over by its ends.</summary>
     public static readonly TimeSpan Hour = TimeSpan.FromHours(1);
@@ -144,8 +149,10 @@ public static class IntervalConditions
         return hour ? TimeRead.Hourly : day ? TimeRead.Daily : TimeRead.None;
     }
 
-    // A time the stores can compare with exactly: they keep times to the microsecond.
-    private static TimeRead Exact(TimestampLiteral time) => time.Value.UtcTicks % TimeSpan.TicksPerMicrosecond == 0
+    // A time the stores can compare with exactly: they keep times to the microsecond (checked as written: past the 100 ns a
+    // DateTimeOffset holds, the parser rounds), within the range both hold.
+    private static TimeRead Exact(TimestampLiteral time) =>
+        !time.Rounded && time.Value.UtcTicks % TimeSpan.TicksPerMicrosecond == 0 && time.Value >= s_first && time.Value < s_end
         ? TimeRead.Instant
         : throw new TqlException(Precision, time.Span);
 }

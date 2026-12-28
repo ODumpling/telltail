@@ -375,6 +375,10 @@ public static partial class TqlParser
     [GeneratedRegex(@"^\s*\d{4}-\d{2}-\d{2}")]
     private static partial Regex IsoDate();
 
+    // A time's fraction digits past the seven (100 ns) a DateTimeOffset holds.
+    [GeneratedRegex(@"\d{2}:\d{2}:\d{2}[.,]\d{7}(\d+)")]
+    private static partial Regex PastTicks();
+
     // The text (a node as printed) with each variable it names as {{}}: read by the lexer, so {{name}} in quoted text
     // (a string, a quoted name) stays as written.
     private static string WithoutVariableNames(string text)
@@ -2804,7 +2808,7 @@ public static partial class TqlParser
                     // A full date is required: time-only strings would otherwise take today's date.
                     return literal is StringLiteral s && IsoDate().IsMatch(s.Value) && DateTimeOffset.TryParse(
                             s.Value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AllowWhiteSpaces, out var time)
-                        ? new TimestampLiteral(time.ToUniversalTime(), s.Span)
+                        ? new TimestampLiteral(time.ToUniversalTime(), s.Span) { Rounded = PastTicks().Match(s.Value) is { Success: true } past && past.Groups[1].Value.Any(d => d != '0') }
                         : throw new TqlException("Compare @Timestamp with a date/time string, such as '2026-12-03T10:00:00Z'.", literal.Span);
                 case Query.BuiltIn.Id:
                     return literal is StringLiteral id && Guid.TryParse(id.Value, out var uuid)

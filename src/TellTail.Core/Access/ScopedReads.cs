@@ -238,9 +238,9 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
 
     /// <summary>
     /// For a caller whose policies' metric filters read the time (#433), refuses with
-    /// <see cref="AccessScope.CumulativeRefused"/> a query whose metric has no point they may read in the range, when its
-    /// newest point at a time those filters allow (<see cref="AccessScope.RestrictMetricsAtTheirTime"/>) is cumulative: such
-    /// points hold what happened before their time, so none is let through, but that isn't "no data".
+    /// <see cref="AccessScope.CumulativeRefused"/> a query whose metric has no point they may read in the range, when it has
+    /// cumulative points at times those filters allow (<see cref="AccessScope.RestrictMetricsAtTheirTime"/>): such points
+    /// hold what happened before their time, so none is let through, but that isn't "no data".
     /// </summary>
     /// <remarks>
     /// Only the metric's name and the range are looked at, not the query's own conditions: so all it tells is whether the
@@ -260,9 +260,21 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
         Check(caller, query);
         // Read as the caller's other reads are (#430: no archived segments, unless the archive lets restricted reads have them).
         using var restricted = RestrictedReads.Enter();
+        // Any cumulative point, not the newest point's temporality: a list picks that among points of one time as it finds
+        // them, so two of the same time, one cumulative, would answer either way.
+        var cumulative = new MetricTemporality(MetricTemporalities.Cumulative, default);
+        var allowed = caller.RestrictMetricsAtTheirTime();
         var there = await inner.ListMetricsAsync(
-            new MetricListQuery { Name = query.Metric, From = from, To = to, Scope = caller.RestrictMetricsAtTheirTime() }, cancellationToken);
-        if (there.MaxBy(m => m.LastSeen) is { Temporality: MetricTemporalities.Cumulative })
+            new MetricListQuery
+            {
+                Name = query.Metric,
+                From = from,
+                To = to,
+                Scope = allowed is null ? cumulative : new AndPredicate(allowed, cumulative, allowed.Span),
+                Limit = 1,
+            },
+            cancellationToken);
+        if (there.Count > 0)
         {
             throw new AccessDeniedException(AccessScope.CumulativeRefused);
         }

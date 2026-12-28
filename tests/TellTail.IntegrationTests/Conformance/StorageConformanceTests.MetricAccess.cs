@@ -840,18 +840,20 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("tenant = 'a' and (@Timestamp < '2026-12-03T12:00:00Z' or @Name = 'total')", "metric increase(sent)", "3")]
     // edge (council r1): 11:30 to 12:20 (1), 10:00 to 11:00 (10), 09:00 to a microsecond after 10:00 (100), Wednesday 23:00
     // to Thursday 01:00 (1000), 12:00 to 12:30 (10000); a sum of unspecified temporality (100000) only whatever the time.
+    // Sent to the 100 ns, stored floored to the microsecond (council r2): 100 ns before 10:00 to 10:30 (1000000), 10:30 to
+    // 100 ns after 11:00 (10000000).
     // Within an hour across one, both hours allowed: counted; a microsecond over an hour: not.
-    [InlineData("tenant = 'a' and hour_of_day(@Timestamp) >= 9 and hour_of_day(@Timestamp) <= 12", "metric increase(edge)", "10011")]
+    [InlineData("tenant = 'a' and hour_of_day(@Timestamp) >= 9 and hour_of_day(@Timestamp) <= 12", "metric increase(edge)", "11010011")]
     // Within a day across midnight, both days allowed: counted.
-    [InlineData("tenant = 'a' and day_of_week(@Timestamp) >= 3 and day_of_week(@Timestamp) <= 4", "metric increase(edge)", "11111")]
-    [InlineData("tenant = 'a' and day_of_week(@Timestamp) = 4", "metric increase(edge)", "10111")]
+    [InlineData("tenant = 'a' and day_of_week(@Timestamp) >= 3 and day_of_week(@Timestamp) <= 4", "metric increase(edge)", "11011111")]
+    [InlineData("tenant = 'a' and day_of_week(@Timestamp) = 4", "metric increase(edge)", "11010111")]
     // > and >= at the start; <= at the end, where a stored end may stand for one up to a microsecond later: 10:00 to
     // 11:00 isn't let through by <= 11:00, but is by <= a microsecond after it.
-    [InlineData("tenant = 'a' and @Timestamp > '2026-12-03T10:00:00Z'", "metric increase(edge)", "10001")]
-    [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T10:00:00Z'", "metric increase(edge)", "10011")]
-    [InlineData("tenant = 'a' and @Timestamp <= '2026-12-03T11:00:00Z'", "metric increase(edge)", "1100")]
-    [InlineData("tenant = 'a' and @Timestamp <= '2026-12-03T11:00:00.000001Z'", "metric increase(edge)", "1110")]
-    [InlineData("tenant = 'a' and not (@Timestamp > '2026-12-03T11:00:00Z')", "metric increase(edge)", "1100")]
+    [InlineData("tenant = 'a' and @Timestamp > '2026-12-03T10:00:00Z'", "metric increase(edge)", "10010001")]
+    [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T10:00:00Z'", "metric increase(edge)", "10010011")]
+    [InlineData("tenant = 'a' and @Timestamp <= '2026-12-03T11:00:00Z'", "metric increase(edge)", "1001100")]
+    [InlineData("tenant = 'a' and @Timestamp <= '2026-12-03T11:00:00.000001Z'", "metric increase(edge)", "11001110")]
+    [InlineData("tenant = 'a' and not (@Timestamp > '2026-12-03T11:00:00Z')", "metric increase(edge)", "1001100")]
     // = on a gauge: the one at that time.
     [InlineData("tenant = 'a' and @Timestamp = '2026-12-03T11:59:00Z'", "metric sum(temp)", "2")]
     // A calendar read inside an if is read at both ends too: only deltas of tenant a from 12:00 on, within an hour.
@@ -879,6 +881,10 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData(Before, "metric count(\"wait.total\")")]
     [InlineData("tenant = 'a' and hour_of_day(@Timestamp) != 12", "metric increase(total)")]
     [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T12:00:00Z'", "metric increase(total)")]
+    // Any cumulative point at an allowed time, whatever else has the same time (council r2): at 12:01, a cumulative point
+    // and a delta from 11:59, written in either order.
+    [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T12:00:00Z'", "metric increase(\"tie.a\")")]
+    [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T12:00:00Z'", "metric increase(\"tie.b\")")]
     // The caller's own where isn't why: b's total, which a may not read, is refused as a's is.
     [InlineData(Before, "metric increase(total) where tenant = 'b'")]
     public async Task A_time_condition_refuses_cumulative_metrics_with_the_reason(string metricFilter, string query)
@@ -919,7 +925,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         // total and wait.total are cumulative; later.only has no point before noon.
         Assert.Equal(
-            ["edge sum 3", "mix sum 1", "sent sum 2", "temp gauge 2", "wait histogram 1"],
+            ["edge sum 5", "mix sum 1", "sent sum 2", "temp gauge 2", "wait histogram 1"],
             (await metrics.ListMetricsAsync(range, Ct)).Select(m => $"{m.Name} {m.Type.ToString().ToLowerInvariant()} {m.Points}"));
         Assert.Contains("total", (await data.Metrics.ListMetricsAsync(range, Ct)).Select(m => m.Name));
 
@@ -1035,11 +1041,18 @@ public abstract partial class StorageConformanceTests<TBackend>
             Point("total", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:58:00", "b") with { Value = 0 },
             Point("total", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:59:00", "b") with { Value = 90000000 },
 
+            Point("tie.a", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "12:01:00", "a") with { Value = 10 },
+            Point("tie.a", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },
+            Point("tie.b", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },
+            Point("tie.b", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "12:01:00", "a") with { Value = 10 },
+
             Edge("11:30:00", "12:20:00", 1),
             Edge("10:00:00", "11:00:00", 10),
             Edge("09:00:00", "2026-12-03T10:00:00.000001Z", 100),
             Edge("2026-12-02T23:00:00Z", "01:00:00", 1000),
             Edge("12:00:00", "12:30:00", 10000),
+            Edge("2026-12-03T09:59:59.9999999Z", "10:30:00", 1000000),
+            Edge("10:30:00", "2026-12-03T11:00:00.0000001Z", 10000000),
             Point("edge", MetricType.Sum, MetricTemporalities.Unspecified, "11:10:00", "11:20:00", "a", ("kind", "unspecified")) with { Value = 100000 },
 
             Point("mix", MetricType.Sum, MetricTemporalities.Delta, "11:58:00", "11:59:00", "a", ("kind", "delta")) with { Value = 6 },

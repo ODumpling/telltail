@@ -320,7 +320,7 @@ public sealed partial class AccessControlTests
             "@Timestamp >= '2026-01-01T00:00:00Z'", "hour_of_day(@Timestamp) < 12", "tenant = 'a' or day_of_week(@Timestamp) = 1",
             "not (@Timestamp in ['2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z']) and @Timestamp != '2026-01-03T00:00:00Z'",
             "(if hour_of_day(@Timestamp) < 12 then tenant else 'x') = 'a'", "tags[?] = 'a' and (day_of_week(@Timestamp) = 1 or day_of_week(@Timestamp) >= 5)",
-            "@Timestamp <= '2026-01-01T00:00:00.000001Z'",
+            "@Timestamp <= '2026-01-01T00:00:00.000001000Z'", "@Timestamp > '1900-01-01T00:00:00Z' and @Timestamp < '2261-12-31T00:00:00Z'",
         })
         {
             Assert.True(IntervalConditions.ReadsTime(AccessScope.ParseMetricFilter(time)), time);
@@ -344,6 +344,11 @@ public sealed partial class AccessControlTests
         {
             ("tenant = 'a' and @Timestamp < '2026-12-03T12:00:00.0000005Z'", 30),
             ("@Timestamp in ['2026-01-01T00:00:00Z', '2026-01-01T00:00:00.0000001Z']", 39),
+            // Checked as written: the parser rounds past 100 ns (council r2).
+            ("@Timestamp >= '2026-12-03T12:00:00.00000004Z'", 14),
+            // Outside what ClickHouse's times hold (council r2).
+            ("@Timestamp < '2500-01-01T00:00:00Z'", 13),
+            ("@Timestamp > '1899-12-31T00:00:00Z'", 13),
         })
         {
             var refused = Assert.Throws<TqlException>(() => AccessScope.ParseMetricFilter(time));

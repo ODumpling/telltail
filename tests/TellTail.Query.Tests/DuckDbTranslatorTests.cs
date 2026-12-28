@@ -184,6 +184,12 @@ public sealed class DuckDbTranslatorTests
         Assert.Equal(["Gauge", "Delta", DateTimeOffset.UnixEpoch, "/tenant", "a", 12d], result.Parameters.Select(p => p.Value));
         Assert.Throws<NotSupportedException>(() => SqlTranslator.Translate(whole, DuckDbDialect.Instance, target: TqlTarget.Events));
         Assert.Equal("(epoch_us(b) - epoch_us(a) <= 3600000000)", DuckDbDialect.Instance.IntervalAtMost("a", "b", TimeSpan.FromHours(1)));
+
+        // The cumulative 403 check's (council r2).
+        var temporality = SqlTranslator.Translate(new MetricTemporality("Cumulative", default), DuckDbDialect.Instance, target: TqlTarget.Metrics);
+        Assert.Equal("temporality = $tql0", temporality.Sql);
+        Assert.Equal(["Cumulative"], temporality.Parameters.Select(p => p.Value));
+        Assert.Throws<NotSupportedException>(() => SqlTranslator.Translate(new MetricTemporality("Cumulative", default), DuckDbDialect.Instance, target: TqlTarget.Events));
     }
 
     [Fact]
