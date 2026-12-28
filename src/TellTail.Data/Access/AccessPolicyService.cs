@@ -8,7 +8,9 @@ namespace TellTail.Data.Access;
 /// <summary>
 /// An access policy as submitted for create or update; null lists are empty. <c>Version</c> (update): the one read, or
 /// null to overwrite. <c>LookUpGroupsAgain</c>: look up the SID of every <c>DOMAIN\Group</c> name listed, also of those
-/// the policy already holds (which are otherwise kept as they were looked up, #403).
+/// the policy already holds (which are otherwise kept as they were looked up, #403). <c>MetricFilter</c> (#428): a string,
+/// or JSON null for none; left out, an update keeps the policy's own (a client from before metric filters, such as a web
+/// app still open from before an upgrade, must not remove one: that could let its callers read more metrics).
 /// </summary>
 public sealed record AccessPolicyInput(
     string? Name,
@@ -20,7 +22,8 @@ public sealed record AccessPolicyInput(
     IReadOnlyList<int>? ApiKeyIds = null,
     int? Version = null,
     IReadOnlyList<string>? Groups = null,
-    bool? LookUpGroupsAgain = null);
+    bool? LookUpGroupsAgain = null,
+    System.Text.Json.JsonElement MetricFilter = default);
 
 /// <summary>
 /// Validates and stores access policies (<see cref="AccessPolicy"/>), and works out the <see cref="AccessScope"/> a
@@ -324,6 +327,47 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
             }
         }
 
+        // Left out (Undefined): the policy's own (blank as none, as the scope reads it), none for a new one.
+        var metricFilter = string.IsNullOrWhiteSpace(policy.MetricFilter) ? null : policy.MetricFilter;
+        switch (input.MetricFilter.ValueKind)
+        {
+            case System.Text.Json.JsonValueKind.Undefined:
+                break;
+            case System.Text.Json.JsonValueKind.Null:
+                metricFilter = null;
+                break;
+            case System.Text.Json.JsonValueKind.String:
+                string? text;
+                try
+                {
+                    text = input.MetricFilter.GetString();
+                }
+                catch (InvalidOperationException)
+                {
+                    // Not text: a lone surrogate (\uD800) can't be decoded.
+                    errors["metricFilter"] = ["Enter a TQL filter, or null for none."];
+                    break;
+                }
+
+                metricFilter = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+                break;
+            default:
+                errors["metricFilter"] = ["Enter a TQL filter, or null for none."];
+                break;
+        }
+
+        if (metricFilter is not null)
+        {
+            try
+            {
+                _ = AccessScope.ParseMetricFilter(metricFilter);
+            }
+            catch (TqlException ex)
+            {
+                errors["metricFilter"] = [ex.Message];
+            }
+        }
+
         var hidden = new List<string>();
         var hiddenErrors = new List<string>();
         foreach (var entry in input.HiddenAttributes ?? [])
@@ -423,6 +467,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
         policy.Name = name;
         policy.Description = description;
         policy.Filter = filter;
+        policy.MetricFilter = metricFilter;
         policy.HiddenAttributes = hidden;
         policy.Roles = [.. RestrictableRoles.Where(roles.Contains)];
         policy.UserIds = userIds;
@@ -489,7 +534,8 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
     }
 
     /// <summary>
-    /// Why a stored policy can't be applied (its filter or a hidden name no longer parses, after an upgrade): then the
+    /// Why a stored policy can't be applied (its filter, its metric filter or a hidden name no longer parses, after an
+    /// upgrade; a metric filter that reads the time, written into the store by hand): then the
     /// callers it applies to read nothing (<see cref="AccessScope.Problem"/>). Null when it can.
     /// </summary>
     public static string? Problem(AccessPolicy policy)
@@ -505,6 +551,27 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
             catch (TqlException ex)
             {
                 return "Its filter no longer parses: " + ex.Message;
+            }
+        }
+
+        // Blank as AccessScope.Of reads it: none.
+        if (!string.IsNullOrWhiteSpace(policy.MetricFilter))
+        {
+            try
+            {
+                _ = AccessScope.ParseMetricFilter(policy.MetricFilter);
+            }
+            catch (TqlException ex) when (ex.Message == AccessScope.MetricFilterTimeRefused)
+            {
+                return "Its metric filter reads the time, which can't be applied to metrics: an Admin must remove that condition.";
+            }
+            catch (TqlException ex) when (ex.Message == AccessScope.MetricFilterReadsMore)
+            {
+                return "Its metric filter can't be applied: " + ex.Message;
+            }
+            catch (TqlException ex)
+            {
+                return "Its metric filter no longer parses: " + ex.Message;
             }
         }
 
@@ -525,6 +592,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
         Name = p.Name,
         Description = p.Description,
         Filter = p.Filter,
+        MetricFilter = p.MetricFilter,
         HiddenAttributes = [.. p.HiddenAttributes],
         Roles = [.. p.Roles],
         UserIds = [.. p.UserIds],
