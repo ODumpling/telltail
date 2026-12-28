@@ -62,7 +62,8 @@ public sealed record AlertRunAs(string UserId, AccessScope Scope);
 
 /// <summary>Validates, stores and lists alert rules and their history.</summary>
 public sealed class AlertRuleService(
-    MetadataDbContext db, TimeProvider time, IOptions<AlertOptions> options, IOptions<QueryLimitOptions> limits, IOptions<StorageOptions> storage)
+    MetadataDbContext db, CaseMappingSource caseMapping, TimeProvider time, IOptions<AlertOptions> options, IOptions<QueryLimitOptions> limits,
+    IOptions<StorageOptions> storage)
 {
     /// <summary>Most channels per rule.</summary>
     public const int MaxChannels = 20;
@@ -445,6 +446,27 @@ public sealed class AlertRuleService(
         return null;
     }
 
+    // The key a new rule's state is read through (AlertScopes.KeyOfAsync), without waiting for the store (a save runs in a
+    // metadata transaction, which may hold the database's write lock): when it hasn't said yet how it changes case (or
+    // can't), what the policies say. The rule has no state, so its first evaluation just enters the key on the store.
+    private string? NewScopeKey(AccessScope scope)
+    {
+        if (!scope.IsRestricted || !scope.ChangesCase)
+        {
+            return scope.IsRestricted ? scope.KeyOn(null) : null;
+        }
+
+        var read = caseMapping.GetAsync(CancellationToken.None);
+        if (read.IsCompletedSuccessfully)
+        {
+            return scope.KeyOn(read.Result);
+        }
+
+        // Read on: the store's mapping, for the evaluation; a failure is the evaluation's to report.
+        _ = read.ContinueWith(static t => t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        return scope.Key;
+    }
+
     /// <summary>Copies valid input onto <paramref name="rule"/>; returns the errors instead if any field is invalid.</summary>
     private async Task<AlertRuleErrors?> ApplyAsync(AlertRuleInput input, AlertRule rule, AlertRunAs? runAs, CancellationToken cancellationToken)
     {
@@ -611,7 +633,7 @@ public sealed class AlertRuleService(
         rule.RunAsUserId = runAs?.UserId;
         if (rule.Id == 0)
         {
-            rule.RunScopeKey = runAs is null ? null : AlertScopes.KeyOf(runAs.Scope);
+            rule.RunScopeKey = runAs is null ? null : NewScopeKey(runAs.Scope);
         }
 
         foreach (var link in rule.ChannelStates)

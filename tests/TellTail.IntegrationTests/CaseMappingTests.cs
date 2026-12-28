@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using DuckDB.NET.Data;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Query;
 
@@ -14,6 +15,83 @@ namespace TellTail.IntegrationTests;
 /// </summary>
 public sealed class CaseMappingTests
 {
+    // A server store whose Unicode data lower-cases Garay (Unicode 16), as ClickHouse 25.8's does; reversed, the same
+    // mapping as read again (after a restart, or by another node), listed in another order.
+    internal static CaseMapping Garay(bool reversed = false)
+    {
+        KeyValuePair<int, string>[] lower = [KeyValuePair.Create(0x10D50, "\U00010D70"), KeyValuePair.Create(0x10D51, "\U00010D71")];
+        return CaseMapping.FromCodePoints("clickhouse", reversed ? lower.Reverse() : lower, []);
+    }
+
+    [Fact]
+    public void A_scopes_key_names_the_store_only_when_its_filters_change_case()
+    {
+        AccessScope Of(string? filter) => AccessScope.Of([new AccessRule(1, "P", filter, ["Email"])]);
+        foreach (var filter in new[] { "@Service ci_contains 'API'", "lower(Tenant) = 'a'", "upper(@Resource.host) = 'H1'", "@Service = 'api' and Tenant search 'a'" })
+        {
+            var scope = Of(filter);
+            Assert.True(scope.ChangesCase, filter);
+            Assert.Throws<ArgumentNullException>(() => scope.KeyOn(null));
+            Assert.Equal(AccessScope.KeyLength, scope.KeyOn(Garay()).Length);
+            Assert.Equal(scope.KeyOn(Garay()), scope.KeyOn(Garay(reversed: true)));
+            Assert.Equal(scope.KeyOn(CaseMapping.Embedded), Of(filter).KeyOn(CaseMapping.Embedded));
+            Assert.Equal(4, new[] { scope.Key, scope.KeyOn(CaseMapping.Embedded), scope.KeyOn(Garay()), scope.KeyOn(CaseMapping.FromCodePoints("other", [], [])) }.Distinct().Count());
+        }
+
+        foreach (var filter in new[] { null, "@Service = 'api'", "Tenant like 'a%' and @Service in ['api', 'web']" })
+        {
+            var scope = Of(filter);
+            Assert.False(scope.ChangesCase, filter);
+            Assert.Equal([scope.Key], new[] { scope.KeyOn(null), scope.KeyOn(CaseMapping.Embedded), scope.KeyOn(Garay()) }.Distinct());
+        }
+
+        Assert.Equal("", AccessScope.Unrestricted.KeyOn(null));
+    }
+
+    [Fact]
+    public void A_case_mappings_key_is_its_stores_kind_and_what_it_maps()
+    {
+        Assert.Matches("^embedded:[0-9a-f]{32}$", CaseMapping.Embedded.Key);
+        Assert.Matches("^clickhouse:[0-9a-f]{32}$", Garay().Key);
+        Assert.Equal(Garay().Key, Garay(reversed: true).Key);
+        // ASCII and code points it doesn't change aren't part of it; what it maps to, the direction and the kind are.
+        var plain = CaseMapping.FromCodePoints("clickhouse", [], []);
+        Assert.Equal(plain.Key, CaseMapping.FromCodePoints("clickhouse", [KeyValuePair.Create((int)'A', "a")], []).Key);
+        string[] keys =
+        [
+            plain.Key,
+            Garay().Key,
+            CaseMapping.FromCodePoints("clickhouse", [KeyValuePair.Create(0x10D50, "\U00010D70")], []).Key,
+            CaseMapping.FromCodePoints("clickhouse", [KeyValuePair.Create(0x10D50, "\U00010D71")], []).Key,
+            CaseMapping.FromCodePoints("clickhouse", [], [KeyValuePair.Create(0x10D50, "\U00010D70")]).Key,
+            CaseMapping.FromCodePoints("other", [], []).Key,
+        ];
+        Assert.Equal(keys.Length, keys.Distinct().Count());
+    }
+
+    [Fact]
+    public void The_embedded_key_is_what_its_tables_map_as_a_stores_mapping_is_hashed()
+    {
+        // Built from what the tables map, not from how their runs encode it: a store with the same mapping has the same
+        // key but for its kind. With the words the store's search reads, as it reads them.
+        Dictionary<int, string> lower = [], upper = [];
+        foreach (var code in Enumerable.Range(0x80, 0x110000 - 0x80).Where(c => c is < 0xD800 or > 0xDFFF))
+        {
+            var text = char.ConvertFromUtf32(code);
+            if (CaseMapping.Embedded.ToLower(text) is var lowered && lowered != text)
+            {
+                lower[code] = lowered;
+            }
+
+            if (CaseMapping.Embedded.ToUpper(text) is var uppered && uppered != text)
+            {
+                upper[code] = uppered;
+            }
+        }
+
+        Assert.Equal(CaseMapping.Embedded.Key, CaseMapping.FromCodePoints("embedded", lower, upper, CaseMapping.WordsKey(StoreWords())).Key);
+    }
+
     [Fact]
     public void Tables_match_the_store_for_every_code_point()
     {
@@ -33,7 +111,7 @@ public sealed class CaseMappingTests
             .ToList();
 
         var path = TablePath();
-        var generated = Generate(version, lower, upper);
+        var generated = Generate(version, lower, upper, CaseMapping.WordsKey(StoreWords()));
         if (Environment.GetEnvironmentVariable("UPDATE_GOLDEN") == "1")
         {
             File.WriteAllText(path, generated);
@@ -96,6 +174,7 @@ public sealed class CaseMappingTests
     public void A_store_mapping_changes_only_what_it_lists()
     {
         var mapping = CaseMapping.FromCodePoints(
+            "test",
             new Dictionary<int, string> { [0x10D50] = "\U00010D70", [0xC4] = "ä", ['B'] = "x" },
             new Dictionary<int, string> { [0x10D70] = "\U00010D50", [0xDF] = "SS", ['b'] = "x" });
 
@@ -109,6 +188,27 @@ public sealed class CaseMappingTests
         Assert.Same(unchanged, mapping.ToLower(unchanged));
         var upper = "ALREADY UPPER";
         Assert.Same(upper, mapping.ToUpper(upper));
+    }
+
+    // The code points (U+0080 and up, without surrogates) the embedded store's search reads as part of a word: those its
+    // regular expressions don't take for a separator, as DuckDbDialect.SearchWords splits words.
+    internal static List<int> StoreWords()
+    {
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        duck.Open();
+        using var command = duck.CreateCommand();
+        // A literal: a bound pattern is compiled again for every row.
+        command.CommandText = $"SELECT i FROM range(128, 1114112) t(i) WHERE (i < 55296 OR i > 57343) AND NOT regexp_matches(chr(i::INTEGER), '{SearchQuery.Separators.Replace("'", "''", StringComparison.Ordinal)}')";
+        var words = new List<int>();
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            words.Add((int)reader.GetInt64(0));
+        }
+
+        Assert.Contains(0xE9, words);
+        Assert.DoesNotContain(0xA0, words);
+        return words;
     }
 
     // The store's version, and every code point (U+0080 and up; ASCII is built in) its lower() or upper() changes.
@@ -138,17 +238,19 @@ public sealed class CaseMappingTests
         return (version, changed);
     }
 
-    private static string Generate(string version, SortedDictionary<int, int> lower, SortedDictionary<int, int> upper)
+    private static string Generate(string version, SortedDictionary<int, int> lower, SortedDictionary<int, int> upper, string words)
     {
         var text = new StringBuilder()
             .Append("// <auto-generated>\n")
-            .Append(CultureInfo.InvariantCulture, $"// From the embedded store's lower() and upper() (DuckDB {version}) by CaseMappingTests: UPDATE_GOLDEN=1 dotnet test.\n")
+            .Append(CultureInfo.InvariantCulture, $"// From the embedded store's lower(), upper() and search words (DuckDB {version}) by CaseMappingTests: UPDATE_GOLDEN=1 dotnet test.\n")
             .Append("// </auto-generated>\n\n")
             .Append("namespace TellTail.Core.Events;\n\n")
             .Append("public sealed partial class CaseMapping\n{\n");
         AppendRuns(text, "lower", "LowerRuns", lower);
         text.Append('\n');
         AppendRuns(text, "upper", "UpperRuns", upper);
+        text.Append("\n    // The code points (U+0080 and up) search reads as part of a word (not SearchQuery.Separators), hashed: WordsKey.\n")
+            .Append(CultureInfo.InvariantCulture, $"    private const string EmbeddedWords = \"{words}\";\n");
         return text.Append("}\n").ToString();
     }
 

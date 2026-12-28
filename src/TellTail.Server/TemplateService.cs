@@ -171,8 +171,11 @@ public sealed partial class TemplateService(
             : null;
         if (rules is not null && alerts is not null)
         {
-            // Only the rules the exporter may see (#181).
-            rules = [.. (await alerts.VisibleAsync(rules, cancellationToken)).Select(v => v.Rule)];
+            // Only the rules the exporter may see (#181): which, not what they read (what is exported holds nothing read).
+            if (await alerts.VisibleIdsAsync(cancellationToken) is { } visible)
+            {
+                rules = [.. rules.Where(r => visible.Contains(r.Id))];
+            }
         }
 
         var reports = kinds.HasFlag(TemplateKinds.Reports) ? await _reports.ListAsync(cancellationToken) : null;

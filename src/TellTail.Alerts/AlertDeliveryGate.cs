@@ -55,9 +55,24 @@ public sealed class AlertDeliveryGate(IServiceScopeFactory scopes)
             return bare ? null : ScopeChanged;
         }
 
-        if (!bare && AlertScopes.KeyOf(scope) != key)
+        if (!bare)
         {
-            return ScopeChanged;
+            string? now;
+            try
+            {
+                now = await reads.KeyAsync(scope, key, cancellationToken);
+            }
+            catch (InvalidOperationException)
+            {
+                // The store can't say how it changes case, so nor whether the rule still reads what this tells: it stops
+                // (the next evaluation sends what it reads then).
+                return ScopeChanged;
+            }
+
+            if (now != key)
+            {
+                return ScopeChanged;
+            }
         }
 
         // Who moved the channel may have come under other policies since the evaluation began.

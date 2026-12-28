@@ -279,7 +279,7 @@ public sealed class IngestFilterTests
         Assert.True(store.Reads > reads);
 
         // The read completes: the next compile (a second later) uses the store's mapping.
-        read.SetResult(CaseMapping.FromCodePoints([], []));
+        read.SetResult(CaseMapping.FromCodePoints("test", [], []));
         clock.Offset = TimeSpan.FromSeconds(2);
         (kept, _) = await SendAsync();
         Assert.Equal(["CAFÉ", "tea"], kept);

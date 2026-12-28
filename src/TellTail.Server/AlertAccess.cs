@@ -3,6 +3,7 @@ using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using TellTail.Alerts;
 using TellTail.Core.Access;
+using TellTail.Core.Events;
 using TellTail.Data;
 using TellTail.Data.Access;
 using TellTail.Data.Alerts;
@@ -21,7 +22,14 @@ namespace TellTail.Server;
 /// <see cref="MayChangeComputedFieldAsync"/>), or they could change what such a rule reads or where it sends that. The same
 /// goes for the reports that use one (<see cref="ReportAccess"/>), which these ask too.
 /// </summary>
-public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService policies, MetadataDbContext db, IHttpContextAccessor http, ReportAccess reports)
+public sealed class AlertAccess(
+    RequestAccessScope access,
+    AccessPolicyService policies,
+    MetadataDbContext db,
+    IHttpContextAccessor http,
+    ReportAccess reports,
+    CaseMappingSource caseMapping,
+    ILogger<AlertAccess> logger)
 {
     /// <summary>What refusing a change to a channel says.</summary>
     public const string ChannelDenied =
@@ -51,7 +59,7 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
         var caller = await CallerAsync(cancellationToken);
         if (!caller.IsRestricted)
         {
-            return [.. rules.Select(r => new AlertView(r, null))];
+            return [.. rules.Select(r => new AlertView(r, null, null))];
         }
 
         var runners = await RunnersAsync(rules.Select(r => r.RunAsUserId), cancellationToken);
@@ -60,12 +68,89 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
         {
             if (ScopeSeen(caller, runners, rule.RunAsUserId) is { } scope)
             {
-                AlertScopes.ShowOnly(rule, AlertScopes.KeyOf(scope));
-                views.Add(new AlertView(rule, scope));
+                // Kept under the scope's key on this store.
+                var key = await KeyAsync(scope, cancellationToken);
+                AlertScopes.ShowOnly(rule, key);
+                views.Add(new AlertView(rule, scope, key));
             }
         }
 
         return views;
+    }
+
+    /// <summary>How long a caller waits for the store to say how it changes case before a rule is shown without its state.</summary>
+    private static readonly TimeSpan CaseMappingWait = TimeSpan.FromSeconds(5);
+
+    // How the store changes case, read at most once per request (AlertAccess is the request's), and only when a scope shown
+    // needs it; null when the store couldn't say (soon enough). Not waited for in a metadata transaction (ReadyAsync).
+    private Task<CaseMapping?>? _caseMapping;
+
+    /// <summary>
+    /// The key of what <paramref name="scope"/> reads on this store (<see cref="AlertScopes.KeyOfAsync(CaseMappingSource, AccessScope, CancellationToken)"/>),
+    /// as views show what was kept under it. When the store can't say how it changes case in 5 s (in a metadata
+    /// transaction, which may hold the database's write lock, at once: see <see cref="ReadyAsync"/>), one no data is kept
+    /// under (<see cref="AlertScopes.UnknownKey"/>), so the rule is shown, muted, edited or deleted as ever, without its
+    /// state, rather than refused, as these read no telemetry.
+    /// </summary>
+    public async Task<string?> KeyAsync(AccessScope scope, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        if (!scope.IsRestricted || !scope.ChangesCase)
+        {
+            return scope.IsRestricted ? scope.KeyOn(null) : null;
+        }
+
+        return await CaseMappingAsync(cancellationToken) is { } mapping ? scope.KeyOn(mapping) : AlertScopes.UnknownKey;
+    }
+
+    private Task<CaseMapping?> CaseMappingAsync(CancellationToken cancellationToken)
+    {
+        if (_caseMapping is { } read)
+        {
+            return read;
+        }
+
+        if (db.Database.CurrentTransaction is not null && caseMapping.GetAsync(CancellationToken.None) is { IsCompleted: false } pending)
+        {
+            // Not waited for (nor reported: nothing failed yet), and asked again later in the request.
+            _ = pending.ContinueWith(static t => t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            return Task.FromResult<CaseMapping?>(null);
+        }
+
+        return _caseMapping = ReadCaseMappingAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Reads how the store changes case for rule <paramref name="ruleId"/> (in 5 s), when a restricted caller is shown it
+    /// through a scope whose filters change case: for a change that shows it in a metadata transaction, which doesn't
+    /// wait for it (<see cref="KeyAsync"/>), so a store that hasn't said yet doesn't make the rule's group look gone.
+    /// </summary>
+    public async Task ReadyAsync(int ruleId, CancellationToken cancellationToken)
+    {
+        if (!(await CallerAsync(cancellationToken)).IsRestricted)
+        {
+            return;
+        }
+
+        var runAs = await db.AlertRules.AsNoTracking().Where(r => r.Id == ruleId).Select(r => r.RunAsUserId).FirstOrDefaultAsync(cancellationToken);
+        if (runAs is not null && (await RunnersAsync([runAs], cancellationToken)).TryGetValue(runAs, out var scope) && scope.IsRestricted && scope.ChangesCase)
+        {
+            await CaseMappingAsync(cancellationToken);
+        }
+    }
+
+    private async Task<CaseMapping?> ReadCaseMappingAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await caseMapping.GetAsync(cancellationToken).WaitAsync(CaseMappingWait, cancellationToken);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
+        {
+            // The store's message may name its server: logged (once a request, without the stack), never shown.
+            logger.LogWarning("Couldn't read how the event store changes case; alert rules are shown without their state: {Reason}", ex.Message);
+            return null;
+        }
     }
 
     /// <summary>What the caller may see of <paramref name="rule"/> (not tracked); null when nothing (or there is no such rule).</summary>
@@ -196,8 +281,8 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
 /// Its groups, history and chart are read by this one, not worked out again, so a policy changed meanwhile shows no more.
 /// Null for everyone else: they see all of it.
 /// </param>
-public sealed record AlertView(AlertRule Rule, AccessScope? Scope)
-{
-    /// <summary>The key of <see cref="Scope"/>: what the rule's groups and history entries must have been read through. Null: any.</summary>
-    public string? ScopeKey => Scope is null ? null : AlertScopes.KeyOf(Scope);
-}
+/// <param name="ScopeKey">
+/// The key of <paramref name="Scope"/> on this store (<see cref="AlertAccess.KeyAsync"/>): what the rule's groups and
+/// history entries must have been read through. Null: any.
+/// </param>
+public sealed record AlertView(AlertRule Rule, AccessScope? Scope, string? ScopeKey);

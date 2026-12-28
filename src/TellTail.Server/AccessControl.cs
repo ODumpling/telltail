@@ -106,6 +106,11 @@ public static class AccessControl
     {
         builder.Services.TryAddScoped<AccessPolicyService>();
         builder.Services.AddScoped<RequestAccessScope>();
+        builder.Services.AddSingleton(sp =>
+        {
+            var events = sp.GetRequiredService<StoreReads>().Events;
+            return new CaseMappingSource(events.CaseMappingAsync, events.CaseMappingNowAsync);
+        });
         builder.Services.AddScoped<AlertAccess>();
         builder.Services.AddScoped<ReportAccess>();
         builder.Services.AddOptions<AlertRunAsOptions>().Configure<IOptions<AuthOptions>>((runAs, auth) => runAs.Enforced = auth.Value.Enabled);
