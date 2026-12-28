@@ -461,7 +461,7 @@ public static class AlertEndpoints
         var computed = await db.LoadComputedFieldsAsync(cancellationToken);
         var baselines = await rules.BaselinesAsync(shown.Count == 1 ? shown[0].Id : null, cancellationToken);
         var runners = editor ? await RunnerNamesAsync(db, shown, cancellationToken) : new Dictionary<string, string>();
-        return [.. shown.Select(r => ToDto(r, editor, counts, computed, baselines, rules.AnomalyLookback, runners))];
+        return [.. shown.Select(r => ToDto(r, editor, counts, computed, baselines, (rules.AnomalyLookback, rules.RestrictedAnomalyLookback), runners))];
     }
 
     private static AlertRuleDto ToDto(
@@ -470,7 +470,7 @@ public static class AlertEndpoints
         IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts,
         ComputedFields computed,
         IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom, DateTimeOffset LearnedFrom, bool Shortened)>> baselines,
-        TimeSpan lookback,
+        (TimeSpan All, TimeSpan Restricted) lookback,
         IReadOnlyDictionary<string, string> runners)
     {
         var groups = AlertQuery.IsGrouped(rule.Query, computed)
@@ -505,7 +505,7 @@ public static class AlertEndpoints
         rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : "query",
         rule.ErrorGroupService,
         rule.ErrorGroupEnvironment,
-        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? [], computed, lookback) : null,
+        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? [], computed, rule.RunScopeKey is null ? lookback.All : lookback.Restricted) : null,
         rule.RunAsUserId is { } runner ? runners.GetValueOrDefault(runner) : null);
     }
 
@@ -545,7 +545,8 @@ public static class AlertEndpoints
                 ready,
                 ready == 0 && usable.Count > 0 ? usable.Min(b => b.HistoryFrom) + minHistory : null,
                 usable.Count > 0 ? usable.Max(b => b.LearnedFrom) : null,
-                usable.Any(b => b.Shortened)));
+                usable.Any(b => b.Shortened),
+                minHistory > TimeSpan.Zero && minHistory < rule.AnomalyMinHistory ? AlertDuration.Format(minHistory) : null));
     }
 
     /// <summary>What Viewers see instead of a delivery error (which can echo a channel's URL).</summary>
@@ -653,8 +654,13 @@ public static class AlertEndpoints
     /// A series had more history than <c>Alerts:Anomaly:MaxRows</c> rows: its oldest was left out (it is ready only if at
     /// least two weeks, or the least history, were read).
     /// </param>
+    /// <param name="Needs">
+    /// The least history its baselines need now, where that is less than the rule's <c>MinHistory</c>: no more can be read
+    /// (<c>Query:MaxRange</c>, or <c>Storage:Archive:After</c> for a rule read under access policies, which leave archived
+    /// data out). Null where it needs all of it.
+    /// </param>
     public sealed record AnomalyBaselineDto(
-        string Status, DateTimeOffset? RefreshedAt, string? Error, int Series, int Ready, DateTimeOffset? ReadyAt, DateTimeOffset? LearnedFrom, bool Shortened);
+        string Status, DateTimeOffset? RefreshedAt, string? Error, int Series, int Ready, DateTimeOffset? ReadyAt, DateTimeOffset? LearnedFrom, bool Shortened, string? Needs);
 
     /// <param name="Status"><c>ok</c> or <c>firing</c> (a grouped rule: firing while any group is).</param>
     /// <param name="LastValue">A grouped rule: the value of the group furthest past the threshold.</param>

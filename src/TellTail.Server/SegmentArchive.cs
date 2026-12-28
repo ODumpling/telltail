@@ -38,7 +38,7 @@ public static class SegmentArchiving
         var options = services.GetRequiredService<IOptions<StorageOptions>>().Value.Archive;
         if (!string.IsNullOrWhiteSpace(options.Bucket))
         {
-            store.UseArchive(services.GetRequiredService<ISegmentArchive>(), options.Prefix, options.CacheBytes, options.MaxQueryBytes);
+            store.UseArchive(services.GetRequiredService<ISegmentArchive>(), options.Prefix, options.CacheBytes, options.MaxQueryBytes, options.RestrictedReads);
         }
     }
 }

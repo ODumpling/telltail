@@ -223,7 +223,9 @@ internal sealed class ArchiveCache
 
             if (length != entry.Bytes)
             {
-                throw Damage(entry, $"The archived segment {entry.Key} has {length} bytes; the catalog says {entry.Bytes}.");
+                // Without either size: the message reaches whoever ran the query, and a caller under access policies with
+                // Storage:Archive:RestrictedReads (or reading a rollup's build error) mustn't learn a segment's size from it (#430).
+                throw Damage(entry, $"The archived segment {entry.Key} isn't the size the catalog records: it is damaged or was replaced. Restore the object from a bucket version or replica.");
             }
 
             if (entry.Md5 is { } expected && !string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))

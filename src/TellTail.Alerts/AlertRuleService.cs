@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using TellTail.Alerts.Anomaly;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
+using TellTail.Core.Storage;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Computed;
@@ -61,7 +62,7 @@ public sealed record AlertRunAs(string UserId, AccessScope Scope);
 
 /// <summary>Validates, stores and lists alert rules and their history.</summary>
 public sealed class AlertRuleService(
-    MetadataDbContext db, TimeProvider time, IOptions<AlertOptions> options, IOptions<QueryLimitOptions> limits)
+    MetadataDbContext db, TimeProvider time, IOptions<AlertOptions> options, IOptions<QueryLimitOptions> limits, IOptions<StorageOptions> storage)
 {
     /// <summary>Most channels per rule.</summary>
     public const int MaxChannels = 20;
@@ -91,6 +92,9 @@ public sealed class AlertRuleService(
 
     /// <summary>How far back anomaly baselines learn on this server (<see cref="AnomalyBaselines.Lookback(AlertOptions, QueryLimitOptions)"/>).</summary>
     public TimeSpan AnomalyLookback => AnomalyBaselines.Lookback(options.Value, limits.Value);
+
+    /// <summary>How far back baselines learn for a rule read through a restricted scope (<see cref="AnomalyBaselines.Lookback(AlertOptions, QueryLimitOptions, StorageOptions, bool)"/>).</summary>
+    public TimeSpan RestrictedAnomalyLookback => AnomalyBaselines.Lookback(options.Value, limits.Value, storage.Value, restricted: true);
 
     public const double DefaultSensitivity = 3;
     public const double MinSensitivity = 0.5;
