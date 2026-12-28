@@ -179,7 +179,7 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
     public async Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
-        var scope = await ScopeAsync(query.Scope, cancellationToken);
+        var scope = Scope(await source.GetAsync(cancellationToken), query.Scope);
         return await inner.ListMetricsAsync(query with { Scope = scope }, cancellationToken);
     }
 
@@ -187,7 +187,7 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
     {
         ArgumentNullException.ThrowIfNull(query);
         var caller = await source.GetAsync(cancellationToken);
-        var scope = await ScopeAsync(query.Scope, cancellationToken);
+        var scope = Scope(caller, query.Scope);
         var found = await inner.ListMetricAttributesAsync(query with { Scope = scope }, cancellationToken);
         // HiddenSeries leaves out the series carrying a hidden key; the names are taken out too, should one slip through.
         return caller.HiddenAttributes.Count == 0 && caller.HiddenResources.Count == 0 ? found : new MetricAttributes(
@@ -210,7 +210,7 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
     }
 
     /// <summary>
-    /// Refuses <paramref name=query/> as <see cref="QueryMetricAsync"/> would (metrics refused, or a hidden name read),
+    /// Refuses <paramref name="query"/> as <see cref="QueryMetricAsync"/> would (metrics refused, or a hidden name read),
     /// before anything about the metric is looked up: so a refused query never comes back empty or with its metric's type.
     /// </summary>
     /// <exception cref="AccessDeniedException">The caller's scope refuses the query.</exception>
@@ -230,9 +230,8 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
     }
 
     // A read's scope narrowed to the caller's: refused when their row filter reads more than what is fixed per series.
-    private async Task<Predicate?> ScopeAsync(Predicate? scope, CancellationToken cancellationToken)
+    private static Predicate? Scope(AccessScope caller, Predicate? scope)
     {
-        var caller = await source.GetAsync(cancellationToken);
         if (!caller.IsRestricted)
         {
             return scope;

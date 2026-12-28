@@ -339,10 +339,10 @@ function PanelView({
   const unopenable = refused
     ? 'Metrics isn’t available to you'
     : isPending
-    ? `Opens in ${target} once the query has run`
-    : error
-      ? `Can’t open in ${target}: the query failed`
-      : `Can’t open in ${target} with these values written into the query`
+      ? `Opens in ${target} once the query has run`
+      : error
+        ? `Can’t open in ${target}: the query failed`
+        : `Can’t open in ${target} with these values written into the query`
   const navigate = useNavigate()
   const router = useRouter()
   const openDrill = useOpenDrill()

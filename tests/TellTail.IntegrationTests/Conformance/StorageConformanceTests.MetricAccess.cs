@@ -278,6 +278,55 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Contains("a gauge", (await Assert.ThrowsAsync<TqlException>(() => RunMetricAsync(data.Metrics, "metric increase(mixed)"))).Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Hidden names with dots, as OpenTelemetry's are: a flat attribute key <c>user.email</c> and the resource attribute
+    /// <c>host.name</c> leave their series out, and reading them quoted is refused. Unquoted, <c>user.email</c> reads the
+    /// path user → email (not the hidden name, so not refused): it finds nothing, as the series with the key aren't read
+    /// (council r3).
+    /// </summary>
+    [Fact]
+    public async Task Hidden_names_with_dots_leave_their_series_out()
+    {
+        MetricPoint Dotted(double value, Dictionary<string, string> resource, Dictionary<string, JsonElement> attributes) => new()
+        {
+            Name = "dotted",
+            Unit = "1",
+            Type = MetricType.Gauge,
+            Temporality = MetricTemporalities.Unspecified,
+            Timestamp = MA0,
+            StartTime = DateTimeOffset.UnixEpoch,
+            Service = "api",
+            Environment = "prod",
+            Resource = resource,
+            Attributes = attributes,
+            IngestedAt = MA0,
+            Value = value,
+        };
+
+        var api = new Dictionary<string, string> { ["service.name"] = "api" };
+        MetricPoint[] points =
+        [
+            Dotted(1, api, Attributes(("route", "/a"))),
+            Dotted(10, api, Attributes(("route", "/a"), ("user.email", "a@example.com"))),
+            Dotted(100, new Dictionary<string, string> { ["service.name"] = "api", ["host.name"] = "h1" }, Attributes(("route", "/a"))),
+        ];
+        var data = await Backend.DatasetAsync("metric-dotted", points);
+        var metrics = ScopedMetrics(data, AccessScope.Of([new AccessRule(1, "Dotted", "@Service = 'api'", ["`user.email`", "@Resource.host.name"])]));
+
+        Assert.Equal("111", await RunMetricAsync(data.Metrics, "metric sum(dotted)"));
+        Assert.Equal("1", await RunMetricAsync(metrics, "metric sum(dotted)"));
+        Assert.Equal("null", await RunMetricAsync(metrics, "metric sum(dotted) where user.email = 'a@example.com'"));
+        foreach (var query in new[] { "metric sum(dotted) group by `user.email`", "metric sum(dotted) where has(`user.email`)", "metric sum(dotted) group by @Resource.host.name" })
+        {
+            var refused = await Assert.ThrowsAsync<TqlException>(() => RunMetricAsync(metrics, query));
+            Assert.Contains("hidden from you by an access policy", refused.Message, StringComparison.Ordinal);
+        }
+
+        var names = await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("dotted"), Ct);
+        Assert.Equal(["route"], names.Attributes);
+        Assert.Equal(["service.name"], names.Resource);
+    }
+
     // Each series twice: at MA0 (sealed) and a minute later (hot), cumulative ones from a start before the range.
     private Task<Dataset> MetricAccessAsync()
     {
