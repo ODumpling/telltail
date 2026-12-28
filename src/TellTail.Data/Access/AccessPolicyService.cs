@@ -565,6 +565,10 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
             {
                 return "Its metric filter reads the time, which can't be applied to metrics: an Admin must remove that condition.";
             }
+            catch (TqlException ex) when (ex.Message == AccessScope.MetricFilterReadsMore)
+            {
+                return "Its metric filter can't be applied: " + ex.Message;
+            }
             catch (TqlException ex)
             {
                 return "Its metric filter no longer parses: " + ex.Message;

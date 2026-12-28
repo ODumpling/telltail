@@ -111,6 +111,10 @@ public sealed class AccessScope
     public const string MetricFilterTimeRefused =
         "A metric filter can't read the time: a cumulative point holds everything since its series started, so an increase between two points it lets through would show the time it leaves out.";
 
+    /// <summary>What a metric filter that reads anything not fixed per series (but the time) is told.</summary>
+    public const string MetricFilterReadsMore =
+        "A metric filter can read only what is fixed for a whole series: data-point attributes, @Name, @Service, @Environment and @Resource.<key>.";
+
     /// <summary>
     /// A policy's metric filter (#428) as TQL: a <see cref="ParseFilter"/> filter on data points
     /// (<see cref="TqlTarget.Metrics"/>) that reads only what is fixed for a whole series, which the series id hashes:
@@ -141,9 +145,7 @@ public sealed class AccessScope
             if (read.Property is not (AttributeProperty or ElementProperty or ResourceProperty
                 or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment or BuiltIn.Name }))
             {
-                throw new TqlException(
-                    "A metric filter can read only what is fixed for a whole series: data-point attributes, @Name, @Service, @Environment and @Resource.<key>.",
-                    read.At);
+                throw new TqlException(MetricFilterReadsMore, read.At);
             }
         }
 
