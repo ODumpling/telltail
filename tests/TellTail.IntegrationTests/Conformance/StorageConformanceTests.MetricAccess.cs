@@ -961,6 +961,12 @@ public abstract partial class StorageConformanceTests<TBackend>
         var both = ScopedMetrics(data, TimeScope(Before, "@Name != 'temp'"));
         Assert.Equal("", await RunTimeAsync(both, "metric sum(temp)"));
         Assert.Equal("3", await RunTimeAsync(both, "metric increase(sent)"));
+        // One policy's branch that lets total through whatever the time doesn't let it through another's time condition
+        // (council r4): it isn't listed, and a query of it is refused.
+        var noon = ScopedMetrics(data, TimeScope(
+            "tenant = 'a' and (@Name = 'total' or @Timestamp < '2026-12-03T12:00:00Z')", "@Timestamp >= '2026-12-03T12:00:00Z'"));
+        Assert.DoesNotContain("total", (await noon.ListMetricsAsync(new MetricListQuery { From = B.AddDays(-2), To = B.AddDays(2) }, Ct)).Select(m => m.Name));
+        Assert.Equal(AccessScope.CumulativeRefused, (await Assert.ThrowsAsync<AccessDeniedException>(() => RunTimeAsync(noon, "metric increase(total)"))).Message);
         // The caller's own or (on the time too) can't widen it.
         var before = ScopedMetrics(data, TimeScope(Before));
         Assert.Equal("3", await RunTimeAsync(before, "metric increase(sent) where @Timestamp >= '2026-12-03T12:00:00Z' or tenant = 'a' or tenant = 'b'"));

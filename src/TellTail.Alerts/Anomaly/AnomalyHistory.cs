@@ -235,6 +235,7 @@ public static class AnomalyHistory
         var keep = 2 * Math.Max(1, seriesCap);
         var capped = false;
         var cursor = end;
+        var answered = false;
         while (cursor > start && read < Math.Min((long)maxRows * Math.Clamp(series.Count, 1, Math.Max(1, seriesCap)), totalRows))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -245,15 +246,16 @@ public static class AnomalyHistory
             {
                 result = await QueryTimeout.RunAsync(timeout, ct => RunAsync(events, metrics, query, window, rangeFrom, cursor, now, queryRows, ct), cancellationToken);
             }
-            catch (AccessDeniedException ex) when (cursor < end && ex.Message == AccessScope.CumulativeRefused)
+            catch (AccessDeniedException ex) when (answered && ex.Message == AccessScope.CumulativeRefused)
             {
-                // An older range in which a caller whose metric filter reads the time may read only cumulative points it
-                // leaves out (#433): none there for them. The newest range answered (or was refused) already, so this tells
+                // A range, after the first read, in which a caller whose metric filter reads the time may read only cumulative
+                // points it leaves out (#433): none there for them, read on as any range without data is (so how the rest is
+                // read depends only on what they may read). The first read answered (or was refused) already, so this tells
                 // nothing more; refusing would keep a metric with delta and cumulative series from ever learning.
-                cursor = rangeFrom;
-                continue;
+                result = new AggregateResult([], [], false);
             }
 
+            answered = true;
             if (result.Truncated && bucketsPerQuery > 1)
             {
                 // More rows than one query returns: the range again, in halves.

@@ -51,6 +51,39 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
         Assert.Equal(Enumerable.Repeat(1d, 6), series.Values.Select(v => v.Value));
     }
 
+    /// <summary>
+    /// How the history is read on (how many buckets a range has, so which group a full set of series takes next) depends
+    /// only on what the caller may read: a range refused for cumulative points left out is read as one without data is
+    /// (council r4). The same deltas under two names, one with such a point in a range otherwise empty, keep the same groups.
+    /// </summary>
+    [Fact]
+    public async Task Cumulative_points_left_out_dont_change_how_the_history_is_read()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        MetricPoint[] Deltas(string name) =>
+        [
+            Jobs("a", MetricTemporalities.Delta, Now.AddHours(-3), Now.AddHours(-2), 1) with { Name = name },
+            Jobs("b", MetricTemporalities.Delta, Now.AddHours(-31), Now.AddHours(-30), 1) with { Name = name },
+            Jobs("b", MetricTemporalities.Delta, Now.AddHours(-30), Now.AddHours(-29), 1) with { Name = name },
+            Jobs("c", MetricTemporalities.Delta, Now.AddHours(-46), Now.AddHours(-45), 1) with { Name = name },
+            Jobs("c", MetricTemporalities.Delta, Now.AddHours(-45), Now.AddHours(-44), 1) with { Name = name },
+        ];
+        await store.AppendAsync([.. Deltas("jobs"), .. Deltas("plain"), Jobs("z", MetricTemporalities.Cumulative, Now.AddDays(-5), Now.AddHours(-20), 9)], Ct);
+        var scope = AccessScope.Of([new AccessRule(1, "This year", null, [], "@Timestamp >= '2026-01-01T00:00:00Z'")]);
+        var metrics = new ScopedMetricQuery(store, new FixedAccessScope(scope));
+
+        async Task<string[]> GroupsAsync(string name)
+        {
+            var history = await AnomalyHistory.ReadAsync(
+                null!, metrics, new AnomalyQuery(null, TqlParser.ParseMetric($"metric increase({name}) group by @Service")), TimeSpan.FromHours(1),
+                Now.AddDays(-3), Now, Now, queryRows: 8, maxRows: 10_000, seriesCap: 1, totalRows: 100_000, TimeSpan.FromSeconds(30), groupsHint: 1, Ct);
+            return [.. history.Series.Select(s => s.Id)];
+        }
+
+        await Assert.ThrowsAsync<AccessDeniedException>(() => metrics.RunAsync(TqlParser.ParseMetric("metric increase(jobs)"), Now.AddHours(-24), Now.AddHours(-8), Now, 100, Ct));
+        Assert.Equal(await GroupsAsync("plain"), await GroupsAsync("jobs"));
+    }
+
     private static MetricPoint Jobs(string service, string temporality, DateTimeOffset start, DateTimeOffset at, double value) => new()
     {
         Name = "jobs",

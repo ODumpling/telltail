@@ -10,6 +10,9 @@ public sealed partial class ClickHouseEventStore
     // Whether reads in this async flow pack every value they can (PackAllParameters).
     private static readonly AsyncLocal<bool> PackEverything = new();
 
+    // The prefixes reads here translate with (Translated).
+    private static readonly string[] TranslatedPrefixes = ["tql", "scope", "escope", "sscope"];
+
     /// <summary>
     /// Has the reads started from the calling async flow (its callees, until the calling async method returns) pack
     /// every value they can into arrays (<see cref="ClickHouseParameters.Pack"/>), however few: for tests, so the SQL that
@@ -64,7 +67,8 @@ public sealed partial class ClickHouseEventStore
         return (packed.Sql, result);
     }
 
-    // A parameter the translator bound: its prefix (every read here translates with the default, tql) and a counter.
+    // A parameter the translator bound: a prefix reads here translate with (the default, tql, or that of a caller's scope:
+    // a policy's filter can bind as many values as a query, council r4 of #433) and a counter.
     private static bool Translated(string name) =>
-        name.Length > 3 && name.StartsWith("tql", StringComparison.Ordinal) && name.AsSpan(3).IndexOfAnyExceptInRange('0', '9') < 0;
+        TranslatedPrefixes.Any(p => name.Length > p.Length && name.StartsWith(p, StringComparison.Ordinal) && name.AsSpan(p.Length).IndexOfAnyExceptInRange('0', '9') < 0);
 }
