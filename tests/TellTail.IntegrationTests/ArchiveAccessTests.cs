@@ -176,6 +176,26 @@ public sealed class ArchiveAccessStoreTests : IDisposable
         Assert.DoesNotContain((size - 1).ToString(System.Globalization.CultureInfo.InvariantCulture), error.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// How far back restricted reads see, for anomaly rules (council r5): <c>After</c> only while archiving is on and they
+    /// leave archived segments out; with archiving off what stays local grows again, and with RestrictedReads they read it all.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false, "Embedded", 3.0)]
+    [InlineData(false, false, "Embedded", null)]
+    [InlineData(true, true, "Embedded", null)]
+    [InlineData(true, false, "ClickHouse", null)]
+    public void Restricted_reads_see_back_as_far_as_archiving_keeps_local(bool enabled, bool restrictedReads, string provider, double? days)
+    {
+        var options = new StorageOptions
+        {
+            Provider = provider,
+            Archive = new ArchiveOptions { Enabled = enabled, Bucket = "bucket", After = TimeSpan.FromDays(3), RestrictedReads = restrictedReads },
+        };
+        Assert.Equal(days is { } d ? TimeSpan.FromDays(d) : null, options.RestrictedHistory());
+        Assert.Null(new StorageOptions { Archive = new ArchiveOptions { Enabled = false, After = TimeSpan.FromDays(3) } }.RestrictedHistory());
+    }
+
     [Fact]
     public async Task The_mark_holds_only_within_its_scope()
     {

@@ -40,11 +40,11 @@ public sealed class StorageOptions
 
     /// <summary>
     /// How far back reads for a caller an access policy applies to see in the embedded store: <see cref="ArchiveOptions.After"/>
-    /// while archived segments may exist (a bucket set) and such reads leave them out (<see cref="ArchiveOptions.RestrictedReads"/>
-    /// off, #430); null when they see as far back as anyone.
+    /// while archiving is on and such reads leave archived segments out (<see cref="ArchiveOptions.RestrictedReads"/> off, #430);
+    /// null when they see as far back as what stays local (archiving off: what is local grows again) or as anyone.
     /// </summary>
     public TimeSpan? RestrictedHistory() =>
-        !Archive.RestrictedReads && !string.IsNullOrWhiteSpace(Archive.Bucket) && Provider.Equals(EmbeddedProvider, StringComparison.OrdinalIgnoreCase)
+        !Archive.RestrictedReads && Archive.Enabled && !string.IsNullOrWhiteSpace(Archive.Bucket) && Provider.Equals(EmbeddedProvider, StringComparison.OrdinalIgnoreCase)
             ? Archive.After
             : null;
 
