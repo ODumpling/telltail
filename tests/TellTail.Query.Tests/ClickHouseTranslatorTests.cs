@@ -152,6 +152,18 @@ public sealed class ClickHouseTranslatorTests
         Assert.Equal(values, result.Parameters.Select(p => p.Value));
     }
 
+    // Absent keys (an access scope's hidden attributes, #431): one test of the object's keys, each key bound whole.
+    [Fact]
+    public void Absent_attribute_keys_test_the_set_of_keys_once()
+    {
+        var result = SqlTranslator.Translate(new AttributesAbsent(["email", "user.email", "it's"], default), ClickHouseDialect.Instance, target: TqlTarget.Metrics);
+
+        Assert.Equal("NOT hasAny(JSONExtractKeys(attributes), [{tql0:String}, {tql1:String}, {tql2:String}])", result.Sql);
+        Assert.Equal(["email", "user.email", "it's"], result.Parameters.Select(p => p.Value));
+        Assert.Equal("true", ClickHouseDialect.Instance.JsonHasNoKey("attributes", []));
+        Assert.Throws<ArgumentException>(() => new AttributesAbsent([], default));
+    }
+
     [Fact]
     public void Aggregates_group_by_json_text_and_count_distinct()
     {

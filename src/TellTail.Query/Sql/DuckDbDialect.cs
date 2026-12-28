@@ -45,6 +45,11 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string JsonIsNull(string column, string path) => $"coalesce(json_type({column}, {path}), 'NULL') = 'NULL'";
 
+    // json_keys gives the object's member names unescaped; NULL (or an empty list) has no keys.
+    public string JsonHasNoKey(string column, IReadOnlyList<string> keys) => keys.Count == 0
+        ? "true"
+        : $"NOT coalesce(list_has_any(json_keys({column}), [{string.Join(", ", keys)}]), false)";
+
     public string LikePattern(string pattern) => string.Join('%', pattern.Split('%').Select(EscapeLike));
 
     public SqlFragment Like(SqlFragment expression, string pattern) => $"{expression} LIKE {pattern} ESCAPE '\\'";

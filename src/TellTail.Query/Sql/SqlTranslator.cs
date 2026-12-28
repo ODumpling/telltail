@@ -261,6 +261,9 @@ public static partial class SqlTranslator
                     return Condition(part.Rest);
                 case HasPredicate has:
                     return Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span));
+                case AttributesAbsent absent:
+                    // Each key bound as it is (a whole name, not a path), tested on the set of the row's keys.
+                    return dialect.JsonHasNoKey(AttributesColumn, [.. absent.Keys.Select(k => Bind(k, SqlType.String))]);
                 case TextTest test:
                     {
                         var (text, affix) = (Text(test.Text), Text(test.Affix));
