@@ -461,7 +461,7 @@ public static class AlertEndpoints
         var computed = await db.LoadComputedFieldsAsync(cancellationToken);
         var baselines = await rules.BaselinesAsync(shown.Count == 1 ? shown[0].Id : null, cancellationToken);
         var runners = editor ? await RunnerNamesAsync(db, shown, cancellationToken) : new Dictionary<string, string>();
-        return [.. shown.Select(r => ToDto(r, editor, counts, computed, baselines, rules.AnomalyLookback, runners))];
+        return [.. shown.Select(r => ToDto(r, editor, counts, computed, baselines, (rules.AnomalyLookback, rules.RestrictedAnomalyLookback), runners))];
     }
 
     private static AlertRuleDto ToDto(
@@ -470,7 +470,7 @@ public static class AlertEndpoints
         IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts,
         ComputedFields computed,
         IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom, DateTimeOffset LearnedFrom, bool Shortened)>> baselines,
-        TimeSpan lookback,
+        (TimeSpan All, TimeSpan Restricted) lookback,
         IReadOnlyDictionary<string, string> runners)
     {
         var groups = AlertQuery.IsGrouped(rule.Query, computed)
@@ -505,7 +505,7 @@ public static class AlertEndpoints
         rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : "query",
         rule.ErrorGroupService,
         rule.ErrorGroupEnvironment,
-        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? [], computed, lookback) : null,
+        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? [], computed, rule.RunScopeKey is null ? lookback.All : lookback.Restricted) : null,
         rule.RunAsUserId is { } runner ? runners.GetValueOrDefault(runner) : null);
     }
 

@@ -410,7 +410,14 @@ public sealed class ArchiveAccessServerTests
         var old = DateTimeOffset.UtcNow.AddDays(-10);
         LogEvent Event(Guid id, DateTimeOffset at, string service) => new()
         {
-            Id = id, Timestamp = at, IngestedAt = at, Level = LogLevels.Error, MessageTemplate = "Boom", Message = "Boom", TemplateHash = 7, Service = service,
+            Id = id,
+            Timestamp = at,
+            IngestedAt = at,
+            Level = LogLevels.Error,
+            MessageTemplate = "Boom",
+            Message = "Boom",
+            TemplateHash = 7,
+            Service = service,
             ErrorGroup = "0123456789abcdef",
         };
 
@@ -434,61 +441,91 @@ public sealed class ArchiveAccessServerTests
     }
 
     /// <summary>
-    /// An anomaly rule saved by a restricted user reads no archived data by default, so its baseline can learn from no more
-    /// than what stays local (council r1): a default least history is cut to <c>Storage:Archive:After</c> less a day, a
-    /// longer one asked for is refused. With RestrictedReads, or for a user no policy applies to, as before.
+    /// An anomaly rule run as a restricted user reads no archived data by default, so its baseline learns from no more than
+    /// what stays local (council r1, r2): it learns over <c>Storage:Archive:After</c>, and its least history counts for at
+    /// most a day less, whatever it is set to. A rule saved as the web form saves it (<c>14d</c>) is accepted and gets ready
+    /// on local history. With RestrictedReads it learns from the archived history too.
     /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task A_restricted_users_anomaly_rule_learns_from_no_more_history_than_stays_local(bool restrictedReads)
+    public async Task A_restricted_users_anomaly_rule_gets_ready_on_the_history_it_reads(bool restrictedReads)
     {
+        var archive = new FakeSegmentArchive();
         await using var server = TellTailFactory.With(
             new Dictionary<string, string>
             {
+                ["Storage:Archive:Enabled"] = "true",
                 ["Storage:Archive:Bucket"] = "bucket",
                 ["Storage:Archive:After"] = "8.00:00:00",
                 ["Storage:Archive:RestrictedReads"] = restrictedReads ? "true" : "false",
                 ["Alerts:Enabled"] = "false",
             },
-            s => s.AddSingleton<ISegmentArchive>(new FakeSegmentArchive()));
+            s => s.AddSingleton<ISegmentArchive>(archive));
         var admin = server.CreateAuthenticatedClient();
         (await admin.PostAsJsonAsync("/api/access-policies", new { name = "API only", filter = "@Service = 'api'", roles = new[] { Role.Editor } }, Ct)).EnsureSuccessStatusCode();
         var editor = server.CreateAuthenticatedClient(Role.Editor);
-        object Rule(string? minHistory) => new
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var now = DateTimeOffset.UtcNow;
+        LogEvent Event(DateTimeOffset at) => new()
+        {
+            Id = Guid.CreateVersion7(at),
+            Timestamp = at,
+            IngestedAt = at,
+            Level = LogLevels.Information,
+            MessageTemplate = "Request",
+            Message = "Request",
+            TemplateHash = 3,
+            Service = "api",
+        };
+        IEnumerable<LogEvent> Every6Hours(DateTimeOffset from, DateTimeOffset to)
+        {
+            for (var at = from; at < to; at = at.AddHours(6))
+            {
+                yield return Event(at);
+            }
+        }
+
+        // Twenty days of the caller's own traffic: the older twelve archived, the last seven and a half local.
+        await store.AppendAsync([.. Every6Hours(now.AddDays(-20), now.AddDays(-9))], Ct);
+        await store.SealAsync(Ct);
+        await server.Services.GetRequiredService<TellTail.Server.SegmentArchiver>().RunAsync(Ct);
+        Assert.NotEmpty(archive.Objects);
+        await store.AppendAsync([.. Every6Hours(now.AddDays(-7.5), now)], Ct);
+        await store.SealAsync(Ct);
+
+        // As the web form saves it: two weeks' least history, which the restricted user's local history never reaches.
+        var created = await editor.PostAsJsonAsync("/api/alerts", new
         {
             title = "Requests",
             query = "select count(*)",
             window = "1h",
             interval = "1m",
             suppressFor = "0s",
-            anomaly = new { sensitivity = 3, direction = "both", minHistory },
-        };
-
-        async Task<TimeSpan> SavedAsync(HttpClient client, string? minHistory)
+            anomaly = new { sensitivity = 3, direction = "both", minHistory = "14d", minDeviation = 0 },
+        }, Ct);
+        Assert.True(created.StatusCode == HttpStatusCode.Created, await created.Content.ReadAsStringAsync(Ct));
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        await server.Services.GetRequiredService<TellTail.Alerts.AlertRunner>().EvaluateAsync(id, now, Ct);
+        using (var scope = server.Services.CreateScope())
         {
-            var response = await client.PostAsJsonAsync("/api/alerts", Rule(minHistory), Ct);
-            Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Ct));
-            var id = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
-            using var scope = server.Services.CreateScope();
-            return (await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().AlertRules.FindAsync([id], Ct))!.AnomalyMinHistory;
+            Assert.True(await scope.ServiceProvider.GetRequiredService<TellTail.Alerts.Anomaly.AnomalyBaselines>().RefreshAsync(id, now, Ct));
         }
 
-        var fortnight = TimeSpan.FromDays(14);
-        Assert.Equal(fortnight, await SavedAsync(admin, null));
-        Assert.Equal(restrictedReads ? fortnight : TimeSpan.FromDays(7), await SavedAsync(editor, null));
-        Assert.Equal(TimeSpan.FromDays(7), await SavedAsync(editor, "7d"));
-        if (restrictedReads)
+        var rule = await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct);
+        Assert.Equal("14d", rule.GetProperty("anomaly").GetProperty("minHistory").GetString());
+        Assert.Equal("ready", rule.GetProperty("anomaly").GetProperty("baseline").GetProperty("status").GetString());
+
+        // What it learned from: the local week by default, all twenty days with RestrictedReads.
+        using (var scope = server.Services.CreateScope())
         {
-            Assert.Equal(fortnight, await SavedAsync(editor, "14d"));
+            var baseline = Assert.Single(scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().AlertBaselines.Where(b => b.RuleId == id).ToList());
+            Assert.Equal(restrictedReads ? 20 : 7, (int)(now - baseline.HistoryFrom).TotalDays);
         }
-        else
+
+        if (!restrictedReads)
         {
-            var refused = await editor.PostAsJsonAsync("/api/alerts", Rule("14d"), Ct);
-            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
-            var error = (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("minHistory")[0].GetString();
-            Assert.Contains("at most 7d of history", error, StringComparison.Ordinal);
-            Assert.Contains("Storage:Archive:RestrictedReads", error, StringComparison.Ordinal);
+            Assert.Equal(0, archive.Downloads);
         }
     }
 }

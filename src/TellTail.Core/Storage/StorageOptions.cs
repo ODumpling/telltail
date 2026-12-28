@@ -38,6 +38,16 @@ public sealed class StorageOptions
     /// <summary>Moving old sealed segments to S3-compatible object storage (embedded store); off by default.</summary>
     public ArchiveOptions Archive { get; set; } = new();
 
+    /// <summary>
+    /// How far back reads for a caller an access policy applies to see in the embedded store: <see cref="ArchiveOptions.After"/>
+    /// while archived segments may exist (a bucket set) and such reads leave them out (<see cref="ArchiveOptions.RestrictedReads"/>
+    /// off, #430); null when they see as far back as anyone.
+    /// </summary>
+    public TimeSpan? RestrictedHistory() =>
+        !Archive.RestrictedReads && !string.IsNullOrWhiteSpace(Archive.Bucket) && Provider.Equals(EmbeddedProvider, StringComparison.OrdinalIgnoreCase)
+            ? Archive.After
+            : null;
+
     /// <summary>Fewest bytes <see cref="MemoryBytes"/> may be: sealing the default million rows needs about this much.</summary>
     public const long MinMemoryBytes = 640L * 1024 * 1024;
 

@@ -81,7 +81,7 @@ public static class AnomalyCharts
         }
 
         var historyFrom = chosen.History.HistoryFrom;
-        var minHistory = AnomalyBaselines.MinHistory(settings.MinHistory, baselines.Lookback());
+        var minHistory = AnomalyBaselines.MinHistory(settings.MinHistory, baselines.Lookback(scope.IsRestricted));
         var ready = learned.Read.To - historyFrom >= minHistory;
         var points = Points(chosen.History, chosen.Slots, window, learned.Read.To, learned.Read.From, days, query.Counts, settings, ready);
         return new AnomalyChart(
@@ -143,7 +143,7 @@ public static class AnomalyCharts
             series = new SeriesHistory(null, read.From, rule.Window) { HistoryFrom = chosen.HistoryFrom };
         }
 
-        var minHistory = AnomalyBaselines.MinHistory(settings.MinHistory, baselines.Lookback());
+        var minHistory = AnomalyBaselines.MinHistory(settings.MinHistory, baselines.Lookback(scope.IsRestricted));
         var ready = AnomalyModel.Ready(chosen, minHistory);
         var readyAt = AnomalyModel.ReadyAt(chosen, minHistory);
         var points = Points(series, chosen.Slots, rule.Window, end, read.From, days, query.Counts, settings, ready);

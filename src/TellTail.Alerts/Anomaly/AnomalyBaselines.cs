@@ -9,6 +9,7 @@ using TellTail.Core;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Core.Storage;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Computed;
@@ -36,6 +37,7 @@ public sealed partial class AnomalyBaselines(
     MetadataRestoreGate restores,
     IOptions<AlertOptions> options,
     IOptions<QueryLimitOptions> limits,
+    IOptions<StorageOptions> storage,
     FailureText failures,
     ILogger<AnomalyBaselines> logger)
 {
@@ -77,6 +79,18 @@ public sealed partial class AnomalyBaselines(
 
     /// <summary>This server's <see cref="Lookback(AlertOptions, QueryLimitOptions)"/>.</summary>
     public TimeSpan Lookback() => Lookback(options.Value, limits.Value);
+
+    /// <summary>
+    /// How far back baselines learn for a rule read through a <paramref name="restricted"/> scope: the
+    /// <see cref="Lookback(AlertOptions, QueryLimitOptions)"/>, but no further back than such reads see
+    /// (<see cref="StorageOptions.RestrictedHistory"/>: they leave archived segments out, #430). So a rule's least history
+    /// counts for at most a day less than that (<see cref="MinHistory"/>), and its baselines get ready.
+    /// </summary>
+    public static TimeSpan Lookback(AlertOptions options, QueryLimitOptions limits, StorageOptions storage, bool restricted) =>
+        Lookback(options, limits) is var lookback && restricted && storage.RestrictedHistory() is { } local && local < lookback ? local : lookback;
+
+    /// <summary>This server's <see cref="Lookback(AlertOptions, QueryLimitOptions, StorageOptions, bool)"/>.</summary>
+    public TimeSpan Lookback(bool restricted) => Lookback(options.Value, limits.Value, storage.Value, restricted);
 
     /// <summary>
     /// Whether anomaly rules can learn anything with this lookback: at least 2 days (<see cref="AnomalyOptions.MinLookback"/>;
@@ -139,7 +153,7 @@ public sealed partial class AnomalyBaselines(
         AnomalyQuery query, AccessScope scope, TimeSpan window, DateTimeOffset now, int groupCap, int groupsHint, CancellationToken cancellationToken, bool preview = false)
     {
         var limit = limits.Value;
-        var lookback = Lookback(options.Value, limit);
+        var lookback = Lookback(options.Value, limit, storage.Value, scope.IsRestricted);
         var read = await ReadAsync(query, scope, window, now - lookback, now, now, groupsHint, cancellationToken, preview);
 
         // An ungrouped count is 0 (not unknown) from when the store has events: its history starts then, not at its first.
