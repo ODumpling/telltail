@@ -127,6 +127,46 @@ public sealed class ArchiveAccessStoreTests : IDisposable
             TqlParser.ParseMetric("metric count(requests)"), From, Now, Now, 100, Ct));
     }
 
+    /// <summary>
+    /// A trace search reads spans outside its range only for traces matching in it; archived span segments there, which
+    /// a restricted read never reads, don't change how it runs (no candidate list read up front for their sidecars), and
+    /// are never downloaded (council r1).
+    /// </summary>
+    [Fact]
+    public async Task A_restricted_trace_search_ignores_archived_span_segments_outside_its_range()
+    {
+        await ArchiveAsync();
+        using var store = Open(maxQueryBytes: 1);
+        var reads = Scoped(store, ApiOnly);
+
+        Assert.Equal([RecentTrace], (await reads.Traces.ListTracesAsync(new TraceSearch { From = Now.AddDays(-1) }, Ct)).Select(t => t.TraceId));
+        Assert.Equal([RecentTrace], (await reads.Traces.ListTracesAsync(new TraceSearch { From = Now.AddDays(-1), Filter = TqlParser.Parse("@Service = 'api'") }, Ct)).Select(t => t.TraceId));
+        Assert.Equal(0, _archive.Downloads);
+    }
+
+    /// <summary>
+    /// A damaged archived object (not the size the catalog records) fails the read with its key, but neither size: a
+    /// restricted caller with RestrictedReads (or anyone reading a rollup's build error) mustn't learn a segment's size
+    /// from it (council r1).
+    /// </summary>
+    [Fact]
+    public async Task A_damaged_archived_object_is_reported_without_its_size()
+    {
+        await ArchiveAsync();
+        var key = Assert.Single(_archive.Objects.Keys, k => k.StartsWith(Prefix + DuckDbEventStore.SegmentsFolder + "/", StringComparison.Ordinal));
+        var size = _archive.Objects[key].Length;
+        _archive.Objects[key] = [.. _archive.Objects[key].Take(size - 1)];
+        using var store = Open(restrictedReads: true);
+        var reads = Scoped(store, ApiOnly);
+
+        var error = await Assert.ThrowsAsync<SegmentArchiveException>(() => reads.Events.SearchAsync(new EventSearch { From = From, Limit = 100 }, Ct));
+
+        Assert.Contains(key, error.Message, StringComparison.Ordinal);
+        Assert.Contains("isn't the size the catalog records", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(size.ToString(System.Globalization.CultureInfo.InvariantCulture), error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain((size - 1).ToString(System.Globalization.CultureInfo.InvariantCulture), error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task The_mark_holds_only_within_its_scope()
     {

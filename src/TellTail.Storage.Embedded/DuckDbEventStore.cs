@@ -358,12 +358,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
                 break;
             }
 
-            // Archived ones downloaded as their batch reaches them (or left out, for a query that reads none of them).
+            // Archived ones downloaded as their batch reaches them.
             take = await FetchAsync(take, cancellationToken);
-            if (take.Count == 0)
-            {
-                continue;
-            }
             var source = new QuerySource(read, take);
             var (relation, parameters) = source.Relation(this, hot: false, take);
             var batchTql = source.IsEmpty ? tql : SqlTranslator.Translate(search.Filter!, DuckDbDialect.Instance, columns: source.Column, now: now);

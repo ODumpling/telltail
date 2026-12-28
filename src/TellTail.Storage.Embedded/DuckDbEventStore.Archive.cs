@@ -73,6 +73,9 @@ public sealed partial class DuckDbEventStore
         );
         """;
 
+    // What a query that reads no archived segment held archived when it listed its segments (QueryLease.SkipsArchived).
+    private static readonly IReadOnlySet<string> NoneArchived = new HashSet<string>(StringComparer.Ordinal);
+
     // Archived segments downloaded at once for one query.
     private const int FetchParallelism = 4;
 
@@ -595,17 +598,11 @@ public sealed partial class DuckDbEventStore
     /// <summary>
     /// <paramref name="segments"/> with each path made the full path of a file to read (archived ones downloaded; with
     /// <paramref name="archived"/>, only those it holds: the others were local when listed, and their files stay while
-    /// the query that listed them runs). Archived ones are left out of a query that reads none
-    /// (<see cref="QueryLease.SkipsArchived"/>).
+    /// the query that listed them runs).
     /// </summary>
     private async Task<List<SegmentFile>> FetchAsync(
         IReadOnlyList<SegmentFile> segments, CancellationToken cancellationToken, IReadOnlySet<string>? archived = null)
     {
-        if (_query.Value is { SkipsArchived: true })
-        {
-            segments = [.. segments.Where(s => !_archived.ContainsKey(s.Path))];
-        }
-
         var paths = await ReadPathsAsync([.. segments.Select(s => s.Path)], cancellationToken, archived);
         return [.. segments.Select((s, i) => s with { Path = paths[i] })];
     }
@@ -620,6 +617,13 @@ public sealed partial class DuckDbEventStore
     private async Task<string[]> ReadPathsAsync(
         IReadOnlyList<string> relativePaths, CancellationToken cancellationToken, IReadOnlySet<string>? archivedWhenListed = null)
     {
+        // A query that reads no archived segment listed only local ones (ListSegmentsToSearchAsync): their files stay while
+        // it runs, archived since or not, so none is downloaded.
+        if (_query.Value is { SkipsArchived: true })
+        {
+            archivedWhenListed = NoneArchived;
+        }
+
         var paths = relativePaths.Select(FullPath).ToArray();
         var archived = relativePaths
             .Select((path, i) => (Path: path, Index: i, Archived: _archived.GetValueOrDefault(path)))
