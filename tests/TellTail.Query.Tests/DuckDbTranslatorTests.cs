@@ -158,6 +158,18 @@ public sealed class DuckDbTranslatorTests
         Assert.Equal(Enumerable.Range(0, values.Length).Select(i => $"tql{i}"), result.Parameters.Select(p => p.Name));
     }
 
+    // Absent keys (an access scope's hidden attributes, #431): one test of the object's keys, each key bound whole.
+    [Fact]
+    public void Absent_attribute_keys_test_the_set_of_keys_once()
+    {
+        var result = SqlTranslator.Translate(new AttributesAbsent(["email", "user.email", "it's"], default), DuckDbDialect.Instance, target: TqlTarget.Metrics);
+
+        Assert.Equal("NOT coalesce(list_has_any(json_keys(attributes), [$tql0, $tql1, $tql2]), false)", result.Sql);
+        Assert.Equal(["email", "user.email", "it's"], result.Parameters.Select(p => p.Value));
+        Assert.Equal("true", DuckDbDialect.Instance.JsonHasNoKey("attributes", []));
+        Assert.Throws<ArgumentException>(() => new AttributesAbsent([], default));
+    }
+
     [Fact]
     public void Parameter_prefix_is_configurable()
     {
