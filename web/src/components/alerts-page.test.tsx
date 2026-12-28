@@ -836,6 +836,7 @@ describe('Alerts', () => {
       readyAt: null,
       learnedFrom: '2026-11-12T00:00:00Z',
       shortened: false,
+      needs: null,
       ...overrides,
     },
   })
@@ -994,6 +995,37 @@ describe('Alerts', () => {
     expect(await screen.findByText(/^Learning: only the last 6 days of history fit in what one refresh reads/)).toBeInTheDocument()
     const section = await screen.findByRole('region', { name: 'Value and baseline' })
     expect(within(section).getByText(/learned from the last 6 days only\./)).toBeInTheDocument()
+  })
+
+  it('says when a rule needs less history than it sets, as no more can be read', async () => {
+    const actor = userEvent.setup()
+    const limited = rule({ window: '1h', anomaly: { ...anomaly({ needs: '6d' }), minHistory: '14d' } })
+    stubApi('Viewer', {
+      'GET /api/alerts': () => Response.json([limited]),
+      'GET /api/alerts/1/history': () => Response.json(history),
+      'GET /api/alerts/1/anomaly?days=3': () => Response.json(chart()),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'Error spike' }))
+    expect(
+      await screen.findByText(/^Learned .+: ready\. Needs 6d of history to fire \(of the 14d set: no more can be read\)\.$/),
+    ).toBeInTheDocument()
+  })
+
+  it('says why a baseline couldn’t be learned, and not what it would need', async () => {
+    const actor = userEvent.setup()
+    const error = 'Anomaly rules learn from at least 2 days of history, but rules read under access policies read only 1d. An Admin can turn on Storage:Archive:RestrictedReads.'
+    stubApi('Viewer', {
+      'GET /api/alerts': () => Response.json([rule({ window: '1h', anomaly: anomaly({ status: 'error', error, series: 0, ready: 0 }) })]),
+      'GET /api/alerts/1/history': () => Response.json(history),
+      'GET /api/alerts/1/anomaly?days=3': () => Response.json(chart({ status: 'error', message: error })),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'Error spike' }))
+    expect(await screen.findByText(`Couldn’t learn it: ${error}`)).toBeInTheDocument()
+    expect(screen.queryByText(/Needs .* of history to fire/)).not.toBeInTheDocument()
   })
 
   it('says why the baseline chart can’t be drawn when the rule’s signals have grown too large', async () => {

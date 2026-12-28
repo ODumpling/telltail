@@ -293,6 +293,9 @@ public static class ErrorEndpoints
         var scope = await access.GetAsync(cancellationToken);
         if (group is null || scope.FiltersRows)
         {
+            // What reads every occurrence on the caller's behalf reads as for them (RestrictedReads): no archived segment, else
+            // uncharged, so a refusal can't tell how much archived data their scope leaves out.
+            using var restricted = RestrictedReads.EnterFor(scope);
             if (await RecentAsync(fingerprint, store, limits.Value, now, cancellationToken) is not { } stats)
             {
                 return TypedResults.NotFound();

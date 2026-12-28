@@ -6,6 +6,7 @@ using TellTail.Core;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Core.Storage;
 using TellTail.Data.Alerts;
 using TellTail.Data.Signals;
 using TellTail.Query;
@@ -75,6 +76,7 @@ public sealed partial class AlertEvaluator(
     AlertDeliveryGate gate,
     IOptions<QueryLimitOptions> limits,
     IOptions<AlertOptions> options,
+    IOptions<StorageOptions> storage,
     FailureText failures,
     ILogger<AlertEvaluator> logger)
 {
@@ -209,7 +211,7 @@ public sealed partial class AlertEvaluator(
             Withheld = withheld,
             Computed = computed,
             Anomaly = rule.Condition == AlertConditionKind.Anomaly
-                ? new AnomalyJudge(rule, baselines, computed, AnomalyBaselines.Lookback(options.Value, limits.Value), now, noData == 0)
+                ? new AnomalyJudge(rule, baselines, computed, AnomalyBaselines.Lookback(options.Value, limits.Value, storage.Value, scope.IsRestricted), now, noData == 0)
                 : null,
         };
         var delivered = groups is null

@@ -541,6 +541,9 @@
           "type": "integer",
           "minimum": 0
         },
+        "restrictedReads": {
+          "type": "boolean"
+        },
         "existingSecret": {
           "type": "string"
         }

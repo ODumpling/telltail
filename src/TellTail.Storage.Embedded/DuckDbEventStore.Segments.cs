@@ -521,13 +521,20 @@ public sealed partial class DuckDbEventStore
     /// <summary>
     /// Segments that may hold matches for <paramref name="search"/> in its order: newest first by <c>max_ts</c>, oldest
     /// first by <c>min_ts</c>. With <paramref name="ranges"/>, only those overlapping one of them too.
+    /// Archived ones not for a query that reads none (<see cref="QueryLease.SkipsArchived"/>): as of the query's snapshot, so
+    /// the local files it lists stay its to read (<see cref="ReadPathsAsync"/>), archived meanwhile or not.
     /// </summary>
-    private static async Task<List<SegmentFile>> ListSegmentsToSearchAsync(
+    private async Task<List<SegmentFile>> ListSegmentsToSearchAsync(
         DuckDBConnection connection, EventSearch search, CancellationToken cancellationToken, string catalog = "segments",
         IReadOnlyList<TimeWindow>? ranges = null)
     {
         await using var command = connection.CreateCommand();
         var where = new List<string>(4);
+        if (_query.Value is { SkipsArchived: true })
+        {
+            where.Add("archive_key IS NULL");
+        }
+
         if (ranges is not null)
         {
             where.Add(RangesCondition(command, ranges, "max_ts", "min_ts"));

@@ -177,6 +177,10 @@ archive:
   # Most bytes of archived segments one query may read (a query needing more is refused with a message to narrow its
   # time range). 0: the same as cacheBytes, but at least 10 GiB (10737418240).
   maxQueryBytes: 0
+  # Whether callers an access policy applies to read archived segments. Off: their queries leave archived data out (a limit
+  # in bytes would tell them how much data they can't read is archived). On: they read it with no limit in bytes (only
+  # Query:Timeout and Query:MaxRange bound them).
+  restrictedReads: false
   # Secret with keys access-key-id and secret-access-key. Empty: the pod's own credentials (e.g. an IAM role for its
   # service account).
   existingSecret: ""

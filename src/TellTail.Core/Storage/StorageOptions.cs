@@ -38,6 +38,16 @@ public sealed class StorageOptions
     /// <summary>Moving old sealed segments to S3-compatible object storage (embedded store); off by default.</summary>
     public ArchiveOptions Archive { get; set; } = new();
 
+    /// <summary>
+    /// How far back reads for a caller an access policy applies to see in the embedded store: <see cref="ArchiveOptions.After"/>
+    /// while archiving is on and such reads leave archived segments out (<see cref="ArchiveOptions.RestrictedReads"/> off, #430);
+    /// null when they see as far back as what stays local (archiving off: what is local grows again) or as anyone.
+    /// </summary>
+    public TimeSpan? RestrictedHistory() =>
+        !Archive.RestrictedReads && Archive.Enabled && !string.IsNullOrWhiteSpace(Archive.Bucket) && Provider.Equals(EmbeddedProvider, StringComparison.OrdinalIgnoreCase)
+            ? Archive.After
+            : null;
+
     /// <summary>Fewest bytes <see cref="MemoryBytes"/> may be: sealing the default million rows needs about this much.</summary>
     public const long MinMemoryBytes = 640L * 1024 * 1024;
 
@@ -112,6 +122,16 @@ public sealed class ArchiveOptions
     /// retention isn't limited by it: it works through archived segments in batches that fit in the cache.
     /// </summary>
     public long? MaxQueryBytes { get; set; }
+
+    /// <summary>
+    /// Whether callers an access policy applies to read archived segments (#430). <see cref="MaxQueryBytes"/> can't limit
+    /// them: what a query lists is all that is archived in its range, before their scope narrows it, so a refusal (or how
+    /// much it says the query needs) would tell them how much archived data they can't read. Off (default): their queries
+    /// leave archived segments out, as if not stored. On: they read them, with no limit in bytes (only
+    /// <c>Query:Timeout</c> and <c>Query:MaxRange</c> bound such a query). Callers no policy applies to are limited by
+    /// <see cref="MaxQueryBytes"/> either way.
+    /// </summary>
+    public bool RestrictedReads { get; set; }
 
     /// <summary>The default of <see cref="StallTimeout"/>.</summary>
     public static readonly TimeSpan DefaultStallTimeout = TimeSpan.FromMinutes(5);

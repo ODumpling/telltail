@@ -2576,6 +2576,11 @@ export type AlertAnomaly = Required<AlertAnomalyInput> & {
     learnedFrom: string | null
     /** A series had more history than one refresh reads: its oldest was left out. */
     shortened: boolean
+    /**
+     * The least history it needs now, where less than `minHistory`: no more can be read (Query:MaxRange, or
+     * Storage:Archive:After for a rule read under access policies). Null where it needs all of `minHistory`.
+     */
+    needs: string | null
   }
 }
 

@@ -68,7 +68,17 @@ public sealed partial class AnomalyBaselineJob(
                 var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
                 var rules = await db.AlertRules.AsNoTracking().Include(r => r.Signals)
                     .Where(r => r.Condition == AlertConditionKind.Anomaly).ToListAsync(cancellationToken);
-                next = Next(rules, bases.For(await db.LoadComputedFieldsAsync(cancellationToken)), now, refresh, done);
+                var basis = bases.For(await db.LoadComputedFieldsAsync(cancellationToken));
+
+                // A restricted rule that couldn't learn for want of local history (#430) is due as soon as that no longer
+                // holds (Storage:Archive:After raised, or RestrictedReads on), not a refresh interval later.
+                var unblocked = scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().RestrictedUnusableError(restricted: true) is null;
+                next = Next(
+                    rules,
+                    rule => unblocked && rule.BaselineError?.StartsWith(AnomalyBaselines.RestrictedUnusable, StringComparison.Ordinal) == true ? "" : basis(rule),
+                    now,
+                    refresh,
+                    done);
             }
 
             if (next is not { } id)

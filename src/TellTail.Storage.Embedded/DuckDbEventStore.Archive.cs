@@ -32,7 +32,11 @@ namespace TellTail.Storage.Embedded;
 //
 // Reads: a query enters (EnterQuery) before it reads the catalog; segments it lists as archived are downloaded into the
 // cache and pinned until it exits, at most MaxQueryBytes of them per query (ArchivedDataLimitException past it, before
-// anything more is downloaded; maintenance passes bound their own downloads instead). `_archived` (path → key) is how a read knows a segment is archived: a path is added
+// anything more is downloaded; maintenance passes bound their own downloads instead). Not a read for a caller an access
+// policy applies to (RestrictedReads, #430): the segments a read lists aren't narrowed by the caller's scope, so a limit in
+// bytes would tell them how much archived data they can't read there. Such a read leaves archived segments out (as if not
+// stored), or with Storage:Archive:RestrictedReads reads them uncharged: either way what it does doesn't depend on the data.
+// `_archived` (path → key) is how a read knows a segment is archived: a path is added
 // before its swap commits (a query listing it as local but finding it archived reads the object, uploaded and checked
 // already) and removed only once no query that may have listed it is still running (the reaper), so a query always finds
 // either its local file or its object.
@@ -69,6 +73,9 @@ public sealed partial class DuckDbEventStore
         );
         """;
 
+    // What a query that reads no archived segment held archived when it listed its segments (QueryLease.SkipsArchived).
+    private static readonly IReadOnlySet<string> NoneArchived = new HashSet<string>(StringComparer.Ordinal);
+
     // Archived segments downloaded at once for one query.
     private const int FetchParallelism = 4;
 
@@ -78,6 +85,7 @@ public sealed partial class DuckDbEventStore
     private ArchiveCache? _archiveCache;
     private string _archivePrefix = "";
     private long? _maxQueryBytes;
+    private bool _restrictedReads;
 
     /// <summary>
     /// Archived segments (all signals) still cataloged, and their bytes. Not those retention or a rewrite has removed from
@@ -112,9 +120,11 @@ public sealed partial class DuckDbEventStore
     /// downloads in <c>&lt;data&gt;/archive-cache</c> (emptied now) up to <paramref name="cacheBytes"/>; needed for
     /// <see cref="ArchiveAsync"/>. One query reads at most <paramref name="maxQueryBytes"/> of archived segments
     /// (<c>null</c>: <see cref="DefaultMaxQueryBytes"/>), else it fails with <see cref="ArchivedDataLimitException"/>.
+    /// A read for a caller an access policy applies to (<see cref="Core.Access.RestrictedReads"/>) is never charged:
+    /// it reads no archived segment, or with <paramref name="restrictedReads"/> reads them without a limit in bytes.
     /// Call once, right after <see cref="Open"/>.
     /// </summary>
-    public void UseArchive(ISegmentArchive archive, string? prefix, long cacheBytes, long? maxQueryBytes = null)
+    public void UseArchive(ISegmentArchive archive, string? prefix, long cacheBytes, long? maxQueryBytes = null, bool restrictedReads = false)
     {
         ArgumentNullException.ThrowIfNull(archive);
         if (_archiveCache is not null)
@@ -124,6 +134,7 @@ public sealed partial class DuckDbEventStore
 
         _archivePrefix = NormalizePrefix(prefix);
         _maxQueryBytes = maxQueryBytes ?? DefaultMaxQueryBytes(cacheBytes);
+        _restrictedReads = restrictedReads;
         _archiveCache = new ArchiveCache(Path.Combine(_dataPath, Embedded.ArchiveCache.FolderName), cacheBytes, archive);
     }
 
@@ -572,9 +583,11 @@ public sealed partial class DuckDbEventStore
     /// <summary>
     /// Registers a query (see <see cref="SegmentFileReaper"/>): segment files it lists stay until it is disposed, and so
     /// do archived segments it downloads (<see cref="ReadPathsAsync"/>), at most <c>MaxQueryBytes</c> of them. Dispose
-    /// it in the method that entered it.
+    /// it in the method that entered it. A query for a caller an access policy applies to
+    /// (<see cref="Core.Access.RestrictedReads.Active"/>) isn't charged (<see cref="QueryLease.SkipsArchived"/>).
     /// </summary>
-    private QueryLease EnterQuery() => new(this, _maxQueryBytes);
+    private QueryLease EnterQuery() =>
+        Core.Access.RestrictedReads.Active ? new(this, limit: null, restricted: true) : new(this, _maxQueryBytes);
 
     /// <summary>
     /// <see cref="EnterQuery"/> for a maintenance pass (retention), which bounds its own downloads (batches that fit in
@@ -604,6 +617,13 @@ public sealed partial class DuckDbEventStore
     private async Task<string[]> ReadPathsAsync(
         IReadOnlyList<string> relativePaths, CancellationToken cancellationToken, IReadOnlySet<string>? archivedWhenListed = null)
     {
+        // A query that reads no archived segment listed only local ones (ListSegmentsToSearchAsync): their files stay while
+        // it runs, archived since or not, so none is downloaded.
+        if (_query.Value is { SkipsArchived: true })
+        {
+            archivedWhenListed = NoneArchived;
+        }
+
         var paths = relativePaths.Select(FullPath).ToArray();
         var archived = relativePaths
             .Select((path, i) => (Path: path, Index: i, Archived: _archived.GetValueOrDefault(path)))
@@ -649,18 +669,28 @@ public sealed partial class DuckDbEventStore
         private readonly QueryLease? _previous;
         private readonly List<ArchiveCache.Pin> _pins = [];
         private readonly long? _limit;
+        private readonly bool _restricted;
         private readonly HashSet<string> _charged = new(StringComparer.Ordinal);
         private long _bytes;
         private bool _disposed;
 
-        public QueryLease(DuckDbEventStore store, long? limit)
+        public QueryLease(DuckDbEventStore store, long? limit, bool restricted = false)
         {
             _store = store;
             _limit = limit;
+            _restricted = restricted;
             _reader = store._reaper.Enter();
             _previous = store._query.Value;
             store._query.Value = this;
         }
+
+        /// <summary>
+        /// Whether the query reads no archived segment: one for a caller an access policy applies to, unless
+        /// <c>Storage:Archive:RestrictedReads</c> lets them (then uncharged). Their read isn't narrowed to their scope
+        /// before segments are listed, so neither a limit in bytes nor which segments that leaves out may depend on
+        /// what is archived: they are left out whatever they hold.
+        /// </summary>
+        public bool SkipsArchived => _restricted && !_store._restrictedReads;
 
         /// <summary>Counts <paramref name="segments"/> (each once per query) toward the archived bytes it reads.</summary>
         /// <exception cref="ArchivedDataLimitException">That would be past the query's limit (nothing is counted).</exception>
