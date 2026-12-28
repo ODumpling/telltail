@@ -89,7 +89,7 @@ public sealed class CaseMappingTests
             }
         }
 
-        Assert.Equal(CaseMapping.Embedded.Key, CaseMapping.FromCodePoints("embedded", lower, upper, StoreWords()).Key);
+        Assert.Equal(CaseMapping.Embedded.Key, CaseMapping.FromCodePoints("embedded", lower, upper, CaseMapping.WordsKey(StoreWords())).Key);
     }
 
     [Fact]

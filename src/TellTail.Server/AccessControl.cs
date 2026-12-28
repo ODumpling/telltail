@@ -108,7 +108,7 @@ public static class AccessControl
         builder.Services.AddSingleton(sp =>
         {
             var events = sp.GetRequiredService<StoreReads>().Events;
-            return new CaseMappingSource(events.CaseMappingAsync);
+            return new CaseMappingSource(events.CaseMappingAsync, events.CaseMappingNowAsync);
         });
         builder.Services.AddScoped<AlertAccess>();
         builder.Services.AddScoped<ReportAccess>();

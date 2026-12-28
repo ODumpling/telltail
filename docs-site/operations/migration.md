@@ -107,6 +107,8 @@ The embedded store locks its data folder (`store.lock`), so `--cutover` refuses 
 
 The embedded data (`hot.duckdb` and `segments/` in the data folder) stays untouched. Delete it once you no longer need it. Retention on ClickHouse uses table TTLs and drops whole daily partitions; see [Retention](/operations/retention).
 
+Alert rules whose users have [access policies](/operations/access-policies#alert-rules) that change case (`ci_contains`, `search`, `lower()`, `upper()`) start afresh on ClickHouse: their state, groups, history and anomaly baselines, as after a policy change. Other rules keep theirs.
+
 ## Tenants
 
 With [tenants](/operations/tenants) on, each tenant keeps its data where the server did when it was created, and doesn't start once `Storage:Provider` or `Metadata:Provider` says otherwise. The same commands move tenants, from the embedded store to ClickHouse and from SQLite to PostgreSQL (not the other way round), into a database of each tenant's own there, named after it (`telltail_<name>_<id>`) and marked as its own. Run them with the server's **new** settings, as the server runs after the move: they find each tenant's database from those, so `--connection` isn't taken.

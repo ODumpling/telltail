@@ -1,13 +1,15 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using TellTail.Core.Events;
 using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// How <see cref="ClickHouseEventStore.CaseMappingAsync"/> fails against a server that never finishes its answer: on its
-/// own deadline, and without asking again until the retry delay has passed. A local listener stands in for ClickHouse.
+/// own deadline, and without asking again until the retry delay has passed (a local listener stands in for ClickHouse);
+/// and how it reads it again (#432).
 /// </summary>
 public sealed class ClickHouseCaseMappingTests
 {
@@ -50,6 +52,94 @@ public sealed class ClickHouseCaseMappingTests
 
         Assert.Contains("it took longer than 2 s", other.Message, StringComparison.Ordinal);
         Assert.Equal(1, server.MappingReads);
+    }
+
+    [Fact]
+    public async Task A_mapping_read_again_replaces_the_one_in_use_only_when_it_changed()
+    {
+        var reads = new MappingReads(CaseMappingTests.Garay());
+        using var store = reads.Store();
+        var garay = await store.CaseMappingAsync(Ct);
+        Assert.Equal(1, reads.Count);
+
+        // Read again in the background: the same mapping (another instance, listed in another order), a failed read and
+        // then another mapping, which only then replaces the one in use.
+        async Task<CaseMapping> RefreshAsync()
+        {
+            store.CaseMappingRefreshAfter = TimeSpan.Zero;
+            Assert.Same(garay, await store.CaseMappingAsync(Ct));
+            await (store.CaseMappingRefresh ?? Task.CompletedTask);
+            store.CaseMappingRefreshAfter = TimeSpan.FromHours(1);
+            return await store.CaseMappingAsync(Ct);
+        }
+
+        reads.Next = CaseMappingTests.Garay(reversed: true);
+        Assert.Same(garay, await RefreshAsync());
+        reads.Fails = true;
+        Assert.Same(garay, await RefreshAsync());
+        (reads.Fails, reads.Next) = (false, CaseMapping.FromCodePoints("clickhouse", [], []));
+        Assert.Same(reads.Next, await RefreshAsync());
+        Assert.Equal(4, reads.Count);
+    }
+
+    [Fact]
+    public async Task The_mapping_now_is_read_again_unless_just_read_and_fails_when_that_read_fails()
+    {
+        var reads = new MappingReads(CaseMappingTests.Garay());
+        using var store = reads.Store();
+        store.CaseMappingRetryAfter = TimeSpan.FromHours(1);
+
+        // Not read yet: read. Just read: as it is.
+        var garay = await store.CaseMappingNowAsync(Ct);
+        Assert.Same(garay, await store.CaseMappingNowAsync(Ct));
+        Assert.Equal(1, reads.Count);
+
+        // Read a while ago: read again, and another mapping replaces it.
+        store.CaseMappingRetryAfter = TimeSpan.Zero;
+        reads.Next = CaseMapping.FromCodePoints("clickhouse", [], []);
+        Assert.Same(reads.Next, await store.CaseMappingNowAsync(Ct));
+        Assert.Same(reads.Next, await store.CaseMappingAsync(Ct));
+        Assert.Equal(2, reads.Count);
+
+        // A read again that fails fails it (the mapping in use stays for the rest), and does again, without another read,
+        // until the retry delay has passed.
+        store.CaseMappingRetryAfter = TimeSpan.FromSeconds(1);
+        await Task.Delay(TimeSpan.FromSeconds(1.2), Ct);
+        reads.Fails = true;
+        var failed = await Assert.ThrowsAsync<InvalidOperationException>(() => store.CaseMappingNowAsync(Ct));
+        Assert.Contains("nope", failed.Message, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.CaseMappingNowAsync(Ct));
+        Assert.Same(reads.Next, await store.CaseMappingAsync(Ct));
+        Assert.Equal(3, reads.Count);
+
+        await Task.Delay(TimeSpan.FromSeconds(1.2), Ct);
+        reads.Fails = false;
+        Assert.Same(reads.Next, await store.CaseMappingNowAsync(Ct));
+        Assert.Equal(4, reads.Count);
+    }
+
+    // Reads of the mapping, as a store stands in for its server's.
+    private sealed class MappingReads(CaseMapping next)
+    {
+        private int _count;
+
+        public volatile CaseMapping Next = next;
+
+        public volatile bool Fails;
+
+        public int Count => Volatile.Read(ref _count);
+
+        // A store that reads its mapping here (it never reaches its server).
+        public ClickHouseEventStore Store()
+        {
+            var store = ClickHouseEventStore.Connect("Host=127.0.0.1;Port=1;Protocol=http");
+            store.ReadCaseMapping = () =>
+            {
+                Interlocked.Increment(ref _count);
+                return Fails ? Task.FromException<CaseMapping>(new InvalidOperationException("nope")) : Task.FromResult(Next);
+            };
+            return store;
+        }
     }
 
     /// <summary>Accepts connections and reads the requests, but never finishes an answer (or never starts one).</summary>

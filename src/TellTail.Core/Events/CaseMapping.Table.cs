@@ -398,5 +398,5 @@ public sealed partial class CaseMapping
     ];
 
     // The code points (U+0080 and up) search reads as part of a word (not SearchQuery.Separators), hashed: WordsKey.
-    private const string EmbeddedWords = "228966c0b4d3c4c28516730ae8b0e784";
+    private const string EmbeddedWords = "3368b974f7cb2e157dbf9d6453cd220e";
 }

@@ -441,18 +441,25 @@ public sealed class AlertRuleService(
         return null;
     }
 
-    // The key a new rule's state is read through (AlertScopes.KeyOfAsync). A store that can't say how it changes case yet
-    // doesn't stop the save: it has no state, and its first evaluation reads the key (as a scope change, from no state).
-    private async Task<string?> NewScopeKeyAsync(AccessScope scope, CancellationToken cancellationToken)
+    // The key a new rule's state is read through (AlertScopes.KeyOfAsync), without waiting for the store (a save runs in a
+    // metadata transaction, which may hold the database's write lock): when it hasn't said yet how it changes case (or
+    // can't), what the policies say. The rule has no state, so its first evaluation just enters the key on the store.
+    private string? NewScopeKey(AccessScope scope)
     {
-        try
+        if (!scope.IsRestricted || !scope.ChangesCase)
         {
-            return await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => AlertScopes.KeyOfAsync(caseMapping, scope, ct), cancellationToken);
+            return scope.IsRestricted ? scope.KeyOn(null) : null;
         }
-        catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
+
+        var read = caseMapping.GetAsync(CancellationToken.None);
+        if (read.IsCompletedSuccessfully)
         {
-            return scope.Key;
+            return scope.KeyOn(read.Result);
         }
+
+        // Read on: the store's mapping, for the evaluation; a failure is the evaluation's to report.
+        _ = read.ContinueWith(static t => t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        return scope.Key;
     }
 
     /// <summary>Copies valid input onto <paramref name="rule"/>; returns the errors instead if any field is invalid.</summary>
@@ -621,7 +628,7 @@ public sealed class AlertRuleService(
         rule.RunAsUserId = runAs?.UserId;
         if (rule.Id == 0)
         {
-            rule.RunScopeKey = runAs is null ? null : await NewScopeKeyAsync(runAs.Scope, cancellationToken);
+            rule.RunScopeKey = runAs is null ? null : NewScopeKey(runAs.Scope);
         }
 
         foreach (var link in rule.ChannelStates)

@@ -146,7 +146,7 @@ public sealed partial class AlertEvaluator(
         {
             // As the rule's user (AlertReads), on this store (AlertScopes.KeyOfAsync).
             var scope = await reads.ScopeAsync(rule, cancellationToken);
-            key = (true, await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => reads.KeyAsync(scope, ct), cancellationToken));
+            key = (true, await ScopeKeyAsync(scope, rule.RunScopeKey, cancellationToken));
             withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
             var (events, metrics) = (reads.Store.EventsFor(scope), reads.Store.MetricsFor(scope));
             if (AlertQuery.IsMetric(rule.Query))
@@ -266,7 +266,7 @@ public sealed partial class AlertEvaluator(
         try
         {
             var scope = await reads.ScopeAsync(rule, cancellationToken);
-            key = (true, await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => reads.KeyAsync(scope, ct), cancellationToken));
+            key = (true, await ScopeKeyAsync(scope, rule.RunScopeKey, cancellationToken));
             withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
             found = await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => errorGroups.FindAsync(rule, scope, now, ct), cancellationToken);
         }
@@ -337,6 +337,23 @@ public sealed partial class AlertEvaluator(
         return entries;
     }
 
+    // The key of what a rule whose state is kept under kept reads through scope on this store (AlertReads.KeyAsync), in
+    // the alert timeout. A store that doesn't say how it changes case in time fails as one that can't say: it isn't the
+    // rule's query that ran long.
+    private async Task<string?> ScopeKeyAsync(AccessScope scope, string? kept, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => reads.KeyAsync(scope, kept, ct), cancellationToken);
+        }
+        catch (TimeoutException ex)
+        {
+            throw new InvalidOperationException(
+                $"The store didn't say within {limits.Value.AlertTimeout.TotalSeconds:0.#} s how it changes case, which the access policies of the user the rule runs as depend on.",
+                ex);
+        }
+    }
+
     // Records why an evaluation failed (once until it succeeds again), as read through the scope of key (when known: not
     // when the failure came before it was); the rule's state stays the one its last scope read.
     private void AddError(AlertRule rule, (bool Known, string? Value) key, DateTimeOffset now, Exception exception, List<AlertHistoryEntry> entries)
@@ -367,9 +384,9 @@ public sealed partial class AlertEvaluator(
             withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
             try
             {
-                scopeKey = await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => reads.KeyAsync(scope, ct), cancellationToken);
+                scopeKey = await ScopeKeyAsync(scope, rule.RunScopeKey, cancellationToken);
             }
-            catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
+            catch (InvalidOperationException)
             {
                 // The store couldn't say (soon enough) how it changes case: the entry goes with the rule's state, as it holds nothing read.
             }

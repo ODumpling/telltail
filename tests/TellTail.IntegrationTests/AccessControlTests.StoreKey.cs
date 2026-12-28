@@ -23,6 +23,17 @@ public sealed partial class AccessControlTests
     // Whether the store fails to say how it changes case (as ClickHouse does when it can't answer).
     private volatile bool _storeCaseFails;
 
+    // How the store says it changes case now (CaseMappingNowAsync), when it says otherwise than _storeCase (as a server
+    // upgraded since a node read it does); and how often it was asked.
+    private volatile CaseMapping? _storeCaseNow;
+    private int _storeCaseNowReads;
+
+    private CaseMapping StoreCaseNow()
+    {
+        Interlocked.Increment(ref _storeCaseNowReads);
+        return _storeCaseNow ?? _storeCase;
+    }
+
     [Fact]
     public async Task Another_store_starts_afresh_what_rules_read_through_policies_that_change_case_as_other_policies_do()
     {
@@ -169,6 +180,53 @@ public sealed partial class AccessControlTests
     }
 
     [Fact]
+    public async Task A_node_that_kept_how_the_store_changed_case_before_an_upgrade_doesnt_start_rules_afresh()
+    {
+        _storeCase = CaseMappingTests.Garay();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        await PolicyAsync(new { name = "API", filter = "@Service ci_contains 'API'", roles = Array.Empty<string>(), userIds = new[] { edId } });
+        var ed = await SignInAsync("ed");
+        int[] ids = [await CreateAlertAsync(ed, new Rule("Events", "Tenant = 'a' or Tenant = 'b'")), await CreateAlertAsync(ed, new Rule("Grouped", "select count(*) group by Tenant"))];
+        async Task EvaluateAsync(DateTimeOffset at)
+        {
+            foreach (var id in ids)
+            {
+                await Runner.EvaluateAsync(id, at, Ct);
+            }
+        }
+
+        async Task AssertKeptAsync(HttpClient client)
+        {
+            foreach (var id in ids)
+            {
+                var state = await AlertStateAsync(client, id);
+                Assert.Equal(("firing", T0.AddSeconds(30)), (state.GetProperty("status").GetString(), state.GetProperty("firingSince").GetDateTimeOffset()));
+            }
+
+            Assert.Equal(2, (await GroupsAsync(client, ids[1])).Count);
+        }
+
+        await EvaluateAsync(T0.AddSeconds(30));
+        var keys = await Task.WhenAll(ids.Select(RunScopeKeyAsync));
+
+        // The rules run on a node that still has the mapping from before the store was upgraded, while the store says now
+        // what they read through: their keys are read again from that, and nothing starts afresh...
+        (_storeCase, _storeCaseNow) = (CaseMapping.Embedded, CaseMappingTests.Garay(reversed: true));
+        await EvaluateAsync(T0.AddSeconds(40));
+        Assert.Equal(keys, await Task.WhenAll(ids.Select(RunScopeKeyAsync)));
+        await AssertKeptAsync(_admin);
+
+        // ...nor once the node reads it too; keys the same as kept aren't read again.
+        (_storeCase, _storeCaseNow) = (CaseMappingTests.Garay(reversed: true), null);
+        var reads = Volatile.Read(ref _storeCaseNowReads);
+        await EvaluateAsync(T0.AddSeconds(50));
+        Assert.Equal(keys, await Task.WhenAll(ids.Select(RunScopeKeyAsync)));
+        Assert.Equal(reads, Volatile.Read(ref _storeCaseNowReads));
+        await AssertKeptAsync(ed);
+    }
+
+    [Fact]
     public async Task A_store_that_cant_say_how_it_changes_case_fails_evaluations_but_not_views_saves_or_tests()
     {
         _storeCase = CaseMappingTests.Garay();
@@ -203,6 +261,21 @@ public sealed partial class AccessControlTests
         (await ed.PostAsync($"/api/alerts/{id}/test", null, Ct)).EnsureSuccessStatusCode();
         var second = await CreateAlertAsync(ed, new Rule("Second", "Tenant = 'a'"));
         Assert.Equal(AccessScope.Of([new AccessRule(policy, "API", Filter, [])]).Key, await RunScopeKeyAsync(second));
+
+        // An anomaly rule's chart is shown too, to ed and an Admin (who reads it as the rule's user does).
+        var anomaly = await CreateAlertAsync(ed, new
+        {
+            title = "Anomaly",
+            query = "select count(*)",
+            window = "1h",
+            interval = "1m",
+            suppressFor = "0s",
+            anomaly = new { sensitivity = 3, direction = "both", minHistory = "1d" },
+        });
+        foreach (var client in new[] { ed, _admin })
+        {
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync($"/api/alerts/{anomaly}/anomaly", Ct)).StatusCode);
+        }
 
         // The store says again: both read through the same key, and ed sees what was read through it (the test too).
         _storeCaseFails = false;
@@ -265,7 +338,7 @@ public sealed partial class AccessControlTests
 
     // The embedded store, saying it changes case as caseMapping does. Every reader of the class reads through it, so it
     // forwards every member of IEventQuery (a new one must be forwarded too).
-    private sealed class StoreCase(DuckDbEventStore store, Func<CaseMapping> caseMapping) : IEventQuery
+    private sealed class StoreCase(DuckDbEventStore store, Func<bool, CaseMapping> caseMapping) : IEventQuery
     {
         public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
             store.SearchAsync(search, cancellationToken);
@@ -276,11 +349,15 @@ public sealed partial class AccessControlTests
         public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
             store.ListPropertiesAsync(sampleSize, cancellationToken);
 
-        public Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default)
+        public Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default) => Read(now: false);
+
+        public Task<CaseMapping> CaseMappingNowAsync(CancellationToken cancellationToken = default) => Read(now: true);
+
+        private Task<CaseMapping> Read(bool now)
         {
             try
             {
-                return Task.FromResult(caseMapping());
+                return Task.FromResult(caseMapping(now));
             }
             catch (InvalidOperationException ex)
             {

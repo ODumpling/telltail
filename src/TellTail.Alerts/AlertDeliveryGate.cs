@@ -60,7 +60,7 @@ public sealed class AlertDeliveryGate(IServiceScopeFactory scopes)
             string? now;
             try
             {
-                now = await reads.KeyAsync(scope, cancellationToken);
+                now = await reads.KeyAsync(scope, key, cancellationToken);
             }
             catch (InvalidOperationException)
             {

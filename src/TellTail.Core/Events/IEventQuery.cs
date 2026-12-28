@@ -26,6 +26,14 @@ public interface IEventQuery
     Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default) => Task.FromResult(CaseMapping.Embedded);
 
     /// <summary>
+    /// <see cref="CaseMappingAsync"/> as the store says it now: a store that reads its mapping once and keeps it reads it
+    /// again first (unless it just did), so what is about to start afresh because the store changed case otherwise
+    /// (<see cref="Access.AccessScope.KeyOn"/>) isn't decided on a mapping it no longer has. Fails as
+    /// <see cref="CaseMappingAsync"/> does, and when reading it again fails.
+    /// </summary>
+    Task<CaseMapping> CaseMappingNowAsync(CancellationToken cancellationToken = default) => CaseMappingAsync(cancellationToken);
+
+    /// <summary>
     /// Events and their estimated stored bytes (<see cref="Query.Sql.SqlTranslator.EventBytes"/>) over a time range,
     /// grouped by <see cref="EventUsageQuery.By"/>, in one scan. A store that can't break usage down throws
     /// <see cref="NotSupportedException"/>.

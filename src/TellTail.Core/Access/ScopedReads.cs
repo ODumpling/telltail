@@ -48,9 +48,12 @@ public sealed record StoreReads(
 /// <summary>
 /// How the event store changes case (<see cref="IEventQuery.CaseMappingAsync"/>, as live tail reads it), for what needs
 /// only that and none of the store's reads: the key of what is kept of what was read through a scope
-/// (<see cref="ScopeKeyAsync"/>).
+/// (<see cref="ScopeKeyAsync(AccessScope, CancellationToken)"/>).
 /// </summary>
-public sealed class CaseMappingSource(Func<CancellationToken, Task<CaseMapping>> read)
+/// <param name="read">How the store changes case (<see cref="IEventQuery.CaseMappingAsync"/>).</param>
+/// <param name="now">How the store changes case now (<see cref="IEventQuery.CaseMappingNowAsync"/>; <paramref name="read"/>
+/// when not given).</param>
+public sealed class CaseMappingSource(Func<CancellationToken, Task<CaseMapping>> read, Func<CancellationToken, Task<CaseMapping>>? now = null)
 {
     /// <summary>The store's case mapping; fails as <see cref="IEventQuery.CaseMappingAsync"/> does.</summary>
     public Task<CaseMapping> GetAsync(CancellationToken cancellationToken) => read(cancellationToken);
@@ -64,6 +67,18 @@ public sealed class CaseMappingSource(Func<CancellationToken, Task<CaseMapping>>
     {
         ArgumentNullException.ThrowIfNull(scope);
         return scope.KeyOn(scope.IsRestricted && scope.ChangesCase ? await read(cancellationToken) : null);
+    }
+
+    /// <summary>
+    /// <see cref="ScopeKeyAsync(AccessScope, CancellationToken)"/>, where state is kept under <paramref name="kept"/>: a key
+    /// other than it, of a scope whose filters change case, is read again from how the store changes case now
+    /// (<see cref="IEventQuery.CaseMappingNowAsync"/>), so a node that kept a mapping from before the store changed it
+    /// (an upgrade it hasn't read yet) doesn't start that state afresh, nor again when it reads the new one.
+    /// </summary>
+    public async Task<string> ScopeKeyAsync(AccessScope scope, string? kept, CancellationToken cancellationToken)
+    {
+        var key = await ScopeKeyAsync(scope, cancellationToken);
+        return key == kept || !scope.IsRestricted || !scope.ChangesCase ? key : scope.KeyOn(await (now ?? read)(cancellationToken));
     }
 }
 
@@ -120,6 +135,8 @@ public sealed class ScopedEventQuery(IEventQuery inner, IAccessScopeSource sourc
     }
 
     public Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default) => inner.CaseMappingAsync(cancellationToken);
+
+    public Task<CaseMapping> CaseMappingNowAsync(CancellationToken cancellationToken = default) => inner.CaseMappingNowAsync(cancellationToken);
 
     public async Task<EventUsage> UsageAsync(EventUsageQuery query, CancellationToken cancellationToken = default)
     {

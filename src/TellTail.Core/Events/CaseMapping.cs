@@ -39,22 +39,24 @@ public sealed partial class CaseMapping
     /// A mapping from the lower- and upper-case forms of each code point (U+0080 and up) a store changes; ASCII letters
     /// always change to <c>a</c>-<c>z</c> and <c>A</c>-<c>Z</c>, and every other code point is left alone.
     /// <paramref name="store"/>: the kind of store it is (<c>clickhouse</c>), which <see cref="Key"/> starts with;
-    /// <paramref name="words"/>: the code points (U+0080 and up) its <c>search</c> reads as part of a word, for the key
-    /// (null when not known).
+    /// <paramref name="words"/>: <see cref="WordsKey"/> of the code points its <c>search</c> reads as part of a word, for the key
+    /// (empty when not known).
     /// </summary>
     public static CaseMapping FromCodePoints(
-        string store, IEnumerable<KeyValuePair<int, string>> lower, IEnumerable<KeyValuePair<int, string>> upper, IEnumerable<int>? words = null)
+        string store, IEnumerable<KeyValuePair<int, string>> lower, IEnumerable<KeyValuePair<int, string>> upper, string words = "")
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(store);
         ArgumentNullException.ThrowIfNull(lower);
         ArgumentNullException.ThrowIfNull(upper);
+        ArgumentNullException.ThrowIfNull(words);
         var (lowered, uppered) = (lower.Where(p => p.Key >= 0x80).ToFrozenDictionary(), upper.Where(p => p.Key >= 0x80).ToFrozenDictionary());
-        return new(KeyOf(store, lowered, uppered, words is null ? "" : WordsKey(words)), lowered, uppered);
+        return new(KeyOf(store, lowered, uppered, words), lowered, uppered);
     }
 
     /// <summary>
     /// The code points (U+0080 and up) a store's <c>search</c> reads as part of a word (those its regular expressions
-    /// don't take for <see cref="TellTail.Query.SearchQuery.Separators"/>), hashed in code point order: 32 hex digits.
+    /// don't take for <see cref="TellTail.Query.SearchQuery.Separators"/>), in code point order, each in decimal and followed
+    /// by a comma, hashed: 32 hex digits. (A server store can hash them as it reads them.)
     /// </summary>
     public static string WordsKey(IEnumerable<int> words)
     {
@@ -62,7 +64,7 @@ public sealed partial class CaseMapping
         var text = new StringBuilder();
         foreach (var code in words.Where(c => c >= 0x80).Distinct().Order())
         {
-            text.Append(code.ToString("X", CultureInfo.InvariantCulture)).Append(',');
+            text.Append(code.ToString(CultureInfo.InvariantCulture)).Append(',');
         }
 
         return Hash(text.ToString());
