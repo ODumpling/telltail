@@ -388,7 +388,13 @@ public abstract partial class StorageConformanceTests<TBackend>
             var label = string.Join(", ", hidden);
 
             // The scope's own test, the per-key tests it stands for, and the in-memory twin: the same points.
-            Assert.True(expected == await IdsAsync(ScopedMetrics(data, scope), null), label);
+            async Task SameAsync(string form, IMetricQuery metrics, Predicate? where)
+            {
+                var actual = await IdsAsync(metrics, where);
+                Assert.True(expected == actual, $"{form}, hiding [{label}]: expected [{expected}], got [{actual}]");
+            }
+
+            await SameAsync("scope", ScopedMetrics(data, scope), null);
             if (hidden.Length == 0)
             {
                 // Nothing hidden: no test at all.
@@ -397,8 +403,8 @@ public abstract partial class StorageConformanceTests<TBackend>
             }
 
             var absent = new AttributesAbsent(hidden, default);
-            Assert.True(expected == await IdsAsync(data.Metrics, absent.Expanded()), label);
-            Assert.True(expected == await IdsAsync(data.Metrics, absent), label);
+            await SameAsync("per-key tests", data.Metrics, absent.Expanded());
+            await SameAsync("key set", data.Metrics, absent);
             var (tests, set) = (EventPredicate.Compile(absent.Expanded()), EventPredicate.Compile(absent));
             var allowed = points.Where(p => !hidden.Any(p.Attributes.ContainsKey)).ToList();
             Assert.Equal(points.Select(p => allowed.Contains(p)), points.Select(p => set(AsEvent(p))));

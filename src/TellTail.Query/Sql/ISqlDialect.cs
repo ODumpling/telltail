@@ -84,7 +84,7 @@ public interface ISqlDialect
     /// <summary>
     /// SQL condition: the JSON object in <paramref name="column"/> has none of the top-level <paramref name="keys"/>
     /// (placeholders, each bound to a <see cref="SqlType.String"/> key: never inlined), whatever their values, a JSON null
-    /// too; true when it has none of them. One read of the object's keys per row, however many keys
+    /// too. One read of the object's keys per row, however many keys
     /// (<see cref="AttributesAbsent"/>). Keys compare ordinally, as the object's unescaped member names.
     /// </summary>
     string JsonHasNoKey(string column, IReadOnlyList<string> keys);
