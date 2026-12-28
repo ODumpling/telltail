@@ -245,6 +245,45 @@ freed: **met**. The files hold the lists' items as columns (`bucket, t0.., n0..,
 (`texts`, `numbers`, `vals`) the 30-day sealed read of 43.2M rows took 809 ms (5.8× hot), nearly all of it decoding
 the Parquet lists.
 
+### Hidden attributes on metric reads (#431, `MetricAccessBenchmarks`)
+
+Recorded 2026-12-28, BenchmarkDotNet `--job short`, Release. **Machine:** AMD Ryzen 7 9800X3D (8 cores, 16 threads),
+32 GB RAM, Windows 11, .NET 10; ClickHouse 25.8 in Docker Desktop on the same machine. **Not a quiet machine:** up to
+three other builds ran at the time. `metric count(cpu)` over 500k gauge points (500 series every 10 s, ~2.8 h) for a
+caller whose policy hides 1, 4 or 10 attributes, the series carrying one left out: "per key" is the form before (two
+tests per key, `not has(key) and typeof(key) = null`, each reading the attributes JSON), "key set" one test of each
+point's keys (`AttributesAbsent`). Points have 6 or 40 attributes. DuckDB sealed is the points in Parquet segments,
+hot the table. Both forms run in the same session; each cell is two runs back to back (run 4 / run 5).
+
+| Attributes | Hidden keys | Store | Per key | Key set |
+|--:|--:|---|--:|--:|
+| 6 | 1 | DuckDB sealed | 105 / 118 ms | **6.0 / 8.6 ms** |
+| 6 | 1 | DuckDB hot | 86 / 101 ms | **4.6 / 5.4 ms** |
+| 6 | 1 | ClickHouse | 63 / 107 ms | **30 / 65 ms** |
+| 6 | 4 | DuckDB sealed | 426 / 456 ms | **7.8 / 8.0 ms** |
+| 6 | 4 | DuckDB hot | 379 / 429 ms | **6.1 / 5.9 ms** |
+| 6 | 4 | ClickHouse | 333 / 577 ms | **41 / 52 ms** |
+| 6 | 10 | DuckDB sealed | 1,068 / 1,187 ms | **6.6 / 7.2 ms** |
+| 6 | 10 | DuckDB hot | 1,013 / 1,179 ms | **5.1 / 5.4 ms** |
+| 6 | 10 | ClickHouse | 864 / 793 ms | **83 / 71 ms** |
+| 40 | 1 | DuckDB sealed | 847 / 828 ms | **8.1 / 6.9 ms** |
+| 40 | 1 | DuckDB hot | 794 / 782 ms | **222 / 221 ms** |
+| 40 | 1 | ClickHouse | 456 / 233 ms | **132 / 133 ms** |
+| 40 | 4 | DuckDB sealed | 3,402 / 3,351 ms | **7.7 / 7.2 ms** |
+| 40 | 4 | DuckDB hot | 3,178 / 3,056 ms | **251 / 222 ms** |
+| 40 | 4 | ClickHouse | 953 / 982 ms | **560 / 223 ms** |
+| 40 | 10 | DuckDB sealed | 8,569 / 8,205 ms | **7.9 / 7.1 ms** |
+| 40 | 10 | DuckDB hot | 7,430 / 8,289 ms | **291 / 234 ms** |
+| 40 | 10 | ClickHouse | 3,190 / 2,454 ms | **762 / 315 ms** |
+
+The key set is faster on every store, width and number of keys, so both stores use it. Per key grows with the
+keys (two JSON reads each); the key set reads the keys once, so it grows with the attributes per point instead (hot
+DuckDB, 6 → 40 attributes: 5 → 220 ms; ClickHouse 30–80 → 130–760 ms, the widest spread run to run). Sealed DuckDB
+stays at ~7 ms: the 500 series' attribute texts repeat, and the Parquet dictionary pages hold each text once. Runs 1–3
+(6 attributes, sealed DuckDB and ClickHouse, with `avg(cpu) group by time(5m), route` as well) gave the same
+ratios: 10 keys, DuckDB 1,081–1,311 → 6.3–7.1 ms (count), 1,211–1,314 → 51–52 ms (avg); ClickHouse 762–1,659 → 60–70 ms
+(count), 870–1,216 → 144–217 ms (avg).
+
 ### Against the plan's targets
 
 - Ingest ≥ 30k events/s on 4 cores: **met**, 74,000 events/s on 4 cores of a desktop CPU (affinity-limited, not a
@@ -266,6 +305,8 @@ dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*' --job 
 dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*Metric*' --job short
 # Rollup segment files (prints each shape's freed hot footprint)
 dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*RollupBenchmarks*' --job short
+# Hidden attributes on metric reads (DuckDB sealed and hot; ClickHouse too with a server: a connection string without a database)
+TELLTAIL_BENCH_CLICKHOUSE='Host=localhost;Port=8123;Username=default;Password=' dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*MetricAccess*' --job short
 
 # Server (Release, fresh data dir, gRPC listener off)
 dotnet build src/TellTail.Server -c Release
