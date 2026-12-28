@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
@@ -75,24 +76,61 @@ public sealed record MetricPoint
     /// <summary>
     /// The point's series: a 64-bit hash of its name, type, temporality, whether monotonic, resource, scope and attributes
     /// (as stored), so points of one series share it and increases can be taken between them (a monotonic sum and one
-    /// that isn't, under one name, are two instruments: their points are never compared).
+    /// that isn't, under one name, are two instruments: their points are never compared). A missing scope name or version
+    /// is the same as an empty one.
     /// </summary>
+    /// <remarks>
+    /// The hashed text joins the fields with U+0000, a key and its value with U+0001, and the resource and the attributes
+    /// with U+0002. Those characters can be in a series' own text (OTLP takes them in resource keys and values and in
+    /// attribute keys), and joined text would then not tell two series apart (#438), so a series whose text holds any
+    /// of them is hashed from length-prefixed fields instead, after a leading U+0002. That keeps every other series'
+    /// id as it was stored before, and the two forms never meet: joined text starts with the name, which then holds no
+    /// U+0002. Each form gives every series text of its own.
+    /// </remarks>
     public ulong SeriesId
     {
         get
         {
+            string[] fields = [Name, Type.ToString(), Temporality, Monotonic ? "1" : "0", ScopeName ?? "", ScopeVersion ?? ""];
+            var resource = Resource.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => (r.Key, r.Value)).ToList();
+            var attributes = Attributes.OrderBy(a => a.Key, StringComparer.Ordinal).Select(a => (a.Key, Value: a.Value.GetRawText())).ToList();
             var text = new StringBuilder();
-            text.Append(Name).Append('\0').Append(Type).Append('\0').Append(Temporality).Append('\0').Append(Monotonic ? '1' : '0').Append('\0')
-                .Append(ScopeName).Append('\0').Append(ScopeVersion).Append('\0');
-            foreach (var (key, value) in Resource.OrderBy(r => r.Key, StringComparer.Ordinal))
+            if (fields.Any(HoldsSeparator) || resource.Any(r => HoldsSeparator(r.Key) || HoldsSeparator(r.Value))
+                || attributes.Any(a => HoldsSeparator(a.Key) || HoldsSeparator(a.Value)))
             {
-                text.Append(key).Append('\u0001').Append(value).Append('\0');
-            }
+                text.Append('\u0002');
+                foreach (var part in fields)
+                {
+                    Prefixed(text, part);
+                }
 
-            text.Append('\u0002');
-            foreach (var (key, value) in Attributes.OrderBy(a => a.Key, StringComparer.Ordinal))
+                foreach (var entries in (IReadOnlyList<(string Key, string Value)>[])[resource, attributes])
+                {
+                    text.Append(entries.Count).Append(';');
+                    foreach (var (key, value) in entries)
+                    {
+                        Prefixed(text, key);
+                        Prefixed(text, value);
+                    }
+                }
+            }
+            else
             {
-                text.Append(key).Append('\u0001').Append(value.GetRawText()).Append('\0');
+                foreach (var part in fields)
+                {
+                    text.Append(part).Append('\0');
+                }
+
+                foreach (var (key, value) in resource)
+                {
+                    text.Append(key).Append('\u0001').Append(value).Append('\0');
+                }
+
+                text.Append('\u0002');
+                foreach (var (key, value) in attributes)
+                {
+                    text.Append(key).Append('\u0001').Append(value).Append('\0');
+                }
             }
 
             Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
@@ -100,6 +138,12 @@ public sealed record MetricPoint
             return BinaryPrimitives.ReadUInt64LittleEndian(hash);
         }
     }
+
+    private static readonly SearchValues<char> Separators = SearchValues.Create("\0\u0001\u0002");
+
+    private static bool HoldsSeparator(string text) => text.AsSpan().ContainsAny(Separators);
+
+    private static void Prefixed(StringBuilder text, string field) => text.Append(field.Length).Append(':').Append(field);
 
     private static readonly IReadOnlyDictionary<string, JsonElement> EmptyAttributes = new Dictionary<string, JsonElement>();
     private static readonly IReadOnlyDictionary<string, string> EmptyResource = new Dictionary<string, string>();
