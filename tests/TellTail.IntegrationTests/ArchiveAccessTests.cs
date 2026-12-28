@@ -233,10 +233,6 @@ public sealed class ArchiveAccessStoreTests : IDisposable
     }
 
     /// <summary>
-    /// Per signal, an archived segment 30 days old holding the hidden service's rows and one of the caller's (service
-    /// <c>api</c>), and a recent local segment with one row of each service.
-    /// </summary>
-    /// <summary>
     /// What tells a caller whose metric filter reads the time that cumulative points are why their query found none (#433)
     /// reads as their other reads do: by default no archived segment, so it neither refuses for archived points nor tells
     /// them apart from none; with RestrictedReads, those too, uncharged.
@@ -275,6 +271,10 @@ public sealed class ArchiveAccessStoreTests : IDisposable
         };
     }
 
+    /// <summary>
+    /// Per signal, an archived segment 30 days old holding the hidden service's rows and one of the caller's (service
+    /// <c>api</c>), and a recent local segment with one row of each service.
+    /// </summary>
     private async Task ArchiveAsync()
     {
         using var store = Open();

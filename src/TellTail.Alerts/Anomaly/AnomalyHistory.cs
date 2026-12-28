@@ -1,4 +1,5 @@
 using System.Globalization;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
@@ -239,7 +240,20 @@ public static class AnomalyHistory
             cancellationToken.ThrowIfCancellationRequested();
             var span = TimeSpan.FromTicks(window.Ticks * Math.Min(bucketsPerQuery, (cursor - start).Ticks / window.Ticks));
             var rangeFrom = cursor - span;
-            var result = await QueryTimeout.RunAsync(timeout, ct => RunAsync(events, metrics, query, window, rangeFrom, cursor, now, queryRows, ct), cancellationToken);
+            AggregateResult result;
+            try
+            {
+                result = await QueryTimeout.RunAsync(timeout, ct => RunAsync(events, metrics, query, window, rangeFrom, cursor, now, queryRows, ct), cancellationToken);
+            }
+            catch (AccessDeniedException ex) when (cursor < end && ex.Message == AccessScope.CumulativeRefused)
+            {
+                // An older range in which a caller whose metric filter reads the time may read only cumulative points it
+                // leaves out (#433): none there for them. The newest range answered (or was refused) already, so this tells
+                // nothing more; refusing would keep a metric with delta and cumulative series from ever learning.
+                cursor = rangeFrom;
+                continue;
+            }
+
             if (result.Truncated && bucketsPerQuery > 1)
             {
                 // More rows than one query returns: the range again, in halves.
