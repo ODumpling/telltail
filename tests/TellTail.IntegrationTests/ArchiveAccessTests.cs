@@ -515,6 +515,18 @@ public sealed class ArchiveAccessServerTests
         var rule = await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct);
         Assert.Equal("14d", rule.GetProperty("anomaly").GetProperty("minHistory").GetString());
         Assert.Equal("ready", rule.GetProperty("anomaly").GetProperty("baseline").GetProperty("status").GetString());
+        Assert.Equal(restrictedReads ? JsonValueKind.Null : JsonValueKind.String, rule.GetProperty("anomaly").GetProperty("baseline").GetProperty("needs").ValueKind);
+        if (!restrictedReads)
+        {
+            Assert.Equal("7d", rule.GetProperty("anomaly").GetProperty("baseline").GetProperty("needs").GetString());
+        }
+
+        // The chart, and the evaluation that decides whether it fires, judge it by the same history: a band, an expected value.
+        var chart = await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/anomaly?days=3", Ct);
+        Assert.Equal("ready", chart.GetProperty("status").GetString());
+        await server.Services.GetRequiredService<TellTail.Alerts.AlertRunner>().EvaluateAsync(id, now.AddMinutes(1), Ct);
+        var state = (await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+        Assert.Equal(JsonValueKind.Number, state.GetProperty("lastExpected").ValueKind);
 
         // What it learned from: the local week by default, all twenty days with RestrictedReads.
         using (var scope = server.Services.CreateScope())
@@ -527,5 +539,56 @@ public sealed class ArchiveAccessServerTests
         {
             Assert.Equal(0, archive.Downloads);
         }
+    }
+
+    /// <summary>
+    /// With less than 2 days kept local, a rule read under access policies has too little history to learn from at all
+    /// (council r3): its refresh says so and keeps no baselines, rather than calling it ready with nothing to judge by.
+    /// </summary>
+    [Fact]
+    public async Task A_restricted_users_anomaly_rule_says_why_it_cant_learn_when_too_little_stays_local()
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string>
+            {
+                ["Storage:Archive:Enabled"] = "true",
+                ["Storage:Archive:Bucket"] = "bucket",
+                ["Storage:Archive:After"] = "1.00:00:00",
+                ["Alerts:Enabled"] = "false",
+            },
+            s => s.AddSingleton<ISegmentArchive>(new FakeSegmentArchive()));
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PostAsJsonAsync("/api/access-policies", new { name = "API only", filter = "@Service = 'api'", roles = new[] { Role.Editor } }, Ct)).EnsureSuccessStatusCode();
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var now = DateTimeOffset.UtcNow;
+        async Task<int> CreateAsync(HttpClient client)
+        {
+            var created = await client.PostAsJsonAsync("/api/alerts", new
+            {
+                title = "Requests",
+                query = "select count(*)",
+                window = "1h",
+                interval = "1m",
+                suppressFor = "0s",
+                anomaly = new { sensitivity = 3, direction = "both", minHistory = "14d", minDeviation = 0 },
+            }, Ct);
+            Assert.True(created.StatusCode == HttpStatusCode.Created, await created.Content.ReadAsStringAsync(Ct));
+            var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            await server.Services.GetRequiredService<TellTail.Alerts.AlertRunner>().EvaluateAsync(id, now, Ct);
+            using var scope = server.Services.CreateScope();
+            Assert.True(await scope.ServiceProvider.GetRequiredService<TellTail.Alerts.Anomaly.AnomalyBaselines>().RefreshAsync(id, now, Ct));
+            return id;
+        }
+
+        var restricted = await CreateAsync(editor);
+        var baseline = (await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{restricted}", Ct)).GetProperty("anomaly").GetProperty("baseline");
+        Assert.Equal("error", baseline.GetProperty("status").GetString());
+        Assert.Contains("Storage:Archive:RestrictedReads", baseline.GetProperty("error").GetString(), StringComparison.Ordinal);
+        var chart = await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{restricted}/anomaly?days=3", Ct);
+        Assert.Equal("error", chart.GetProperty("status").GetString());
+
+        // Read unrestricted, the same rule learns as ever.
+        var open = await CreateAsync(admin);
+        Assert.NotEqual("error", (await admin.GetFromJsonAsync<JsonElement>($"/api/alerts/{open}", Ct)).GetProperty("anomaly").GetProperty("baseline").GetProperty("status").GetString());
     }
 }

@@ -72,6 +72,11 @@ public static class AnomalyCharts
         this AnomalyBaselines baselines, AnomalyQuery query, AccessScope scope, TimeSpan window, AnomalySettings settings, string? group, int days, DateTimeOffset now,
         int groupCap, CancellationToken cancellationToken)
     {
+        if (baselines.RestrictedUnusableError(scope) is { } unusable)
+        {
+            return Empty(window, settings, "error", unusable);
+        }
+
         var learned = await baselines.LearnAsync(query, scope, window, now, groupCap, 1, cancellationToken, preview: true);
         var options = learned.Series.Select(s => new AnomalySeriesOption(s.History.Id, s.History.Key?.Name)).ToList();
         var chosen = learned.Series.FirstOrDefault(s => s.History.Id == group) ?? learned.Series.FirstOrDefault();

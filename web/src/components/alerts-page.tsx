@@ -410,7 +410,8 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
               <>
                 <dt className="text-muted-foreground">Baseline</dt>
                 <dd className={rule.anomaly.baseline.status === 'error' ? 'text-destructive' : undefined}>
-                  {baselineText(rule)}. Needs {rule.anomaly.minHistory} of history to fire.
+                  {baselineText(rule)}. Needs {rule.anomaly.baseline.needs ?? rule.anomaly.minHistory} of history to fire
+                  {rule.anomaly.baseline.needs && ` (of the ${rule.anomaly.minHistory} set: no more can be read)`}.
                 </dd>
                 {!grouped && state.lastExpected != null && (
                   <>

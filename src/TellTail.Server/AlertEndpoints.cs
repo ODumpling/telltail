@@ -545,7 +545,8 @@ public static class AlertEndpoints
                 ready,
                 ready == 0 && usable.Count > 0 ? usable.Min(b => b.HistoryFrom) + minHistory : null,
                 usable.Count > 0 ? usable.Max(b => b.LearnedFrom) : null,
-                usable.Any(b => b.Shortened)));
+                usable.Any(b => b.Shortened),
+                minHistory > TimeSpan.Zero && minHistory < rule.AnomalyMinHistory ? AlertDuration.Format(minHistory) : null));
     }
 
     /// <summary>What Viewers see instead of a delivery error (which can echo a channel's URL).</summary>
@@ -653,8 +654,13 @@ public static class AlertEndpoints
     /// A series had more history than <c>Alerts:Anomaly:MaxRows</c> rows: its oldest was left out (it is ready only if at
     /// least two weeks, or the least history, were read).
     /// </param>
+    /// <param name="Needs">
+    /// The least history its baselines need now, where that is less than the rule's <c>MinHistory</c>: no more can be read
+    /// (<c>Query:MaxRange</c>, or <c>Storage:Archive:After</c> for a rule read under access policies, which leave archived
+    /// data out). Null where it needs all of it.
+    /// </param>
     public sealed record AnomalyBaselineDto(
-        string Status, DateTimeOffset? RefreshedAt, string? Error, int Series, int Ready, DateTimeOffset? ReadyAt, DateTimeOffset? LearnedFrom, bool Shortened);
+        string Status, DateTimeOffset? RefreshedAt, string? Error, int Series, int Ready, DateTimeOffset? ReadyAt, DateTimeOffset? LearnedFrom, bool Shortened, string? Needs);
 
     /// <param name="Status"><c>ok</c> or <c>firing</c> (a grouped rule: firing while any group is).</param>
     /// <param name="LastValue">A grouped rule: the value of the group furthest past the threshold.</param>
