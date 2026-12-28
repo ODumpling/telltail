@@ -858,6 +858,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("tenant = 'a' and @Timestamp = '2026-12-03T11:59:00Z'", "metric sum(temp)", "2")]
     // A calendar read inside an if is read at both ends too: only deltas of tenant a from 12:00 on, within an hour.
     [InlineData("(if hour_of_day(@Timestamp) >= 12 then tenant else 'x') = 'a'", "metric increase(sent)", "2010009")]
+    // Inside an array match too: the delta across noon starts at hour 11, which isn't in hours (council r7).
+    [InlineData("hours[?] = hour_of_day(@Timestamp)", "metric increase(hours)", "10")]
     public async Task A_time_condition_counts_only_points_it_covers_whole(string metricFilter, string query, string allowed)
     {
         var data = await MetricTimeAsync();
@@ -1070,6 +1072,10 @@ public abstract partial class StorageConformanceTests<TBackend>
             Point("tie.a", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },
             Point("tie.b", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },
             Point("tie.b", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "12:01:00", "a") with { Value = 10 },
+
+            // An hour read inside an array match (council r7): of hours = [12], a delta across noon and one after it.
+            Point("hours", MetricType.Sum, MetricTemporalities.Delta, "11:59:30", "12:00:30", "c", ("hours", new[] { 12 })) with { Value = 1 },
+            Point("hours", MetricType.Sum, MetricTemporalities.Delta, "12:00:30", "12:01:00", "c", ("hours", new[] { 12 })) with { Value = 10 },
 
             Edge("11:30:00", "12:20:00", 1),
             Edge("10:00:00", "11:00:00", 10),
