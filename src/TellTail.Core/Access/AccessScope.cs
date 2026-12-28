@@ -53,6 +53,7 @@ public sealed class AccessScope
             is ResourceProperty
             or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment }) ? ParseSeriesFilter(rules) : null;
         HiddenSeries = HiddenSeriesOf(attributes, resources);
+        ChangesCase = new[] { events, spans, SeriesFilter }.Any(f => f is not null && EventPredicate.ChangesCase(f));
     }
 
     // The policies' filters parsed for data points, ANDed; null when one doesn't parse for them (metrics stay refused).
@@ -214,9 +215,36 @@ public sealed class AccessScope
     /// <summary>
     /// Identifies what the policies say (their ids, filters and hidden names), in <see cref="KeyLength"/> hex digits: equal
     /// keys are the same scope. Empty when unrestricted. For caches, for telling that a live tail's scope changed, and for
-    /// the scope an alert rule's results were read through.
+    /// the scope an alert rule's results were read through (with the store's case mapping: <see cref="KeyOn"/>).
     /// </summary>
     public string Key { get; }
+
+    /// <summary>
+    /// Whether a policy's filter changes case (<c>ci_contains</c>, <c>search</c>, <c>lower()</c>, <c>upper()</c>:
+    /// <see cref="EventPredicate.ChangesCase(Predicate)"/>), so what it lets through depends on how the store changes case
+    /// (<see cref="IEventQuery.CaseMappingAsync"/>): a letter one store's Unicode data lower-cases and another's doesn't
+    /// passes it on one store and not the other.
+    /// </summary>
+    public bool ChangesCase { get; }
+
+    /// <summary>
+    /// <see cref="Key"/> on a store that changes case as <paramref name="store"/> says (#432): for a scope whose filters
+    /// <see cref="ChangesCase"/>, the two hashed together (in <see cref="KeyLength"/> hex digits), as the same policies can
+    /// let other rows through on another store (one migrated to, or whose Unicode data changed: <see cref="CaseMapping.Key"/>);
+    /// else <see cref="Key"/> itself, whatever the store. What is kept of what was read through a scope (an alert rule's
+    /// state, groups, history and baselines) is kept under this, so another store starts it afresh as other policies do.
+    /// <paramref name="store"/> may be null only when the filters don't change case.
+    /// </summary>
+    public string KeyOn(CaseMapping? store)
+    {
+        if (!IsRestricted || !ChangesCase)
+        {
+            return Key;
+        }
+
+        ArgumentNullException.ThrowIfNull(store);
+        return Hash(Key + '\u001f' + store.Key);
+    }
 
     /// <summary>The policy ids, ascending.</summary>
     public IEnumerable<int> PolicyIds => Rules.Select(r => r.Id);

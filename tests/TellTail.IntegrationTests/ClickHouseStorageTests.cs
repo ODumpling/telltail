@@ -114,6 +114,14 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         // Two-, three- and four-byte UTF-8, İ and Σ as ci_contains has them, and Garay (Unicode 16, which 25.8 knows).
         Assert.Equal("ä σ i ꟍ \U00010D70 a ß", mapping.ToLower("Ä Σ İ Ꟍ \U00010D50 A ß"));
         Assert.Same(mapping, await store.CaseMappingAsync(Ct));
+
+        // Its key names the kind of store and what it maps (#432): another node (a store of its own on the same server, as
+        // after a restart) reads the same one, and the embedded store has another.
+        Assert.Matches("^clickhouse:[0-9a-f]{32}$", mapping.Key);
+        var again = await fixture.Server(out _).Services.GetRequiredService<ClickHouseEventStore>().CaseMappingAsync(Ct);
+        Assert.NotSame(mapping, again);
+        Assert.Equal(mapping.Key, again.Key);
+        Assert.NotEqual(CaseMapping.Embedded.Key, mapping.Key);
     }
 
     [Fact]

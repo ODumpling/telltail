@@ -213,7 +213,7 @@ public sealed partial class AnomalyBaselines(
             var hint = await db.AlertBaselines.CountAsync(b => b.RuleId == ruleId, deadline.Token);
             kept = await db.AlertBaselines.AnyAsync(b => b.RuleId == ruleId && b.Basis == basis, deadline.Token);
             var scope = await reads.ScopeAsync(rule, deadline.Token);
-            if (AlertScopes.KeyOf(scope) != rule.RunScopeKey)
+            if (await reads.KeyAsync(scope, deadline.Token) != rule.RunScopeKey)
             {
                 return false;
             }

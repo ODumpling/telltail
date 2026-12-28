@@ -21,7 +21,8 @@ namespace TellTail.Server;
 /// <see cref="MayChangeComputedFieldAsync"/>), or they could change what such a rule reads or where it sends that. The same
 /// goes for the reports that use one (<see cref="ReportAccess"/>), which these ask too.
 /// </summary>
-public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService policies, MetadataDbContext db, IHttpContextAccessor http, ReportAccess reports)
+public sealed class AlertAccess(
+    RequestAccessScope access, AccessPolicyService policies, MetadataDbContext db, IHttpContextAccessor http, ReportAccess reports, CaseMappingSource caseMapping)
 {
     /// <summary>What refusing a change to a channel says.</summary>
     public const string ChannelDenied =
@@ -51,7 +52,7 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
         var caller = await CallerAsync(cancellationToken);
         if (!caller.IsRestricted)
         {
-            return [.. rules.Select(r => new AlertView(r, null))];
+            return [.. rules.Select(r => new AlertView(r, null, null))];
         }
 
         var runners = await RunnersAsync(rules.Select(r => r.RunAsUserId), cancellationToken);
@@ -60,8 +61,10 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
         {
             if (ScopeSeen(caller, runners, rule.RunAsUserId) is { } scope)
             {
-                AlertScopes.ShowOnly(rule, AlertScopes.KeyOf(scope));
-                views.Add(new AlertView(rule, scope));
+                // Kept under the scope's key on this store (AlertScopes.KeyOfAsync).
+                var key = await AlertScopes.KeyOfAsync(caseMapping, scope, cancellationToken);
+                AlertScopes.ShowOnly(rule, key);
+                views.Add(new AlertView(rule, scope, key));
             }
         }
 
@@ -196,8 +199,8 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
 /// Its groups, history and chart are read by this one, not worked out again, so a policy changed meanwhile shows no more.
 /// Null for everyone else: they see all of it.
 /// </param>
-public sealed record AlertView(AlertRule Rule, AccessScope? Scope)
-{
-    /// <summary>The key of <see cref="Scope"/>: what the rule's groups and history entries must have been read through. Null: any.</summary>
-    public string? ScopeKey => Scope is null ? null : AlertScopes.KeyOf(Scope);
-}
+/// <param name="ScopeKey">
+/// The key of <paramref name="Scope"/> on this store (<see cref="AlertScopes.KeyOfAsync"/>): what the rule's groups and
+/// history entries must have been read through. Null: any.
+/// </param>
+public sealed record AlertView(AlertRule Rule, AccessScope? Scope, string? ScopeKey);

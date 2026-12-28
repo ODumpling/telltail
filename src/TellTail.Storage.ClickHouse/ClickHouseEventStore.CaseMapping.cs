@@ -113,7 +113,7 @@ public sealed partial class ClickHouseEventStore
             // The deadline bounds the wait and ends the read: the query is killed on the server, and a body that has
             // stalled is read with the token (ClickHouseHttp), so the read fails and its connection closes.
             var (lower, upper) = await read.WaitAsync(token);
-            return CaseMapping.FromCodePoints(lower, upper);
+            return CaseMapping.FromCodePoints("clickhouse", lower, upper);
         }
         catch (Exception ex)
         {

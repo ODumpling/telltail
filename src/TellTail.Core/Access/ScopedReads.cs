@@ -46,6 +46,28 @@ public sealed record StoreReads(
 }
 
 /// <summary>
+/// How the event store changes case (<see cref="IEventQuery.CaseMappingAsync"/>, as live tail reads it), for what needs
+/// only that and none of the store's reads: the key of what is kept of what was read through a scope
+/// (<see cref="ScopeKeyAsync"/>).
+/// </summary>
+public sealed class CaseMappingSource(Func<CancellationToken, Task<CaseMapping>> read)
+{
+    /// <summary>The store's case mapping; fails as <see cref="IEventQuery.CaseMappingAsync"/> does.</summary>
+    public Task<CaseMapping> GetAsync(CancellationToken cancellationToken) => read(cancellationToken);
+
+    /// <summary>
+    /// The key of what <paramref name="scope"/> lets through on this store (<see cref="AccessScope.KeyOn"/>): the case
+    /// mapping is read only for a restricted scope whose filters change case. Fails as
+    /// <see cref="IEventQuery.CaseMappingAsync"/> does.
+    /// </summary>
+    public async Task<string> ScopeKeyAsync(AccessScope scope, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        return scope.KeyOn(scope.IsRestricted && scope.ChangesCase ? await read(cancellationToken) : null);
+    }
+}
+
+/// <summary>
 /// Events through a caller's <see cref="AccessScope"/>: the scope's filter ANDed before every search's and aggregate's
 /// own (on the events themselves, before any stage of a piped query), hidden attributes refused in the query
 /// (<see cref="AccessScope.CheckReads"/>) and removed from the events returned; autocomplete from the newest events the

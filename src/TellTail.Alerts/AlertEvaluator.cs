@@ -140,12 +140,13 @@ public sealed partial class AlertEvaluator(
         double? noData;
         double? value = null;
         AlertGroupResult? groups = null;
-        AccessScope? scope = null;
+        (bool Known, string? Value) key = default;
         IReadOnlySet<int> withheld;
         try
         {
-            // As the rule's user (AlertReads).
-            scope = await reads.ScopeAsync(rule, cancellationToken);
+            // As the rule's user (AlertReads), on this store (AlertScopes.KeyOfAsync).
+            var scope = await reads.ScopeAsync(rule, cancellationToken);
+            key = (true, await reads.KeyAsync(scope, cancellationToken));
             withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
             var (events, metrics) = (reads.Store.EventsFor(scope), reads.Store.MetricsFor(scope));
             if (AlertQuery.IsMetric(rule.Query))
@@ -193,7 +194,7 @@ public sealed partial class AlertEvaluator(
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            AddError(rule, scope, now, ex, entries);
+            AddError(rule, key, now, ex, entries);
             return entries;
         }
 
@@ -204,7 +205,7 @@ public sealed partial class AlertEvaluator(
         var (scopeKey, scopeSince) = (rule.RunScopeKey, rule.RunScopeSince);
         var evaluation = new Evaluation
         {
-            ScopeChanged = AlertScopes.Enter(rule, AlertScopes.KeyOf(scope), now),
+            ScopeChanged = AlertScopes.Enter(rule, key.Value, now),
             PreviousScopeKey = scopeKey,
             Withheld = withheld,
             Computed = computed,
@@ -260,22 +261,23 @@ public sealed partial class AlertEvaluator(
         }
 
         ErrorGroupFind found;
-        AccessScope? scope = null;
+        (bool Known, string? Value) key = default;
         IReadOnlySet<int> withheld;
         try
         {
-            scope = await reads.ScopeAsync(rule, cancellationToken);
+            var scope = await reads.ScopeAsync(rule, cancellationToken);
+            key = (true, await reads.KeyAsync(scope, cancellationToken));
             withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
             found = await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => errorGroups.FindAsync(rule, scope, now, ct), cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            AddError(rule, scope, now, ex, entries);
+            AddError(rule, key, now, ex, entries);
             return entries;
         }
 
         rule.LastError = null;
-        AlertScopes.Enter(rule, AlertScopes.KeyOf(scope), now);
+        AlertScopes.Enter(rule, key.Value, now);
         rule.LastValue = found.Total;
         if (found.Total == 0)
         {
@@ -335,15 +337,15 @@ public sealed partial class AlertEvaluator(
         return entries;
     }
 
-    // Records why an evaluation failed (once until it succeeds again), as read through scope (null: not known yet); the
-    // rule's state stays the one its last scope read.
-    private void AddError(AlertRule rule, AccessScope? scope, DateTimeOffset now, Exception exception, List<AlertHistoryEntry> entries)
+    // Records why an evaluation failed (once until it succeeds again), as read through the scope of key (when known: not
+    // when the failure came before it was); the rule's state stays the one its last scope read.
+    private void AddError(AlertRule rule, (bool Known, string? Value) key, DateTimeOffset now, Exception exception, List<AlertHistoryEntry> entries)
     {
         var message = Truncate(exception is TqlException ? $"Invalid query: {exception.Message}" : failures.Of(exception))!;
         if (rule.LastError != message)
         {
             var entry = Entry(rule, null, now, AlertHistoryKind.Error, null, AlertDelivery.None, message);
-            entry.ScopeKey = scope is null ? entry.ScopeKey : AlertScopes.KeyOf(scope);
+            entry.ScopeKey = key.Known ? key.Value : entry.ScopeKey;
             entries.Add(entry);
         }
 
@@ -362,7 +364,15 @@ public sealed partial class AlertEvaluator(
         try
         {
             var scope = await reads.ScopeAsync(rule, cancellationToken);
-            (scopeKey, withheld) = (AlertScopes.KeyOf(scope), await reads.WithheldAsync(rule, scope, cancellationToken));
+            withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
+            try
+            {
+                scopeKey = await reads.KeyAsync(scope, cancellationToken);
+            }
+            catch (InvalidOperationException)
+            {
+                // The store couldn't say how it changes case: the entry goes with the rule's state, as it holds nothing read.
+            }
         }
         catch (AccessDeniedException)
         {

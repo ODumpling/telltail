@@ -1,4 +1,6 @@
 using System.Collections.Frozen;
+using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace TellTail.Core.Events;
@@ -10,7 +12,7 @@ namespace TellTail.Core.Events;
 /// <c>upper()</c> (simple case mapping), from fixed tables (<c>CaseMapping.Table.cs</c>; <c>CaseMappingTests</c> checks
 /// them against the store and regenerates them with <c>UPDATE_GOLDEN=1</c>); a store whose mapping comes with its
 /// server (ClickHouse) reads it from the server when first needed (<see cref="IEventQuery.CaseMappingAsync"/>,
-/// <see cref="FromCodePoints"/>).
+/// <see cref="FromCodePoints"/>). <see cref="Key"/> tells one store's way from another's.
 /// </summary>
 public sealed partial class CaseMapping
 {
@@ -18,17 +20,55 @@ public sealed partial class CaseMapping
     private readonly FrozenDictionary<int, string>? _lower;
     private readonly FrozenDictionary<int, string>? _upper;
 
-    private CaseMapping(FrozenDictionary<int, string>? lower, FrozenDictionary<int, string>? upper) => (_lower, _upper) = (lower, upper);
+    private CaseMapping(string key, FrozenDictionary<int, string>? lower, FrozenDictionary<int, string>? upper) =>
+        (Key, _lower, _upper) = (key, lower, upper);
 
     /// <summary>The embedded store's <c>lower()</c> and <c>upper()</c>: the default.</summary>
-    public static CaseMapping Embedded { get; } = new(null, null);
+    public static CaseMapping Embedded { get; } = new(EmbeddedKey(), null, null);
+
+    /// <summary>
+    /// What tells how a store evaluates filters that change case from how another does (#432): the store's kind and a
+    /// hash of its mapping (<c>embedded:…</c>, <c>clickhouse:…</c>). The same on every node of one store and after a
+    /// restart; another only for another kind of store, or one whose Unicode data changes what it lower- or upper-cases,
+    /// never for an upgrade that changes neither. The kind is in it as well as the mapping, as the store's other Unicode
+    /// data (the words <c>search</c> finds) is its own too.
+    /// </summary>
+    public string Key { get; }
 
     /// <summary>
     /// A mapping from the lower- and upper-case forms of each code point (U+0080 and up) a store changes; ASCII letters
     /// always change to <c>a</c>-<c>z</c> and <c>A</c>-<c>Z</c>, and every other code point is left alone.
+    /// <paramref name="store"/>: the kind of store it is (<c>clickhouse</c>), which <see cref="Key"/> starts with.
     /// </summary>
-    public static CaseMapping FromCodePoints(IEnumerable<KeyValuePair<int, string>> lower, IEnumerable<KeyValuePair<int, string>> upper) =>
-        new(lower.Where(p => p.Key >= 0x80).ToFrozenDictionary(), upper.Where(p => p.Key >= 0x80).ToFrozenDictionary());
+    public static CaseMapping FromCodePoints(string store, IEnumerable<KeyValuePair<int, string>> lower, IEnumerable<KeyValuePair<int, string>> upper)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(store);
+        ArgumentNullException.ThrowIfNull(lower);
+        ArgumentNullException.ThrowIfNull(upper);
+        var (lowered, uppered) = (lower.Where(p => p.Key >= 0x80).ToFrozenDictionary(), upper.Where(p => p.Key >= 0x80).ToFrozenDictionary());
+        var text = new StringBuilder();
+        foreach (var mapping in new[] { lowered, uppered })
+        {
+            foreach (var (code, mapped) in mapping.OrderBy(p => p.Key))
+            {
+                text.Append(code.ToString("X", CultureInfo.InvariantCulture)).Append('\u001f').Append(mapped).Append('\u001e');
+            }
+
+            text.Append('\u001d');
+        }
+
+        return new(store + ":" + Hash(text.ToString()), lowered, uppered);
+    }
+
+    // The embedded tables' runs, hashed: tables regenerated from a DuckDB that changes case otherwise get another key.
+    private static string EmbeddedKey()
+    {
+        var text = new StringBuilder();
+        text.AppendJoin(',', LowerRuns.ToArray()).Append('\u001d').AppendJoin(',', UpperRuns.ToArray());
+        return "embedded:" + Hash(text.ToString());
+    }
+
+    private static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..32];
 
     /// <summary>The lower-case form of <paramref name="text"/>; the same instance when nothing changes.</summary>
     public string ToLower(string text) => Map(text, _lower, LowerRuns, upper: false);

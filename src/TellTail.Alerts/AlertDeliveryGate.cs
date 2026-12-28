@@ -55,7 +55,7 @@ public sealed class AlertDeliveryGate(IServiceScopeFactory scopes)
             return bare ? null : ScopeChanged;
         }
 
-        if (!bare && AlertScopes.KeyOf(scope) != key)
+        if (!bare && await reads.KeyAsync(scope, cancellationToken) != key)
         {
             return ScopeChanged;
         }

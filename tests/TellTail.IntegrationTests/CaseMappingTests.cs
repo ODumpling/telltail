@@ -96,6 +96,7 @@ public sealed class CaseMappingTests
     public void A_store_mapping_changes_only_what_it_lists()
     {
         var mapping = CaseMapping.FromCodePoints(
+            "test",
             new Dictionary<int, string> { [0x10D50] = "\U00010D70", [0xC4] = "ä", ['B'] = "x" },
             new Dictionary<int, string> { [0x10D70] = "\U00010D50", [0xDF] = "SS", ['b'] = "x" });
 

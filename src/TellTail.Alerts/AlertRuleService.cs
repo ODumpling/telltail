@@ -61,7 +61,7 @@ public sealed record AlertRunAs(string UserId, AccessScope Scope);
 
 /// <summary>Validates, stores and lists alert rules and their history.</summary>
 public sealed class AlertRuleService(
-    MetadataDbContext db, TimeProvider time, IOptions<AlertOptions> options, IOptions<QueryLimitOptions> limits)
+    MetadataDbContext db, CaseMappingSource caseMapping, TimeProvider time, IOptions<AlertOptions> options, IOptions<QueryLimitOptions> limits)
 {
     /// <summary>Most channels per rule.</summary>
     public const int MaxChannels = 20;
@@ -441,6 +441,20 @@ public sealed class AlertRuleService(
         return null;
     }
 
+    // The key a new rule's state is read through (AlertScopes.KeyOfAsync). A store that can't say how it changes case yet
+    // doesn't stop the save: it has no state, and its first evaluation reads the key (as a scope change, from no state).
+    private async Task<string?> NewScopeKeyAsync(AccessScope scope, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await AlertScopes.KeyOfAsync(caseMapping, scope, cancellationToken);
+        }
+        catch (InvalidOperationException)
+        {
+            return scope.Key;
+        }
+    }
+
     /// <summary>Copies valid input onto <paramref name="rule"/>; returns the errors instead if any field is invalid.</summary>
     private async Task<AlertRuleErrors?> ApplyAsync(AlertRuleInput input, AlertRule rule, AlertRunAs? runAs, CancellationToken cancellationToken)
     {
@@ -607,7 +621,7 @@ public sealed class AlertRuleService(
         rule.RunAsUserId = runAs?.UserId;
         if (rule.Id == 0)
         {
-            rule.RunScopeKey = runAs is null ? null : AlertScopes.KeyOf(runAs.Scope);
+            rule.RunScopeKey = runAs is null ? null : await NewScopeKeyAsync(runAs.Scope, cancellationToken);
         }
 
         foreach (var link in rule.ChannelStates)

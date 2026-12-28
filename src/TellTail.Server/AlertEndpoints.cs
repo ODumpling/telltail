@@ -128,7 +128,7 @@ public static class AlertEndpoints
         // Read as the rule reads now (its user's scope: for a restricted caller, the one they were let see it by), with the
         // baselines learned through that scope.
         var scope = view.Scope ?? await reads.ScopeAsync(rule, cancellationToken);
-        rule.RunScopeKey = AlertScopes.KeyOf(scope);
+        rule.RunScopeKey = view.Scope is null ? await reads.KeyAsync(scope, cancellationToken) : view.ScopeKey;
         // Refused as reading it would be (a policy changed since: metrics refused, a name hidden), before the stored
         // baselines could answer with an empty or pending chart (council r3).
         if (query.Metric is { } metric)
