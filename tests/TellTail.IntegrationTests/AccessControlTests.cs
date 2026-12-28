@@ -428,13 +428,14 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.Equal(routes.Keys.Order(StringComparer.Ordinal), AccessControl.NamedReads.Select(r => r.Name).Order(StringComparer.Ordinal));
 
         // The last can't be applied (its filter no longer parses, as an upgrade could leave one): everything is refused.
-        // #428: a metric filter serves metrics whatever the filter reads, and a broken one refuses everything.
+        // #428: a metric filter serves metrics whatever the filter reads (#433: the time too), and a broken one refuses everything.
         var policies = new (string Filter, string Hidden, bool Broken, string? Metric)[]
         {
             ("Tenant = 'a'", "Email", false, null), ("", "`peer.service`", false, null), ("", "`exception.type`", false, null), ("", "CheckName", false, null),
             ("", "Email", false, null), ("@Service = 'web'", "Email", false, null),
             ("@Resource.host.name = 'h1' and @Environment = 'prod'", "Tenant", false, null), ("@Service = 'web' and @Timestamp >= '2026-01-01T00:00:00Z'", "Email", false, null),
-            ("Tenant = 'a'", "Email", false, "tenant = 'a'"), ("", "Email", false, "@Name like 'http.%'"), ("Tenant = 'a'", "Email", true, null), ("", "Email", true, "tenant = 'a'"),
+            ("Tenant = 'a'", "Email", false, "tenant = 'a'"), ("", "Email", false, "@Name like 'http.%'"),
+            ("Tenant = 'a'", "Email", false, "tenant = 'a' and hour_of_day(@Timestamp) < 12"), ("Tenant = 'a'", "Email", true, null), ("", "Email", true, "tenant = 'a'"),
         };
         for (var i = 0; i < policies.Length; i++)
         {
@@ -452,8 +453,9 @@ public sealed partial class AccessControlTests : IAsyncDisposable
                 }
                 else
                 {
-                    // A metric filter that reads the time can't be saved; one written into the store is a broken policy.
-                    stored.MetricFilter = "tenant = 'a' and hour_of_day(@Timestamp) < 12";
+                    // A metric filter reading the time other than over whole intervals (#433) can't be saved; one written into the
+                    // store is a broken policy.
+                    stored.MetricFilter = "tenant = 'a' and (if @Timestamp < '2026-01-01T00:00:00Z' then 1 else 0) = 1";
                 }
 
                 await db.SaveChangesAsync(Ct);

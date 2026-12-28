@@ -21,6 +21,8 @@ public static class MetricQueries
         var metrics = await store.ListMetricsAsync(new MetricListQuery { Name = query.Metric, From = from, To = to }, cancellationToken);
         if (metrics.Count == 0)
         {
+            // Cumulative points a caller's time condition can't narrow are refused as such, not shown as no data (#433).
+            await store.ExplainNoneAsync(query, from, to, cancellationToken);
             return new AggregateResult(query.Columns, [], false);
         }
 

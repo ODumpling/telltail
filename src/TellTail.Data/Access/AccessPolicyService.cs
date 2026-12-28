@@ -535,7 +535,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
 
     /// <summary>
     /// Why a stored policy can't be applied (its filter, its metric filter or a hidden name no longer parses, after an
-    /// upgrade; a metric filter that reads the time, written into the store by hand): then the
+    /// upgrade; a metric filter reading the time in a way it can't be tested over a whole interval, written into the store by hand): then the
     /// callers it applies to read nothing (<see cref="AccessScope.Problem"/>). Null when it can.
     /// </summary>
     public static string? Problem(AccessPolicy policy)
@@ -561,11 +561,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
             {
                 _ = AccessScope.ParseMetricFilter(policy.MetricFilter);
             }
-            catch (TqlException ex) when (ex.Message == AccessScope.MetricFilterTimeRefused)
-            {
-                return "Its metric filter reads the time, which can't be applied to metrics: an Admin must remove that condition.";
-            }
-            catch (TqlException ex) when (ex.Message == AccessScope.MetricFilterReadsMore)
+            catch (TqlException ex) when (ex.Message is AccessScope.MetricFilterReadsMore or IntervalConditions.Refused)
             {
                 return "Its metric filter can't be applied: " + ex.Message;
             }

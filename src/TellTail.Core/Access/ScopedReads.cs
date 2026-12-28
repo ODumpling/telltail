@@ -170,7 +170,9 @@ public sealed class ScopedTraceQuery(ITraceQuery inner, IAccessScopeSource sourc
 /// Metrics through a caller's <see cref="AccessScope"/> (#399, #428): narrowed by what its policies let through of data
 /// points (<see cref="AccessScope.SeriesFilter"/>: a policy's metric filter, else its row filter when that reads only
 /// service, environment and resource attributes), refused when a row filter reads anything else and its policy has no
-/// metric filter. The series carrying a hidden attribute or resource attribute are left out
+/// metric filter. A metric filter that reads the time (#433) lets through only the points whose whole interval it allows
+/// (<see cref="WholeInterval"/>), and a query that finds none because its metric's are cumulative is refused with the
+/// reason (<see cref="ExplainNoneAsync"/>). The series carrying a hidden attribute or resource attribute are left out
 /// (<see cref="AccessScope.HiddenSeries"/>), a query reading one is refused, and hidden names are never listed. The
 /// stores apply the scope to the points read, before anything else of the query (<see cref="MetricListQuery.Scope"/>,
 /// <see cref="MetricAttributeQuery.Scope"/>, the query's <c>where</c>).
@@ -219,6 +221,31 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
     {
         ArgumentNullException.ThrowIfNull(query);
         Check(await source.GetAsync(cancellationToken), query);
+    }
+
+    /// <summary>
+    /// For a caller whose policies' metric filters read the time (#433), refuses with
+    /// <see cref="AccessScope.CumulativeRefused"/> a query that found no point they may read, when the newest point of its
+    /// metric at a time those filters allow (<see cref="AccessScope.RestrictMetricsAtTheirTime"/>) is cumulative: such points
+    /// hold what happened before their time, so none is let through, but that isn't "no data".
+    /// </summary>
+    /// <exception cref="AccessDeniedException">So.</exception>
+    public async Task ExplainNoneAsync(MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        var caller = await source.GetAsync(cancellationToken);
+        if (!caller.IsRestricted || !caller.SeriesReadsTime)
+        {
+            return;
+        }
+
+        Check(caller, query);
+        var there = await inner.ListMetricsAsync(
+            new MetricListQuery { Name = query.Metric, From = from, To = to, Scope = caller.RestrictMetricsAtTheirTime(query.Where) }, cancellationToken);
+        if (there.MaxBy(m => m.LastSeen) is { Temporality: MetricTemporalities.Cumulative })
+        {
+            throw new AccessDeniedException(AccessScope.CumulativeRefused);
+        }
     }
 
     private static void Check(AccessScope caller, MetricQuery query)

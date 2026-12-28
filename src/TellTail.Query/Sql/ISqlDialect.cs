@@ -321,6 +321,12 @@ public interface ISqlDialect
     /// <summary>SQL condition: <paramref name="text"/> ends with <paramref name="suffix"/> (case-sensitive; NULL for NULL).</summary>
     SqlFragment EndsWith(SqlFragment text, SqlFragment suffix);
 
+    /// <summary>
+    /// SQL condition: <paramref name="end"/> is at most <paramref name="length"/> after <paramref name="start"/> (two
+    /// timestamp columns), exactly at the columns' own precision, so a span just over the length never counts as within it.
+    /// </summary>
+    string IntervalAtMost(string start, string end, TimeSpan length);
+
     /// <summary>SQL expression: the hour (0 to 23) of <paramref name="timestamp"/> in UTC, as a double.</summary>
     string HourOfDay(string timestamp);
 

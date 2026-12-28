@@ -244,6 +244,10 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public SqlFragment EndsWith(SqlFragment text, SqlFragment suffix) => $"suffix({text}, {suffix})";
 
+    // Timestamps are microseconds here: their difference is exact.
+    public string IntervalAtMost(string start, string end, TimeSpan length) =>
+        $"(epoch_us({end}) - epoch_us({start}) <= {(length.Ticks / TimeSpan.TicksPerMicrosecond).ToString(System.Globalization.CultureInfo.InvariantCulture)})";
+
     // From the microseconds since the epoch, so the session's time zone (TIMESTAMPTZ parts use it) plays no part; the
     // remainder is made non-negative for times before 1970 (defensive: ingest refuses them).
     public string HourOfDay(string timestamp) =>

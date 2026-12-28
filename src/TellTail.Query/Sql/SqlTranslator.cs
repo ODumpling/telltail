@@ -192,6 +192,12 @@ public static partial class SqlTranslator
 
         private (string Column, SqlType Type, bool Nullable) Column(BuiltIn field)
         {
+            if (field == BuiltIn.Timestamp && _time is { } time)
+            {
+                // A condition of a WholeInterval read at a data point's start (see AtStart).
+                return (time, SqlType.Timestamp, false);
+            }
+
             var column = SqlTranslator.Column(field, target);
 
             // Over a rollup's rows, a key is its column there (it holds the value the event's column did).
@@ -261,6 +267,8 @@ public static partial class SqlTranslator
                     return Condition(part.Rest);
                 case HasPredicate has:
                     return Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span));
+                case WholeInterval whole:
+                    return WholeInterval(whole);
                 case AttributesAbsent absent:
                     // Each key bound as it is (a whole name, not a path), tested on the set of the row's keys.
                     return dialect.JsonHasNoKey(AttributesColumn, [.. absent.Keys.Select(k => Bind(k, SqlType.String))]);

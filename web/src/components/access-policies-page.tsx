@@ -185,8 +185,8 @@ function PolicyRow({
         {policy.metricsRefused && (
           <p className="mt-1 max-w-sm text-sm whitespace-normal text-muted-foreground">
             Metrics aren’t available to its users and keys: the filter reads more than service, environment and resource
-            attributes. Add a metric filter to allow them; it can’t keep a time condition of the filter, so it lets through
-            each series’ whole history.
+            attributes. Add a metric filter to allow them, with any time condition of the filter that
+            should still hold.
           </p>
         )}
       </TableCell>
@@ -528,12 +528,15 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
         />,
         <>
           A TQL filter on metric data points: their attributes, <code className="font-mono">@Name</code>,{' '}
-          <code className="font-mono">@Service</code>, <code className="font-mono">@Environment</code> and{' '}
-          <code className="font-mono">@Resource.key</code> (not the time). Empty: the filter applies to metrics when it reads only{' '}
+          <code className="font-mono">@Service</code>, <code className="font-mono">@Environment</code>,{' '}
+          <code className="font-mono">@Resource.key</code> and the time (<code className="font-mono">@Timestamp</code> compared with a
+          time, <code className="font-mono">hour_of_day</code>, <code className="font-mono">day_of_week</code>). With the time, it lets
+          through gauges at allowed times and delta sums and histograms whose whole interval it allows; cumulative ones only when it
+          lets their whole series through whatever the time. Empty: the filter applies to metrics when it reads only{' '}
           <code className="font-mono">@Service</code>, <code className="font-mono">@Environment</code> and{' '}
           <code className="font-mono">@Resource.key</code>; otherwise metrics aren’t available to those it applies to. A metric filter replaces
           the filter for metrics, so it can let through series the filter alone would keep out, and a time condition of the
-          filter doesn’t limit metrics then: each series’ whole history is let through.
+          filter doesn’t limit metrics then: repeat it in the metric filter.
         </>,
       )}
       {field(
