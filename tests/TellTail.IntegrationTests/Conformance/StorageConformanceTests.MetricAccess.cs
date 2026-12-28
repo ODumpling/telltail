@@ -431,6 +431,51 @@ public abstract partial class StorageConformanceTests<TBackend>
         await Assert.ThrowsAsync<AccessDeniedException>(() => RunMetricAsync(refusing, "metric increase(requests)"));
     }
 
+    // Council r1 (Opus): a metric filter may read a name its policy hides (it is the Admin's): the series carrying that
+    // name are left out all the same, and the caller's reads aren't refused for what the scope itself reads.
+    [Fact]
+    public async Task A_metric_filter_reading_a_hidden_name_still_leaves_its_series_out()
+    {
+        var data = await MetricFilterAsync();
+        var metrics = ScopedMetrics(data, AccessScope.Of([new AccessRule(1, "B", null, ["email"], "email = 'a@example.com' or tenant = 'b'")]));
+
+        Assert.Equal("100", await RunMetricAsync(metrics, "metric increase(requests)"));
+        Assert.Equal("b 100", await RunMetricAsync(metrics, "metric increase(requests) group by tenant"));
+        Assert.Equal(
+            ["b.only", "cpu", "latency", "requests"],
+            (await metrics.ListMetricsAsync(new MetricListQuery { From = MA0.AddHours(-1), To = MA0.AddHours(1) }, Ct)).Select(m => m.Name));
+        Assert.DoesNotContain("email", (await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("requests"), Ct)).Attributes);
+    }
+
+    // Council r1 (Opus): a metric filter on an array attribute's elements.
+    [Fact]
+    public async Task A_metric_filter_can_match_array_elements()
+    {
+        MetricPoint Tagged(double value, params string[] tags) => new()
+        {
+            Name = "tagged",
+            Unit = "1",
+            Type = MetricType.Gauge,
+            Temporality = MetricTemporalities.Unspecified,
+            Timestamp = MA0,
+            StartTime = DateTimeOffset.UnixEpoch,
+            Service = "api",
+            Environment = "prod",
+            Resource = new Dictionary<string, string> { ["service.name"] = "api" },
+            Attributes = tags.Length == 0 ? Attributes(("route", "/a")) : Attributes(("route", "/a"), ("tags", tags)),
+            IngestedAt = MA0,
+            Value = value,
+        };
+
+        MetricPoint[] points = [Tagged(1, "a", "x"), Tagged(2, "b"), Tagged(4)];
+        var data = await Backend.DatasetAsync("metric-filter-array", points);
+        IMetricQuery Scoped(string metricFilter) => ScopedMetrics(data, AccessScope.Of([new AccessRule(1, "Tags", null, [], metricFilter)]));
+
+        Assert.Equal("7", await RunMetricAsync(data.Metrics, "metric sum(tagged)"));
+        Assert.Equal("1", await RunMetricAsync(Scoped("tags[?] = 'a'"), "metric sum(tagged)"));
+        Assert.Equal("6", await RunMetricAsync(Scoped("not (tags[?] = 'a')"), "metric sum(tagged)"));
+    }
+
     // Tenant-tagged series at MA0 (sealed) and a minute later (hot), cumulative ones from a start before the range.
     private Task<Dataset> MetricFilterAsync()
     {

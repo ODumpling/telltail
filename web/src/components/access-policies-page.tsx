@@ -530,7 +530,8 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
           <code className="font-mono">@Service</code>, <code className="font-mono">@Environment</code> and{' '}
           <code className="font-mono">@Resource.key</code> (not the time). Empty: the filter applies to metrics when it reads only{' '}
           <code className="font-mono">@Service</code>, <code className="font-mono">@Environment</code> and{' '}
-          <code className="font-mono">@Resource.key</code>; otherwise metrics aren’t available to those it applies to.
+          <code className="font-mono">@Resource.key</code>; otherwise metrics aren’t available to those it applies to. A metric filter replaces
+          the filter for metrics, so it can let through series the filter alone would keep out.
         </>,
       )}
       {field(

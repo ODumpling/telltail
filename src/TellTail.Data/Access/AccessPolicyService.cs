@@ -524,11 +524,16 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
             }
         }
 
-        if (policy.MetricFilter is { } metricFilter)
+        // Blank as AccessScope.Of reads it: none.
+        if (!string.IsNullOrWhiteSpace(policy.MetricFilter))
         {
             try
             {
-                _ = AccessScope.ParseMetricFilter(metricFilter);
+                _ = AccessScope.ParseMetricFilter(policy.MetricFilter);
+            }
+            catch (TqlException ex) when (ex.Message == AccessScope.MetricFilterTimeRefused)
+            {
+                return "Its metric filter reads the time, which can't be applied to metrics: an Admin must remove that condition.";
             }
             catch (TqlException ex)
             {

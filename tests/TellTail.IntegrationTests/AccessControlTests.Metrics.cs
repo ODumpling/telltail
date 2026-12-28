@@ -257,7 +257,7 @@ public sealed partial class AccessControlTests
         foreach (var allowed in new[]
         {
             "tenant = 'a'", "`http.route` like '/api/%'", "@Name like 'http.%'", "@Service = 'api' and @Environment = 'prod'",
-            "has(@Resource.k8s.pod) or tenant in ['a', 'b'] or lower(tenant) = 'c'", "typeof(code) = 'number' and code >= 500",
+            "has(@Resource.k8s.pod) or tenant in ['a', 'b'] or lower(tenant) = 'c'", "typeof(code) = 'number' and code >= 500", "tags[?] = 'a'",
         })
         {
             Assert.NotNull(AccessScope.ParseMetricFilter(allowed));
@@ -296,6 +296,10 @@ public sealed partial class AccessControlTests
         var broken = Of((null, "hour_of_day(@Timestamp) < 12"));
         Assert.NotNull(broken.Problem);
         Assert.False(broken.Permits(AccessNeed.Scoped, []));
+        // The Admin is told which (council r1); a blank one is none, as the scope reads it.
+        Assert.StartsWith("Its metric filter reads the time", TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "hour_of_day(@Timestamp) < 12" }), StringComparison.Ordinal);
+        Assert.StartsWith("Its metric filter no longer parses", TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "tenant = " }), StringComparison.Ordinal);
+        Assert.Null(TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "  " }));
 
         // A policy without a metric filter keeps the key it had before metric filters: what was read through it (alert
         // rules' groups and history) stays shown. One with a metric filter has another, and a change of it another again.
@@ -375,6 +379,8 @@ public sealed partial class AccessControlTests
         await AssertInvalidAsync(new { name = "Query", metricFilter = "metric sum(cpu)" }, "metricFilter", "not a select, piped or metric query");
         await AssertInvalidAsync(new { name = "Broken", metricFilter = "tenant = " }, "metricFilter");
         await PolicyAsync(new { name = "Fine", metricFilter = "  `http.route` like '/api/%' and @Name = 'requests'  " });
+        // It may read a name the policy hides: the series carrying it are left out anyway (council r1).
+        await PolicyAsync(new { name = "Hidden", hiddenAttributes = new[] { "Email" }, metricFilter = "Email = 'x' or host = 'a'" });
     }
 
     private static async Task<string> MetricRowsAsync(HttpClient client, string query)
