@@ -8,7 +8,9 @@ namespace TellTail.Data.Access;
 /// <summary>
 /// An access policy as submitted for create or update; null lists are empty. <c>Version</c> (update): the one read, or
 /// null to overwrite. <c>LookUpGroupsAgain</c>: look up the SID of every <c>DOMAIN\Group</c> name listed, also of those
-/// the policy already holds (which are otherwise kept as they were looked up, #403).
+/// the policy already holds (which are otherwise kept as they were looked up, #403). <c>MetricFilter</c> (#428): a string,
+/// or JSON null for none; left out, an update keeps the policy's own (a client from before metric filters, such as a web
+/// app still open from before an upgrade, must not remove one: that could let its callers read more metrics).
 /// </summary>
 public sealed record AccessPolicyInput(
     string? Name,
@@ -21,7 +23,7 @@ public sealed record AccessPolicyInput(
     int? Version = null,
     IReadOnlyList<string>? Groups = null,
     bool? LookUpGroupsAgain = null,
-    string? MetricFilter = null);
+    System.Text.Json.JsonElement MetricFilter = default);
 
 /// <summary>
 /// Validates and stores access policies (<see cref="AccessPolicy"/>), and works out the <see cref="AccessScope"/> a
@@ -325,7 +327,24 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
             }
         }
 
-        var metricFilter = string.IsNullOrWhiteSpace(input.MetricFilter) ? null : input.MetricFilter.Trim();
+        // Left out (Undefined): the policy's own, none for a new one.
+        var metricFilter = policy.MetricFilter;
+        switch (input.MetricFilter.ValueKind)
+        {
+            case System.Text.Json.JsonValueKind.Undefined:
+                break;
+            case System.Text.Json.JsonValueKind.Null:
+                metricFilter = null;
+                break;
+            case System.Text.Json.JsonValueKind.String:
+                var text = input.MetricFilter.GetString();
+                metricFilter = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+                break;
+            default:
+                errors["metricFilter"] = ["Enter a TQL filter, or null for none."];
+                break;
+        }
+
         if (metricFilter is not null)
         {
             try

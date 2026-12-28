@@ -1177,6 +1177,47 @@ public sealed class ReportTests : IAsyncDisposable
 
     private static string Csv(MimeKit.MimeMessage message) => Encoding.UTF8.GetString(FakeReportMailer.Attachment(message).Content);
 
+    // Council r1 (Sol), #428: an owner whose policy has only a metric filter gets the series it allows in a query report,
+    // never another tenant's, and a dashboard's metric panel reads through it rather than failing.
+    [Fact]
+    public async Task A_metric_report_holds_only_the_series_its_owners_metric_filter_allows()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var policy = await _admin.PostAsJsonAsync("/api/access-policies", new { name = "Tenant a", metricFilter = "tenant = 'a'", roles = new[] { Role.Editor } }, Ct);
+        Assert.True(policy.StatusCode == HttpStatusCode.Created, await policy.Content.ReadAsStringAsync(Ct));
+        var at = DateTimeOffset.UtcNow.AddMinutes(-5);
+        MetricPoint Cpu(string tenant, double value) => new()
+        {
+            Name = "cpu",
+            Type = MetricType.Gauge,
+            Timestamp = at,
+            Value = value,
+            Service = "api",
+            Resource = new Dictionary<string, string> { ["service.name"] = "api" },
+            Attributes = new Dictionary<string, JsonElement> { ["tenant"] = JsonSerializer.SerializeToElement(tenant) },
+            IngestedAt = at,
+        };
+        await _server.Services.GetRequiredService<IMetricStore>().AppendAsync([Cpu("a", 2), Cpu("b", 100)], Ct);
+
+        var cpu = await CreateAsync(QueryReport("metric sum(cpu) group by tenant", title: "CPU"), editor);
+        Assert.Equal("sent", (await SendAsync(cpu.Id)).Status);
+        var csv = Csv(Sent());
+        Assert.Contains("a,2", csv, StringComparison.Ordinal);
+        Assert.DoesNotContain("100", csv, StringComparison.Ordinal);
+
+        var dashboard = await _admin.PostAsJsonAsync(
+            "/api/dashboards",
+            new { title = "CPU", panels = new[] { new { title = "Tenants", query = "metric sum(cpu) group by tenant", visualization = "table", width = 6, height = 2 } } },
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, dashboard.StatusCode);
+        var shown = await CreateAsync(DashboardReport((await dashboard.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32()), editor);
+        var sent = await SendAsync(shown.Id);
+        Assert.Equal("sent", sent.Status);
+        // Its metric panel reads through the metric filter (the scoped reader the query report used), not refused.
+        Assert.Null(sent.Error);
+        Sent();
+    }
+
     [Fact]
     public async Task A_report_holds_only_what_its_owner_may_read()
     {

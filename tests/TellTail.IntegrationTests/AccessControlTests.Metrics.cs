@@ -219,6 +219,54 @@ public sealed partial class AccessControlTests
         Assert.Equal([51], admin.Values);
     }
 
+    // Council r1 (Sol), #428: a metric anomaly rule of a user whose policy has only a metric filter learns its baseline, and
+    // charts its groups and values, from that filter's series only.
+    [Fact]
+    public async Task A_metric_anomaly_baseline_and_chart_hold_only_the_metric_filters_series()
+    {
+        var end = AnomalyHistory.Floor(DateTimeOffset.UtcNow, TimeSpan.FromHours(1)).AddHours(-1);
+        MetricPoint Cpu(DateTimeOffset at, string tenant, double value) => new()
+        {
+            Name = "cpu",
+            Type = MetricType.Gauge,
+            Timestamp = at,
+            Value = value,
+            Service = "api",
+            Resource = new Dictionary<string, string> { ["service.name"] = "api" },
+            Attributes = new Dictionary<string, JsonElement> { ["tenant"] = JsonSerializer.SerializeToElement(tenant) },
+            IngestedAt = at,
+        };
+        await _server.Services.GetRequiredService<IMetricStore>().AppendAsync(
+            [.. Enumerable.Range(1, 8 * 24).Select(h => end.AddHours(-h).AddMinutes(1)).SelectMany(at => new[] { Cpu(at, "a", 1), Cpu(at, "b", 50) })],
+            Ct);
+        await PolicyAsync(new { name = "Tenant a", metricFilter = "tenant = 'a'", roles = new[] { Role.Editor } });
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var id = await CreateAlertAsync(editor, new
+        {
+            title = "CPU",
+            query = "metric sum(cpu) group by tenant",
+            window = "1h",
+            interval = "1m",
+            suppressFor = "0s",
+            channelIds = Array.Empty<int>(),
+            anomaly = new { sensitivity = 3, direction = "both", minHistory = "1d" },
+        });
+        using (var scope = _server.Services.CreateScope())
+        {
+            Assert.True(await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().RefreshAsync(id, end, Ct));
+        }
+
+        var chart = await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/anomaly?days=3", Ct);
+        Assert.Equal(["tenant = a"], chart.GetProperty("groups").EnumerateArray().Select(g => g.GetProperty("name").GetString()));
+        List<double> Distinct(string series) =>
+        [
+            .. chart.GetProperty("points").GetProperty(series).EnumerateArray()
+                .Where(v => v.ValueKind == JsonValueKind.Number && v.GetDouble() > 0).Select(v => Math.Round(v.GetDouble(), 6)).Distinct(),
+        ];
+        Assert.Equal([1], Distinct("values"));
+        Assert.Equal([1], Distinct("expected"));
+    }
+
     // Council r4: an event rule's chart too, once its user's policy hides an attribute its query reads: a 400 naming it.
     [Fact]
     public async Task An_event_anomaly_chart_is_refused_once_a_policy_hides_what_it_reads()
@@ -354,9 +402,18 @@ public sealed partial class AccessControlTests
         await _server.Services.GetRequiredService<AlertRunner>().EvaluateAsync(alert, T0.AddSeconds(30), Ct);
         Assert.Equal(2, (await AlertStateAsync(_admin, alert)).GetProperty("lastValue").GetDouble());
 
-        // Without the metric filter, the attribute filter keeps metrics from them again.
+        // An update that leaves metricFilter out (a client from before it) keeps it (council r1, Sol).
+        var renamed = await _admin.PutAsJsonAsync(
+            $"/api/access-policies/{id}", new { name = "Host A", filter = "Tenant = 'a'", hiddenAttributes = new[] { "Email" }, roles = new[] { Role.Viewer, Role.Editor } }, Ct);
+        Assert.True(renamed.IsSuccessStatusCode, await renamed.Content.ReadAsStringAsync(Ct));
+        Assert.Equal("host = 'a'", (await renamed.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("metricFilter").GetString());
+        Assert.Equal("[[2]]", await MetricRowsAsync(viewer, "metric sum(cpu)"));
+
+        // Without the metric filter (null), the attribute filter keeps metrics from them again.
         var updated = await _admin.PutAsJsonAsync(
-            $"/api/access-policies/{id}", new { name = "Host a", filter = "Tenant = 'a'", hiddenAttributes = new[] { "Email" }, roles = new[] { Role.Viewer, Role.Editor } }, Ct);
+            $"/api/access-policies/{id}",
+            new { name = "Host a", filter = "Tenant = 'a'", metricFilter = (string?)null, hiddenAttributes = new[] { "Email" }, roles = new[] { Role.Viewer, Role.Editor } },
+            Ct);
         Assert.True(updated.IsSuccessStatusCode, await updated.Content.ReadAsStringAsync(Ct));
         Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync($"/api/metrics?{Range}", Ct)).StatusCode);
         await AssertAlertRefusedAsync(editor, rule, AlertRuleService.MetricsDenied);
@@ -378,6 +435,7 @@ public sealed partial class AccessControlTests
         await AssertInvalidAsync(new { name = "Now", metricFilter = "@Timestamp > now()" }, "metricFilter");
         await AssertInvalidAsync(new { name = "Query", metricFilter = "metric sum(cpu)" }, "metricFilter", "not a select, piped or metric query");
         await AssertInvalidAsync(new { name = "Broken", metricFilter = "tenant = " }, "metricFilter");
+        await AssertInvalidAsync(new { name = "Number", metricFilter = 5 }, "metricFilter", "Enter a TQL filter, or null for none.");
         await PolicyAsync(new { name = "Fine", metricFilter = "  `http.route` like '/api/%' and @Name = 'requests'  " });
         // It may read a name the policy hides: the series carrying it are left out anyway (council r1).
         await PolicyAsync(new { name = "Hidden", hiddenAttributes = new[] { "Email" }, metricFilter = "Email = 'x' or host = 'a'" });
