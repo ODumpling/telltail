@@ -22,7 +22,13 @@ namespace TellTail.Server;
 /// goes for the reports that use one (<see cref="ReportAccess"/>), which these ask too.
 /// </summary>
 public sealed class AlertAccess(
-    RequestAccessScope access, AccessPolicyService policies, MetadataDbContext db, IHttpContextAccessor http, ReportAccess reports, CaseMappingSource caseMapping)
+    RequestAccessScope access,
+    AccessPolicyService policies,
+    MetadataDbContext db,
+    IHttpContextAccessor http,
+    ReportAccess reports,
+    CaseMappingSource caseMapping,
+    ILogger<AlertAccess> logger)
 {
     /// <summary>What refusing a change to a channel says.</summary>
     public const string ChannelDenied =
@@ -57,18 +63,43 @@ public sealed class AlertAccess(
 
         var runners = await RunnersAsync(rules.Select(r => r.RunAsUserId), cancellationToken);
         var views = new List<AlertView>();
+        var keys = new Dictionary<string, string?>(StringComparer.Ordinal);
         foreach (var rule in rules)
         {
             if (ScopeSeen(caller, runners, rule.RunAsUserId) is { } scope)
             {
                 // Kept under the scope's key on this store (AlertScopes.KeyOfAsync).
-                var key = await AlertScopes.KeyOfAsync(caseMapping, scope, cancellationToken);
+                if (!keys.TryGetValue(scope.Key, out var key))
+                {
+                    keys[scope.Key] = key = await KeyAsync(scope, cancellationToken);
+                }
+
                 AlertScopes.ShowOnly(rule, key);
                 views.Add(new AlertView(rule, scope, key));
             }
         }
 
         return views;
+    }
+
+    /// <summary>How long a caller waits for the store to say how it changes case before a rule is shown without its state.</summary>
+    private static readonly TimeSpan CaseMappingWait = TimeSpan.FromSeconds(5);
+
+    // The key of what scope reads on this store; when the store can't say how it changes case (soon enough), one no data
+    // is kept under (AlertScopes.UnknownKey): the rule is shown, muted, edited or deleted as ever, without its state,
+    // rather than refused, as these read no telemetry.
+    private async Task<string?> KeyAsync(AccessScope scope, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await AlertScopes.KeyOfAsync(caseMapping, scope, cancellationToken).WaitAsync(CaseMappingWait, cancellationToken);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
+        {
+            // The store's message may name its server: logged, never shown.
+            logger.LogWarning(ex, "Couldn't read how the event store changes case; alert rules are shown without their state");
+            return AlertScopes.UnknownKey;
+        }
     }
 
     /// <summary>What the caller may see of <paramref name="rule"/> (not tracked); null when nothing (or there is no such rule).</summary>

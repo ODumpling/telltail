@@ -36,8 +36,33 @@ public sealed partial class ClickHouseEventStore
     internal TimeSpan CaseMappingRetryAfter { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// How long a mapping read is used before it is read again in the background (it is used meanwhile): an upgraded
+    /// server's Unicode data reaches every node within this, without a restart. A mapping read again with the same
+    /// <see cref="CaseMapping.Key"/> stays the one returned.
+    /// </summary>
+    internal TimeSpan CaseMappingRefreshAfter { get; set; } = TimeSpan.FromMinutes(10);
+
+    // The background read again of a mapping in use, while one runs; when the one in use was read.
+    private Task? _caseMappingRefresh;
+    private long _caseMappingReadAt;
+
+    /// <summary>The background read again of the mapping, while one runs (for tests).</summary>
+    internal Task? CaseMappingRefresh
+    {
+        get
+        {
+            lock (_caseMappingLock)
+            {
+                return _caseMappingRefresh;
+            }
+        }
+    }
+
+    /// <summary>
     /// How this server changes case for <c>ci_contains</c>, <c>lower()</c> and <c>upper()</c> (<c>lowerUTF8</c> and
-    /// <c>upperUTF8</c>, whose Unicode data comes with the server build). Read once, when first needed; a failed read is tried again after 30 s. Fails with an
+    /// <c>upperUTF8</c>, whose Unicode data comes with the server build). Read when first needed, and again in the
+    /// background every <see cref="CaseMappingRefreshAfter"/> (an upgraded server may change case otherwise, and with it
+    /// <see cref="CaseMapping.Key"/>); a failed first read is tried again after 30 s. Fails with an
     /// <see cref="InvalidOperationException"/> whose message is for the server log (it may name the server).
     /// </summary>
     public Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default)
@@ -45,6 +70,15 @@ public sealed partial class ClickHouseEventStore
         Task<CaseMapping> read;
         lock (_caseMappingLock)
         {
+            if (_caseMapping is { IsCompletedSuccessfully: true } && _caseMappingRefresh is null
+                && Stopwatch.GetElapsedTime(Interlocked.Read(ref _caseMappingReadAt)) >= CaseMappingRefreshAfter)
+            {
+                using (ExecutionContext.SuppressFlow())
+                {
+                    _caseMappingRefresh = Task.Run(RefreshCaseMappingAsync, CancellationToken.None);
+                }
+            }
+
             // (A read fails with an exception, never canceled; IsCanceled is a guard.)
             if (_caseMapping is null
                 || (_caseMapping.IsFaulted || _caseMapping.IsCanceled) && Stopwatch.GetElapsedTime(Interlocked.Read(ref _caseMappingFailedAt)) >= CaseMappingRetryAfter)
@@ -63,6 +97,31 @@ public sealed partial class ClickHouseEventStore
         }
 
         return read.WaitAsync(cancellationToken);
+    }
+
+    // Reads the mapping in use again: another one (another Key) replaces it; the same, or a failed read, leaves it.
+    private async Task RefreshCaseMappingAsync()
+    {
+        CaseMapping? fresh = null;
+        try
+        {
+            fresh = await ReadCaseMappingAsync();
+        }
+        catch (InvalidOperationException)
+        {
+            // Tried again after the refresh interval; the mapping in use stays.
+        }
+
+        lock (_caseMappingLock)
+        {
+            if (fresh is not null && _caseMapping is { IsCompletedSuccessfully: true } current && current.Result.Key != fresh.Key)
+            {
+                _caseMapping = Task.FromResult(fresh);
+            }
+
+            Interlocked.Exchange(ref _caseMappingReadAt, Stopwatch.GetTimestamp());
+            _caseMappingRefresh = null;
+        }
     }
 
     private async Task<CaseMapping> ReadCaseMappingAsync()
@@ -113,6 +172,7 @@ public sealed partial class ClickHouseEventStore
             // The deadline bounds the wait and ends the read: the query is killed on the server, and a body that has
             // stalled is read with the token (ClickHouseHttp), so the read fails and its connection closes.
             var (lower, upper) = await read.WaitAsync(token);
+            Interlocked.Exchange(ref _caseMappingReadAt, Stopwatch.GetTimestamp());
             return CaseMapping.FromCodePoints("clickhouse", lower, upper);
         }
         catch (Exception ex)

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -19,64 +20,13 @@ public sealed partial class AccessControlTests
     // How the store says it changes case (StoreCase): the embedded store's unless a test says otherwise.
     private volatile CaseMapping _storeCase = CaseMapping.Embedded;
 
-    // A server store whose Unicode data lower-cases Garay (Unicode 16), as ClickHouse 25.8's does; reversed, the same
-    // mapping as read again (after a restart, or by another node), listed in another order.
-    private static CaseMapping Garay(bool reversed = false)
-    {
-        KeyValuePair<int, string>[] lower = [KeyValuePair.Create(0x10D50, "\U00010D70"), KeyValuePair.Create(0x10D51, "\U00010D71")];
-        return CaseMapping.FromCodePoints("clickhouse", reversed ? lower.Reverse() : lower, []);
-    }
-
-    [Fact]
-    public void A_scopes_key_names_the_store_only_when_its_filters_change_case()
-    {
-        AccessScope Of(string? filter) => AccessScope.Of([new AccessRule(1, "P", filter, ["Email"])]);
-        foreach (var filter in new[] { "@Service ci_contains 'API'", "lower(Tenant) = 'a'", "upper(@Resource.host) = 'H1'", "@Service = 'api' and Tenant search 'a'" })
-        {
-            var scope = Of(filter);
-            Assert.True(scope.ChangesCase, filter);
-            Assert.Throws<ArgumentNullException>(() => scope.KeyOn(null));
-            Assert.Equal(AccessScope.KeyLength, scope.KeyOn(Garay()).Length);
-            Assert.Equal(scope.KeyOn(Garay()), scope.KeyOn(Garay(reversed: true)));
-            Assert.Equal(scope.KeyOn(CaseMapping.Embedded), Of(filter).KeyOn(CaseMapping.Embedded));
-            Assert.Equal(4, new[] { scope.Key, scope.KeyOn(CaseMapping.Embedded), scope.KeyOn(Garay()), scope.KeyOn(CaseMapping.FromCodePoints("other", [], [])) }.Distinct().Count());
-        }
-
-        foreach (var filter in new[] { null, "@Service = 'api'", "Tenant like 'a%' and @Service in ['api', 'web']" })
-        {
-            var scope = Of(filter);
-            Assert.False(scope.ChangesCase, filter);
-            Assert.Equal([scope.Key], new[] { scope.KeyOn(null), scope.KeyOn(CaseMapping.Embedded), scope.KeyOn(Garay()) }.Distinct());
-        }
-
-        Assert.Equal("", AccessScope.Unrestricted.KeyOn(null));
-    }
-
-    [Fact]
-    public void A_case_mappings_key_is_its_stores_kind_and_what_it_maps()
-    {
-        Assert.Matches("^embedded:[0-9a-f]{32}$", CaseMapping.Embedded.Key);
-        Assert.Matches("^clickhouse:[0-9a-f]{32}$", Garay().Key);
-        Assert.Equal(Garay().Key, Garay(reversed: true).Key);
-        // ASCII and code points it doesn't change aren't part of it; what it maps to, the direction and the kind are.
-        var plain = CaseMapping.FromCodePoints("clickhouse", [], []);
-        Assert.Equal(plain.Key, CaseMapping.FromCodePoints("clickhouse", [KeyValuePair.Create((int)'A', "a")], []).Key);
-        string[] keys =
-        [
-            plain.Key,
-            Garay().Key,
-            CaseMapping.FromCodePoints("clickhouse", [KeyValuePair.Create(0x10D50, "\U00010D70")], []).Key,
-            CaseMapping.FromCodePoints("clickhouse", [KeyValuePair.Create(0x10D50, "\U00010D71")], []).Key,
-            CaseMapping.FromCodePoints("clickhouse", [], [KeyValuePair.Create(0x10D50, "\U00010D70")]).Key,
-            CaseMapping.FromCodePoints("other", [], []).Key,
-        ];
-        Assert.Equal(keys.Length, keys.Distinct().Count());
-    }
+    // Whether the store fails to say how it changes case (as ClickHouse does when it can't answer).
+    private volatile bool _storeCaseFails;
 
     [Fact]
     public async Task Another_store_starts_afresh_what_rules_read_through_policies_that_change_case_as_other_policies_do()
     {
-        _storeCase = Garay();
+        _storeCase = CaseMappingTests.Garay();
         await SeedAsync();
         await AppendMetricsAsync();
         // A week and a day of one api event an hour, for an anomaly rule's baseline.
@@ -108,8 +58,10 @@ public sealed partial class AccessControlTests
         });
         var vics = await CreateAlertAsync(vic, new Rule("Vic's", "Tenant = 'a'"));
         var errors = await CreateAlertAsync(vic, new { title = "New errors", kind = "errorGroups", interval = "1m", channelIds = Array.Empty<int>() });
+        // And an Admin's, which reads everything on any store.
+        var admins = await CreateAlertAsync(_admin, new Rule("Admin's", "Tenant ci_contains 'A'"));
         int[] eds = [events, grouped, metric];
-        int[] all = [.. eds, anomaly, vics, errors];
+        int[] all = [.. eds, anomaly, vics, errors, admins];
         async Task EvaluateAsync(DateTimeOffset at)
         {
             foreach (var id in all)
@@ -149,6 +101,7 @@ public sealed partial class AccessControlTests
         Assert.True(await LearnAsync());
         var (keys, basis) = (await KeysAsync(), await BasisAsync());
         Assert.All(eds.Append(anomaly).Append(vics), id => Assert.NotNull(keys[id]));
+        Assert.Null(keys[admins]);
         foreach (var id in eds)
         {
             await AssertSeenAsync(ed, id, T0.AddSeconds(30));
@@ -157,7 +110,7 @@ public sealed partial class AccessControlTests
         Assert.Equal(2, (await GroupsAsync(ed, grouped)).Count);
 
         // The same store read again (a restart, another node): nothing starts afresh.
-        _storeCase = Garay(reversed: true);
+        _storeCase = CaseMappingTests.Garay(reversed: true);
         await EvaluateAsync(T0.AddSeconds(35));
         Assert.True(await LearnAsync());
         Assert.Equal(keys, await KeysAsync());
@@ -189,7 +142,7 @@ public sealed partial class AccessControlTests
         await EvaluateAsync(T0.AddSeconds(40));
         var after = await KeysAsync();
         Assert.All(eds.Append(anomaly), id => Assert.NotEqual(keys[id], after[id]));
-        Assert.Equal((keys[vics], keys[errors]), (after[vics], after[errors]));
+        Assert.Equal((keys[vics], keys[errors], (string?)null), (after[vics], after[errors], after[admins]));
         foreach (var id in eds)
         {
             var state = await AlertStateAsync(ed, id);
@@ -203,7 +156,103 @@ public sealed partial class AccessControlTests
         await AssertSeenAsync(vic, vics, T0.AddSeconds(30));
     }
 
-    // The embedded store, saying it changes case as caseMapping does.
+    [Fact]
+    public async Task A_store_that_cant_say_how_it_changes_case_fails_evaluations_but_not_views_saves_or_tests()
+    {
+        _storeCase = CaseMappingTests.Garay();
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        const string Filter = "@Service ci_contains 'API'";
+        var policy = await PolicyAsync(new { name = "API", filter = Filter, roles = Array.Empty<string>(), userIds = new[] { edId } });
+        var ed = await SignInAsync("ed");
+        var hook = await AlertTests.CreateChannel(_admin, "Hook", "webhook", receiver.Url + "/hook");
+        var id = await CreateAlertAsync(ed, new Rule("Events", "Tenant = 'a' or Tenant = 'b'", hook));
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+        var key = await RunScopeKeyAsync(id);
+
+        _storeCaseFails = true;
+
+        // An evaluation fails; the rule's state stays what it read, under the key it was read through.
+        await Runner.EvaluateAsync(id, T0.AddSeconds(40), Ct);
+        var state = await AlertStateAsync(_admin, id);
+        Assert.Equal(("firing", 2d), (state.GetProperty("status").GetString(), state.GetProperty("lastValue").GetDouble()));
+        Assert.Equal(JsonValueKind.String, state.GetProperty("lastError").ValueKind);
+        Assert.Equal(key, await RunScopeKeyAsync(id));
+
+        // Ed is shown the rule without its state (nothing tells which state is of what ed's policy reads here), and still
+        // mutes it, tests its channels and saves another; the new one's state is keyed when it is first evaluated.
+        state = await AlertStateAsync(ed, id);
+        Assert.Equal(("ok", JsonValueKind.Null), (state.GetProperty("status").GetString(), state.GetProperty("lastValue").ValueKind));
+        Assert.Empty(await HistoryAsync(ed, id));
+        Assert.Contains((await ed.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray(), r => r.GetProperty("id").GetInt32() == id);
+        (await ed.PutAsJsonAsync($"/api/alerts/{id}/muted", new { muted = true }, Ct)).EnsureSuccessStatusCode();
+        (await ed.PutAsJsonAsync($"/api/alerts/{id}/muted", new { muted = false }, Ct)).EnsureSuccessStatusCode();
+        (await ed.PostAsync($"/api/alerts/{id}/test", null, Ct)).EnsureSuccessStatusCode();
+        var second = await CreateAlertAsync(ed, new Rule("Second", "Tenant = 'a'"));
+        Assert.Equal(AccessScope.Of([new AccessRule(policy, "API", Filter, [])]).Key, await RunScopeKeyAsync(second));
+
+        // The store says again: both read through the same key, and ed sees what was read through it (the test too).
+        _storeCaseFails = false;
+        await Runner.EvaluateAsync(id, T0.AddSeconds(50), Ct);
+        await Runner.EvaluateAsync(second, T0.AddSeconds(50), Ct);
+        Assert.Equal((key, key), (await RunScopeKeyAsync(id), await RunScopeKeyAsync(second)));
+        state = await AlertStateAsync(ed, id);
+        Assert.Equal(("firing", T0.AddSeconds(30)), (state.GetProperty("status").GetString(), state.GetProperty("firingSince").GetDateTimeOffset()));
+        Assert.Contains(await HistoryAsync(ed, id), e => e.Kind == "test");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_retry_stops_once_the_store_changes_case_otherwise_or_cant_say_how(bool cantSay)
+    {
+        _storeCase = CaseMappingTests.Garay();
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        await PolicyAsync(new { name = "API", filter = "@Service ci_contains 'API'", roles = Array.Empty<string>(), userIds = new[] { edId } });
+        var hook = await AlertTests.CreateChannel(_admin, "Hook", "webhook", receiver.Url + "/hook");
+        var id = await CreateAlertAsync(await SignInAsync("ed"), new Rule("Api", "Tenant = 'a' or Tenant = 'b'", hook));
+        receiver.OnDelivery = _ =>
+        {
+            if (receiver.Deliveries.Count > 1)
+            {
+                return Task.FromResult<HttpStatusCode?>(null);
+            }
+
+            if (cantSay)
+            {
+                _storeCaseFails = true;
+            }
+            else
+            {
+                _storeCase = CaseMapping.Embedded;
+            }
+
+            return Task.FromResult<HttpStatusCode?>(HttpStatusCode.ServiceUnavailable);
+        };
+
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+
+        Assert.Single(receiver.Deliveries);
+        Assert.Equal("Hook: HTTP 503: nope 503 (not retried: what the rule's user may read changed)", (await HistoryAsync(_admin, id))[0].Detail);
+
+        // The next evaluation (on a store that says how it changes case) sends what it reads then.
+        _storeCaseFails = false;
+        await Runner.EvaluateAsync(id, T0.AddSeconds(40), Ct);
+        Assert.Equal(["firing", "firing"], Statuses(receiver));
+    }
+
+    private async Task<string?> RunScopeKeyAsync(int id)
+    {
+        using var scope = _server.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertRules.AsNoTracking()
+            .Where(r => r.Id == id).Select(r => r.RunScopeKey).SingleAsync(Ct);
+    }
+
+    // The embedded store, saying it changes case as caseMapping does. Every reader of the class reads through it, so it
+    // forwards every member of IEventQuery (a new one must be forwarded too).
     private sealed class StoreCase(DuckDbEventStore store, Func<CaseMapping> caseMapping) : IEventQuery
     {
         public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
@@ -215,7 +264,17 @@ public sealed partial class AccessControlTests
         public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
             store.ListPropertiesAsync(sampleSize, cancellationToken);
 
-        public Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default) => Task.FromResult(caseMapping());
+        public Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                return Task.FromResult(caseMapping());
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Task.FromException<CaseMapping>(ex);
+            }
+        }
 
         public Task<EventUsage> UsageAsync(EventUsageQuery query, CancellationToken cancellationToken = default) =>
             store.UsageAsync(query, cancellationToken);

@@ -122,6 +122,15 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.NotSame(mapping, again);
         Assert.Equal(mapping.Key, again.Key);
         Assert.NotEqual(CaseMapping.Embedded.Key, mapping.Key);
+
+        // Read again in the background once in a while (an upgraded server may change case otherwise): meanwhile, and once
+        // it reads the same mapping, the one in use stays the one returned.
+        store.CaseMappingRefreshAfter = TimeSpan.Zero;
+        Assert.Same(mapping, await store.CaseMappingAsync(Ct));
+        await (store.CaseMappingRefresh ?? Task.CompletedTask);
+        store.CaseMappingRefreshAfter = TimeSpan.FromHours(1);
+        Assert.Same(mapping, await store.CaseMappingAsync(Ct));
+        Assert.Null(store.CaseMappingRefresh);
     }
 
     [Fact]

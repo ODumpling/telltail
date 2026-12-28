@@ -99,11 +99,11 @@ public static class AlertScopes
 
     /// <summary>
     /// What <see cref="AlertRule.RunScopeKey"/> records for <paramref name="scope"/> on the store whose case mapping
-    /// <paramref name="caseMapping"/> reads: null for
-    /// everything; else what its policies say and, when their filters change case, how the store does (#432,
-    /// <see cref="CaseMappingSource.ScopeKeyAsync"/>). So a store that may let other rows through the same policies (one migrated
-    /// to, or whose Unicode data changed) starts the rule's state, groups, history and baselines afresh, as other policies
-    /// do; a restart, another node or an upgrade that changes neither keeps them.
+    /// <paramref name="caseMapping"/> reads: null for everything; else what its policies say and, when their filters change
+    /// case, how the store does (#432, <see cref="CaseMappingSource.ScopeKeyAsync"/>). So a store that may let other rows
+    /// through the same policies (one migrated to, or whose Unicode data changed) starts the rule's state, groups, history
+    /// and baselines afresh, as other policies do; a restart, another node or an upgrade that changes neither keeps them.
+    /// Fails as <see cref="Core.Events.IEventQuery.CaseMappingAsync"/> does.
     /// </summary>
     public static async Task<string?> KeyOfAsync(CaseMappingSource caseMapping, AccessScope scope, CancellationToken cancellationToken)
     {
@@ -111,6 +111,12 @@ public static class AlertScopes
         ArgumentNullException.ThrowIfNull(scope);
         return scope.IsRestricted ? await caseMapping.ScopeKeyAsync(scope, cancellationToken) : null;
     }
+
+    /// <summary>
+    /// The key of a scope whose key on the store couldn't be read (the store couldn't say how it changes case): no data is
+    /// ever kept under it (it isn't 32 hex digits), so whoever is shown a rule through it sees none of its state.
+    /// </summary>
+    public const string UnknownKey = "?";
 
     /// <summary>
     /// Records that <paramref name="rule"/>'s state is read through the scope <paramref name="key"/> (<see cref="KeyOfAsync"/>)

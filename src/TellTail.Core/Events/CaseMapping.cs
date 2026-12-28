@@ -46,8 +46,31 @@ public sealed partial class CaseMapping
         ArgumentNullException.ThrowIfNull(lower);
         ArgumentNullException.ThrowIfNull(upper);
         var (lowered, uppered) = (lower.Where(p => p.Key >= 0x80).ToFrozenDictionary(), upper.Where(p => p.Key >= 0x80).ToFrozenDictionary());
+        return new(KeyOf(store, lowered, uppered), lowered, uppered);
+    }
+
+    // The embedded tables' key: what they map, as a store's mapping is hashed (not how the runs encode it), so tables
+    // regenerated from a DuckDB that changes case otherwise get another key, and only those.
+    private static string EmbeddedKey() => KeyOf("embedded", Expand(LowerRuns.ToArray()), Expand(UpperRuns.ToArray()));
+
+    // Every code point a table's runs change, and what to.
+    private static IEnumerable<KeyValuePair<int, string>> Expand(int[] runs)
+    {
+        for (var i = 0; i < runs.Length; i += 4)
+        {
+            var (start, end, delta, stride) = (runs[i], runs[i + 1], runs[i + 2], runs[i + 3]);
+            for (var code = start; code <= end; code += stride)
+            {
+                yield return KeyValuePair.Create(code, char.ConvertFromUtf32(code + delta));
+            }
+        }
+    }
+
+    // The store's kind and its mapping (code points from U+0080, each once), hashed in code point order.
+    private static string KeyOf(string store, IEnumerable<KeyValuePair<int, string>> lower, IEnumerable<KeyValuePair<int, string>> upper)
+    {
         var text = new StringBuilder();
-        foreach (var mapping in new[] { lowered, uppered })
+        foreach (var mapping in new[] { lower, upper })
         {
             foreach (var (code, mapped) in mapping.OrderBy(p => p.Key))
             {
@@ -57,18 +80,8 @@ public sealed partial class CaseMapping
             text.Append('\u001d');
         }
 
-        return new(store + ":" + Hash(text.ToString()), lowered, uppered);
+        return store + ":" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())))[..32];
     }
-
-    // The embedded tables' runs, hashed: tables regenerated from a DuckDB that changes case otherwise get another key.
-    private static string EmbeddedKey()
-    {
-        var text = new StringBuilder();
-        text.AppendJoin(',', LowerRuns.ToArray()).Append('\u001d').AppendJoin(',', UpperRuns.ToArray());
-        return "embedded:" + Hash(text.ToString());
-    }
-
-    private static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..32];
 
     /// <summary>The lower-case form of <paramref name="text"/>; the same instance when nothing changes.</summary>
     public string ToLower(string text) => Map(text, _lower, LowerRuns, upper: false);

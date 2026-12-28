@@ -146,7 +146,7 @@ public sealed partial class AlertEvaluator(
         {
             // As the rule's user (AlertReads), on this store (AlertScopes.KeyOfAsync).
             var scope = await reads.ScopeAsync(rule, cancellationToken);
-            key = (true, await reads.KeyAsync(scope, cancellationToken));
+            key = (true, await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => reads.KeyAsync(scope, ct), cancellationToken));
             withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
             var (events, metrics) = (reads.Store.EventsFor(scope), reads.Store.MetricsFor(scope));
             if (AlertQuery.IsMetric(rule.Query))
@@ -266,7 +266,7 @@ public sealed partial class AlertEvaluator(
         try
         {
             var scope = await reads.ScopeAsync(rule, cancellationToken);
-            key = (true, await reads.KeyAsync(scope, cancellationToken));
+            key = (true, await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => reads.KeyAsync(scope, ct), cancellationToken));
             withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
             found = await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => errorGroups.FindAsync(rule, scope, now, ct), cancellationToken);
         }
@@ -367,11 +367,11 @@ public sealed partial class AlertEvaluator(
             withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
             try
             {
-                scopeKey = await reads.KeyAsync(scope, cancellationToken);
+                scopeKey = await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => reads.KeyAsync(scope, ct), cancellationToken);
             }
-            catch (InvalidOperationException)
+            catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
             {
-                // The store couldn't say how it changes case: the entry goes with the rule's state, as it holds nothing read.
+                // The store couldn't say (soon enough) how it changes case: the entry goes with the rule's state, as it holds nothing read.
             }
         }
         catch (AccessDeniedException)

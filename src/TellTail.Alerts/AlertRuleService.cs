@@ -447,9 +447,9 @@ public sealed class AlertRuleService(
     {
         try
         {
-            return await AlertScopes.KeyOfAsync(caseMapping, scope, cancellationToken);
+            return await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => AlertScopes.KeyOfAsync(caseMapping, scope, ct), cancellationToken);
         }
-        catch (InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
         {
             return scope.Key;
         }

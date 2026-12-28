@@ -56,7 +56,9 @@ public sealed partial class AccessControlTests : IAsyncDisposable
             {
                 services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(_policyReads));
                 // The embedded store, saying it changes case as _storeCase does (AccessControlTests.StoreKey).
-                services.ReadEventsWith(sp => new StoreCase(sp.GetRequiredService<DuckDbEventStore>(), () => _storeCase));
+                services.ReadEventsWith(sp => new StoreCase(
+                    sp.GetRequiredService<DuckDbEventStore>(),
+                    () => _storeCaseFails ? throw new InvalidOperationException("The store couldn't say how it changes case.") : _storeCase));
             });
         _admin = _server.CreateAuthenticatedClient();
     }
