@@ -60,7 +60,7 @@ public sealed record ReportOutcome(ReportRunStatus Status, string? Error, DateTi
 
     /// <summary>The error as <paramref name="caller"/> may see it: whole when the run read all they may, and nothing else.</summary>
     public string? ErrorFor(AccessScope caller) =>
-        Error is null || ScopeKey is null || !caller.IsRestricted || ScopeKey == AlertScopes.KeyOf(caller) ? Error : HiddenError;
+        Error is null || ScopeKey is null || !caller.IsRestricted || ScopeKey == caller.Key ? Error : HiddenError;
 }
 
 /// <summary>
@@ -234,7 +234,7 @@ public sealed partial class ReportRunner(
                 }
 
                 // Other policies: it is made again, as what they let its owner read now.
-                var sameAccess = reader is null || !ownerMay || (accessNow is not null && AlertScopes.KeyOf(accessNow) == AlertScopes.KeyOf(reader.Scope));
+                var sameAccess = reader is null || !ownerMay || (accessNow is not null && accessNow.Key == reader.Scope.Key);
                 if (current.Version == report.Version && sameAccess)
                 {
                     if (reader is not null && !ownerMay)
@@ -244,7 +244,7 @@ public sealed partial class ReportRunner(
                     }
 
                     making.Token.ThrowIfCancellationRequested();
-                    return await DeliverAsync(current, build, timeout.Token) with { ScopeKey = reader is null ? null : AlertScopes.KeyOf(reader.Scope) ?? Report.Everything };
+                    return await DeliverAsync(current, build, timeout.Token) with { ScopeKey = reader is null ? null : reader.Scope.IsRestricted ? reader.Scope.Key : Report.Everything };
                 }
             }
         }

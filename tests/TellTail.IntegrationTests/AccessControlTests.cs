@@ -51,7 +51,17 @@ public sealed partial class AccessControlTests : IAsyncDisposable
     public AccessControlTests()
     {
         _server = TellTailFactory.With(
-            AlertTests.Settings(), services => services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(_policyReads)));
+            AlertTests.Settings(),
+            services =>
+            {
+                services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(_policyReads));
+                // The embedded store, saying it changes case as _storeCase does, and now as _storeCaseNow does (when set),
+                // or later (_storeCasePending; AccessControlTests.StoreKey).
+                services.ReadEventsWith(sp => new StoreCase(
+                    sp.GetRequiredService<DuckDbEventStore>(),
+                    now => _storeCasePending?.Task ?? Task.FromResult(
+                        _storeCaseFails ? throw new InvalidOperationException("The store couldn't say how it changes case.") : now ? StoreCaseNow() : _storeCase)));
+            });
         _admin = _server.CreateAuthenticatedClient();
     }
 

@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Options;
 using TellTail.Core.Access;
+using TellTail.Core.Events;
 using TellTail.Data.Access;
 using TellTail.Data.Alerts;
 
@@ -19,7 +20,8 @@ public sealed class AlertRunAsOptions
 /// reading everything, as they did: <see cref="AlertRule.RunAsUserId"/> is then null). A rule saved with sign-in off (or
 /// before access policies) reads everything, as every rule does while sign-in is off (<see cref="AlertRunAsOptions"/>).
 /// </summary>
-public sealed class AlertReads(StoreReads store, AccessPolicyService policies, IOptions<AlertRunAsOptions> options)
+public sealed class AlertReads(
+    StoreReads store, CaseMappingSource caseMapping, AccessPolicyService policies, IOptions<AlertRunAsOptions> options, IOptions<QueryLimitOptions> limits)
 {
     /// <summary>The error of a rule whose user no longer exists.</summary>
     public const string RunnerGone = "This rule runs as a user who no longer exists: save it again to run it as you.";
@@ -30,6 +32,30 @@ public sealed class AlertReads(StoreReads store, AccessPolicyService policies, I
 
     /// <summary>The store's read services (read through a scope: <see cref="StoreReads.EventsFor"/>, ...).</summary>
     public StoreReads Store => store;
+
+    /// <summary>The key a rule's state read through <paramref name="scope"/> on this store is kept under (<see cref="AlertScopes.KeyOfAsync(CaseMappingSource, AccessScope, CancellationToken)"/>).</summary>
+    public Task<string?> KeyAsync(AccessScope scope, CancellationToken cancellationToken) => AlertScopes.KeyOfAsync(caseMapping, scope, cancellationToken);
+
+    /// <summary>
+    /// <see cref="KeyAsync(AccessScope, CancellationToken)"/> for state kept under <paramref name="kept"/>, as an evaluation or
+    /// a delivery reads it: another key, the store's doing, is checked against how it changes case now
+    /// (<see cref="AlertScopes.KeyOfAsync(CaseMappingSource, AccessScope, string?, CancellationToken)"/>); in the alert
+    /// timeout. Fails with an <see cref="InvalidOperationException"/> when the store can't say how it changes case, or
+    /// doesn't in time (not the rule's query running long).
+    /// </summary>
+    public async Task<string?> KeyAsync(AccessScope scope, string? kept, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => AlertScopes.KeyOfAsync(caseMapping, scope, kept, ct), cancellationToken);
+        }
+        catch (TimeoutException ex)
+        {
+            throw new InvalidOperationException(
+                $"The store didn't say within {limits.Value.AlertTimeout.TotalSeconds:0.#} s how it changes case, which the access policies of the user the rule runs as depend on.",
+                ex);
+        }
+    }
 
     /// <summary>The scope <paramref name="rule"/> reads through now; throws <see cref="AccessDeniedException"/> (<see cref="RunnerGone"/>) when its user is gone.</summary>
     public Task<AccessScope> ScopeAsync(AlertRule rule, CancellationToken cancellationToken) => ScopeAsync(rule.RunAsUserId, cancellationToken);
@@ -92,17 +118,43 @@ public static class AlertScopes
     /// not a recovery, as far as it can tell.
     /// </summary>
     public const string ScopeChangedReason =
-        "Not necessarily a recovery: what this rule reads changed (the access policies of the user it runs as, or that user), and it isn't met in what it reads now.";
+        "Not necessarily a recovery: what this rule reads changed (the access policies of the user it runs as, that user, or how the store changes case), and it isn't met in what it reads now.";
 
-    /// <summary>What <see cref="AlertRule.RunScopeKey"/> records for <paramref name="scope"/>: null for everything.</summary>
-    public static string? KeyOf(AccessScope scope)
+    /// <summary>
+    /// What <see cref="AlertRule.RunScopeKey"/> records for <paramref name="scope"/> on the store whose case mapping
+    /// <paramref name="caseMapping"/> reads: null for everything; else what its policies say and, when their filters change
+    /// case, how the store does (#432, <see cref="CaseMappingSource.ScopeKeyAsync(AccessScope, CancellationToken)"/>). So a store that may let other rows
+    /// through the same policies (one migrated to, or whose Unicode data changed) starts the rule's state, groups, history
+    /// and baselines afresh, as other policies do; a restart, another node or an upgrade that changes neither keeps them.
+    /// Fails as <see cref="Core.Events.IEventQuery.CaseMappingAsync"/> does.
+    /// </summary>
+    public static async Task<string?> KeyOfAsync(CaseMappingSource caseMapping, AccessScope scope, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(caseMapping);
         ArgumentNullException.ThrowIfNull(scope);
-        return scope.IsRestricted ? scope.Key : null;
+        return scope.IsRestricted ? await caseMapping.ScopeKeyAsync(scope, cancellationToken) : null;
     }
 
     /// <summary>
-    /// Records that <paramref name="rule"/>'s state is read through the scope <paramref name="key"/> (<see cref="KeyOf"/>)
+    /// <see cref="KeyOfAsync(CaseMappingSource, AccessScope, CancellationToken)"/> for state kept under <paramref name="kept"/>:
+    /// another key the store would start afresh is checked against how it changes case now
+    /// (<see cref="CaseMappingSource.ScopeKeyAsync(AccessScope, string?, CancellationToken)"/>).
+    /// </summary>
+    public static async Task<string?> KeyOfAsync(CaseMappingSource caseMapping, AccessScope scope, string? kept, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(caseMapping);
+        ArgumentNullException.ThrowIfNull(scope);
+        return scope.IsRestricted ? await caseMapping.ScopeKeyAsync(scope, kept, cancellationToken) : null;
+    }
+
+    /// <summary>
+    /// The key of a scope whose key on the store couldn't be read (the store couldn't say how it changes case): no data is
+    /// ever kept under it (it isn't 32 hex digits), so whoever is shown a rule through it sees none of its state.
+    /// </summary>
+    public const string UnknownKey = "?";
+
+    /// <summary>
+    /// Records that <paramref name="rule"/>'s state is read through the scope <paramref name="key"/> (<see cref="KeyOfAsync(CaseMappingSource, AccessScope, CancellationToken)"/>)
     /// from <paramref name="now"/> on. Returns whether it was read through another before.
     /// </summary>
     public static bool Enter(AlertRule rule, string? key, DateTimeOffset now)

@@ -128,7 +128,7 @@ public static class AlertEndpoints
         // Read as the rule reads now (its user's scope: for a restricted caller, the one they were let see it by), with the
         // baselines learned through that scope.
         var scope = view.Scope ?? await reads.ScopeAsync(rule, cancellationToken);
-        rule.RunScopeKey = AlertScopes.KeyOf(scope);
+        rule.RunScopeKey = view.Scope is null ? await access.KeyAsync(scope, cancellationToken) : view.ScopeKey;
         // Refused as reading it would be (a policy changed since: metrics refused, a name hidden), before the stored
         // baselines could answer with an empty or pending chart (council r3).
         if (query.Metric is { } metric)
@@ -230,6 +230,8 @@ public static class AlertEndpoints
         int id, string groupId, MuteRequest request, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db,
         CancellationToken cancellationToken)
     {
+        // Read before the transaction, which doesn't wait for the store (AlertAccess.ReadyAsync).
+        await access.ReadyAsync(id, cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view
@@ -251,6 +253,8 @@ public static class AlertEndpoints
     private static async Task<IResult> DeleteGroup(
         int id, string groupId, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // Read before the transaction, which doesn't wait for the store (AlertAccess.ReadyAsync).
+        await access.ReadyAsync(id, cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view
@@ -289,6 +293,8 @@ public static class AlertEndpoints
     {
         // A restricted Editor changes only rules they can see; the rule then runs as whoever saves it (RunAs in the answer).
         var runAs = await access.RunAsAsync(cancellationToken);
+        // Read before the transaction, which doesn't wait for the store (AlertAccess.ReadyAsync).
+        await access.ReadyAsync(id, cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is null)
@@ -322,6 +328,8 @@ public static class AlertEndpoints
     private static async Task<IResult> Mute(
         int id, MuteRequest request, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // Read before the transaction, which doesn't wait for the store (AlertAccess.ReadyAsync).
+        await access.ReadyAsync(id, cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is null

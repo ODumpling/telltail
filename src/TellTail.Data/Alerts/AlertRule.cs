@@ -181,8 +181,9 @@ public sealed class AlertRule : IAlertSeriesState
     public string? RunAsUserId { get; set; }
 
     /// <summary>
-    /// The access scope (<c>AccessScope.Key</c>) the rule's state below was read through; null for everything. Written with
-    /// that state, by the evaluation that reads it (<c>AlertScopes.Enter</c>), never by a save: where it isn't the scope the
+    /// The access scope the rule's state below was read through, on the store that read it (<c>AccessScope.KeyOn</c>, #432:
+    /// with how the store changes case, when its policies do); null for everything. Written with that state, by the
+    /// evaluation that reads it (<c>AlertScopes.Enter</c>), never by a save (but for a new rule): where it isn't the scope the
     /// rule reads through now, the state is another scope's, and a user an access policy restricts isn't shown it.
     /// </summary>
     public string? RunScopeKey { get; set; }
