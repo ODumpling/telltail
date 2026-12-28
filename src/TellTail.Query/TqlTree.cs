@@ -142,7 +142,7 @@ public static class TqlTree
         HasPredicate h => [h.Property],
         AttributesAbsent a => a.KeyProperties,
         WholeInterval w => [w.Condition],
-        MetricTemporality => [],
+        CumulativePoint => [],
         ArrayMatch m => [m.Array, m.Condition],
         TextTest t => [t.Text, t.Affix],
         ElementProperty e => [e.Array],

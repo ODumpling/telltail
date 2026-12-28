@@ -885,6 +885,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     // and a delta from 11:59, written in either order.
     [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T12:00:00Z'", "metric increase(\"tie.a\")")]
     [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T12:00:00Z'", "metric increase(\"tie.b\")")]
+    // A sum of unspecified temporality is let through only as a cumulative one is, and refused as one (council r2).
+    [InlineData(Before, "metric increase(loose)")]
     // The caller's own where isn't why: b's total, which a may not read, is refused as a's is.
     [InlineData(Before, "metric increase(total) where tenant = 'b'")]
     public async Task A_time_condition_refuses_cumulative_metrics_with_the_reason(string metricFilter, string query)
@@ -1041,6 +1043,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             Point("total", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:58:00", "b") with { Value = 0 },
             Point("total", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:59:00", "b") with { Value = 90000000 },
 
+            Point("loose", MetricType.Sum, MetricTemporalities.Unspecified, "11:10:00", "11:20:00", "a") with { Value = 3 },
             Point("tie.a", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "12:01:00", "a") with { Value = 10 },
             Point("tie.a", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },
             Point("tie.b", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },

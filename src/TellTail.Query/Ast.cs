@@ -272,13 +272,13 @@ public sealed record WholeInterval(Predicate Condition, TextSpan Span) : Predica
 }
 
 /// <summary>
-/// A metric data point (<see cref="TqlTarget.Metrics"/>) of that temporality (<c>Delta</c>, <c>Cumulative</c>,
-/// <c>Unspecified</c>). Never parsed: an access scope's check of whether cumulative points are why a query found none
-/// builds it (#433), and only the SQL translator runs it.
+/// A sum's or histogram's data point (<see cref="TqlTarget.Metrics"/>) that isn't a delta: cumulative, or of unspecified
+/// temporality, which a <see cref="WholeInterval"/> lets through only as it does a cumulative one. Never parsed: an access
+/// scope's check of whether such points are why a query found none builds it (#433), and only the SQL translator runs it.
 /// </summary>
-public sealed record MetricTemporality(string Temporality, TextSpan Span) : Predicate(Span)
+public sealed record CumulativePoint(TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => $"temporality('{Temporality}')";
+    public override string ToString() => "cumulative_point()";
 }
 
 /// <summary>

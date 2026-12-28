@@ -346,6 +346,8 @@ public sealed partial class AccessControlTests
             ("@Timestamp in ['2026-01-01T00:00:00Z', '2026-01-01T00:00:00.0000001Z']", 39),
             // Checked as written: the parser rounds past 100 ns (council r2).
             ("@Timestamp >= '2026-12-03T12:00:00.00000004Z'", 14),
+            ("@Timestamp < '2026-12-03T12:00:00.00000096Z'", 13),
+            ("@Timestamp >= '2026-12-03T12:00:00.000000001Z'", 14),
             // Outside what ClickHouse's times hold (council r2).
             ("@Timestamp < '2500-01-01T00:00:00Z'", 13),
             ("@Timestamp > '1899-12-31T00:00:00Z'", 13),
@@ -541,7 +543,7 @@ public sealed partial class AccessControlTests
             Point("load", MetricType.Gauge, -10, 3), Point("load", MetricType.Gauge, 10, 70),
             Point("hits", MetricType.Sum, -10, 100), Point("hits", MetricType.Sum, 10, 900),
         ], Ct);
-        var id = await PolicyAsync(new { name = "Mornings", metricFilter = "host = 'a' and @Timestamp < '2026-12-03T10:00:00Z'", roles = new[] { Role.Viewer } });
+        var id = await PolicyAsync(new { name = "Mornings", metricFilter = "host = 'a' and @Timestamp < '2026-12-03T10:00:00Z'", roles = new[] { Role.Viewer, Role.Editor } });
         var dto = (await _admin.GetFromJsonAsync<JsonElement>("/api/access-policies", Ct)).EnumerateArray().Single(p => p.GetProperty("id").GetInt32() == id);
         Assert.False(dto.GetProperty("metricsRefused").GetBoolean());
         Assert.Equal(JsonValueKind.Null, dto.GetProperty("problem").ValueKind);
@@ -558,6 +560,15 @@ public sealed partial class AccessControlTests
         Assert.Equal(HttpStatusCode.Forbidden, cumulative.StatusCode);
         Assert.Contains(AccessScope.CumulativeRefused, await cumulative.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
         Assert.Equal("[[900]]", await MetricRowsAsync(_admin, "metric increase(hits)"));
+
+        // A metric alert rule of theirs records the reason as its error, not a value of no data (council r2): evaluated
+        // when its window holds the point at 09:50, a time the filter allows.
+        await CreateUserAsync("ed", Role.Editor);
+        var rule = await CreateAlertAsync(await SignInAsync("ed"), new Rule("Hits", "metric increase(hits)"));
+        await Runner.EvaluateAsync(rule, T0.AddMinutes(-10).AddSeconds(30), Ct);
+        var evaluated = await AlertStateAsync(_admin, rule);
+        Assert.Equal(AccessScope.CumulativeRefused, evaluated.GetProperty("lastError").GetString());
+        Assert.Equal(JsonValueKind.Null, evaluated.GetProperty("lastValue").ValueKind);
     }
 
     private static async Task<string> MetricRowsAsync(HttpClient client, string query)

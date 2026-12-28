@@ -260,9 +260,10 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
         Check(caller, query);
         // Read as the caller's other reads are (#430: no archived segments, unless the archive lets restricted reads have them).
         using var restricted = RestrictedReads.Enter();
-        // Any cumulative point, not the newest point's temporality: a list picks that among points of one time as it finds
-        // them, so two of the same time, one cumulative, would answer either way.
-        var cumulative = new MetricTemporality(MetricTemporalities.Cumulative, default);
+        // Any cumulative point (or sum or histogram of unspecified temporality, let through only as one), not the newest
+        // point's temporality: a list picks that among points of one time as it finds them, so two of the same time, one
+        // cumulative, would answer either way; and a delta it can't let through would tell when its interval ends.
+        var cumulative = new CumulativePoint(default);
         var allowed = caller.RestrictMetricsAtTheirTime();
         var there = await inner.ListMetricsAsync(
             new MetricListQuery

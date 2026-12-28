@@ -269,10 +269,10 @@ public static partial class SqlTranslator
                     return Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span));
                 case WholeInterval whole:
                     return WholeInterval(whole);
-                case MetricTemporality temporality:
+                case CumulativePoint:
                     return target == TqlTarget.Metrics
-                        ? $"temporality = {Bind(temporality.Temporality, SqlType.String)}"
-                        : throw new NotSupportedException("A temporality is a metric data point's.");
+                        ? $"(type <> {Bind(nameof(MetricType.Gauge), SqlType.String)} AND temporality <> {Bind("Delta", SqlType.String)})"
+                        : throw new NotSupportedException("A cumulative point is a metric data point.");
                 case AttributesAbsent absent:
                     // Each key bound as it is (a whole name, not a path), tested on the set of the row's keys.
                     return dialect.JsonHasNoKey(AttributesColumn, [.. absent.Keys.Select(k => Bind(k, SqlType.String))]);
