@@ -123,6 +123,20 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.Equal(mapping.Key, again.Key);
         Assert.NotEqual(CaseMapping.Embedded.Key, mapping.Key);
 
+        // Its search words are hashed on the server as CaseMapping.WordsKey hashes them.
+        var (codes, words) = await store.ReadAsync(
+            $"SELECT word_codes, {ClickHouseEventStore.CaseMappingWords} FROM {ClickHouseEventStore.CaseMappingCodes}",
+            null,
+            async reader =>
+            {
+                Assert.True(await reader.ReadAsync(Ct));
+                return (((System.Collections.IList)reader.GetValue(0)).Cast<object>().Select(c => Convert.ToInt32(c, CultureInfo.InvariantCulture)).ToList(), reader.GetString(1));
+            },
+            Ct);
+        Assert.Contains(0xE9, codes);
+        Assert.DoesNotContain(0xA0, codes);
+        Assert.Equal(CaseMapping.WordsKey(codes), words);
+
         // Read again in the background once in a while (an upgraded server may change case otherwise): meanwhile, and once
         // it reads the same mapping, the one in use stays the one returned.
         store.CaseMappingRefreshAfter = TimeSpan.Zero;

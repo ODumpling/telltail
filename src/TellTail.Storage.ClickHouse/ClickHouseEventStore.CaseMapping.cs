@@ -9,24 +9,33 @@ namespace TellTail.Storage.ClickHouse;
 
 public sealed partial class ClickHouseEventStore
 {
-    // One row: every code point (U+0080 and up, without surrogates) whose lower-case form (as ci_contains and lower() have
-    // it) differs, and that form; then the same for the upper-case form (upper()). The server's own Unicode data
-    // decides, so it may know newer characters than ours. Then the code points search reads as part of a word (those
-    // its regular expressions don't take for a separator, as ClickHouseDialect.SearchWords splits words), hashed on the
-    // server as CaseMapping.WordsKey hashes them, and whether é is one. One row, built from arrays rather than a table,
-    // so a profile limit or result filter can only drop all of it, never a part.
-    private static readonly string CaseMappingSql =
-        "SELECT arrayFilter((l, t) -> l != t, lowered, texts) AS changed, arrayFilter((c, l, t) -> l != t, codes, lowered, texts) AS changed_codes, "
-        + "arrayFilter((u, t) -> u != t, uppered, texts) AS upper_changed, arrayFilter((c, u, t) -> u != t, codes, uppered, texts) AS upper_codes, "
-        + "substring(lower(hex(SHA256(arrayStringConcat(arrayMap(c -> concat(toString(c), ','), "
-        + $"arrayFilter((c, t) -> NOT match(t, '{SearchQuery.Separators.Replace("\\", "\\\\", StringComparison.Ordinal)}'), codes, texts) AS word_codes))))), 1, 32) AS words, "
-        + "has(word_codes, 233) AS e_is_word "
-        + "FROM (SELECT arrayFilter(c -> c < 0xD800 OR c > 0xDFFF, arrayMap(c -> toUInt32(c), range(128, 1114112))) AS codes, "
+    /// <summary>The hash of <c>word_codes</c> (<see cref="CaseMappingCodes"/>) as <see cref="CaseMapping.WordsKey"/> has it: <c>words</c>.</summary>
+    internal const string CaseMappingWords =
+        "substring(lower(hex(SHA256(arrayStringConcat(arrayMap(c -> concat(toString(c), ','), word_codes))))), 1, 32) AS words";
+
+    /// <summary>
+    /// One row of the code points from U+0080 (<c>codes</c>, without surrogates), each as text (<c>texts</c>), lower- and
+    /// upper-cased (<c>lowered</c>, <c>uppered</c>), and those <c>search</c> reads as part of a word (<c>word_codes</c>).
+    /// </summary>
+    internal static readonly string CaseMappingCodes =
+        "(SELECT arrayFilter(c -> c < 0xD800 OR c > 0xDFFF, arrayMap(c -> toUInt32(c), range(128, 1114112))) AS codes, "
         + "arrayMap(c -> multiIf("
         + "c < 0x800, char(bitOr(0xC0, bitShiftRight(c, 6)), bitOr(0x80, bitAnd(c, 0x3F))), "
         + "c < 0x10000, char(bitOr(0xE0, bitShiftRight(c, 12)), bitOr(0x80, bitAnd(bitShiftRight(c, 6), 0x3F)), bitOr(0x80, bitAnd(c, 0x3F))), "
         + "char(bitOr(0xF0, bitShiftRight(c, 18)), bitOr(0x80, bitAnd(bitShiftRight(c, 12), 0x3F)), bitOr(0x80, bitAnd(bitShiftRight(c, 6), 0x3F)), bitOr(0x80, bitAnd(c, 0x3F)))"
-        + $"), codes) AS texts, arrayMap(t -> {ClickHouseDialect.Lower("t")}, texts) AS lowered, arrayMap(t -> {ClickHouseDialect.Upper("t")}, texts) AS uppered)";
+        + $"), codes) AS texts, arrayMap(t -> {ClickHouseDialect.Lower("t")}, texts) AS lowered, arrayMap(t -> {ClickHouseDialect.Upper("t")}, texts) AS uppered, "
+        + $"arrayFilter((c, t) -> NOT match(t, '{SearchQuery.Separators.Replace("\\", "\\\\", StringComparison.Ordinal)}'), codes, texts) AS word_codes)";
+
+    // One row: every code point (U+0080 and up, without surrogates) whose lower-case form (as ci_contains and lower() have
+    // it) differs, and that form; then the same for the upper-case form (upper()). The server's own Unicode data
+    // decides, so it may know newer characters than ours. Then the code points search reads as part of a word (those
+    // its regular expressions don't take for a separator, as ClickHouseDialect.SearchWords splits words), hashed on the
+    // server as CaseMapping.WordsKey hashes them (CaseMappingWords), and whether é is one. One row, built from arrays
+    // rather than a table, so a profile limit or result filter can only drop all of it, never a part.
+    private static readonly string CaseMappingSql =
+        "SELECT arrayFilter((l, t) -> l != t, lowered, texts) AS changed, arrayFilter((c, l, t) -> l != t, codes, lowered, texts) AS changed_codes, "
+        + "arrayFilter((u, t) -> u != t, uppered, texts) AS upper_changed, arrayFilter((c, u, t) -> u != t, codes, uppered, texts) AS upper_codes, "
+        + $"{CaseMappingWords}, has(word_codes, 233) AS e_is_word FROM {CaseMappingCodes}";
 
     private readonly Lock _caseMappingLock = new();
     private Task<CaseMapping>? _caseMapping;
@@ -100,7 +109,7 @@ public sealed partial class ClickHouseEventStore
                 // (When the flow is already suppressed, SuppressFlow returns a control whose Dispose does nothing.)
                 using (ExecutionContext.SuppressFlow())
                 {
-                    _caseMapping = Task.Run(ReadCaseMappingAsync, CancellationToken.None);
+                    _caseMapping = Task.Run(FirstReadAsync, CancellationToken.None);
                 }
             }
 
@@ -155,7 +164,18 @@ public sealed partial class ClickHouseEventStore
         }
     }
 
-    // Reads the mapping in use again: another one (another Key) replaces it; the same, or a failed read, leaves it.
+    // The first read, or one after a failure: when it was read goes with it.
+    private async Task<CaseMapping> FirstReadAsync()
+    {
+        var mapping = await ReadCaseMappingAsync();
+        var now = Stopwatch.GetTimestamp();
+        Interlocked.Exchange(ref _caseMappingReadAt, now);
+        Interlocked.Exchange(ref _caseMappingFreshAt, now);
+        return mapping;
+    }
+
+    // Reads the mapping in use again: another one (another Key) replaces it; the same, or a failed read, leaves it. When it
+    // was read is set with it, under the lock, so what asks for the mapping now never gets the one it replaces.
     private async Task<InvalidOperationException?> RefreshCaseMappingAsync()
     {
         (CaseMapping? fresh, InvalidOperationException? failure) = (null, null);
@@ -176,27 +196,36 @@ public sealed partial class ClickHouseEventStore
                 _caseMapping = Task.FromResult(fresh);
             }
 
-            Interlocked.Exchange(ref _caseMappingReadAt, Stopwatch.GetTimestamp());
+            var now = Stopwatch.GetTimestamp();
+            Interlocked.Exchange(ref _caseMappingReadAt, now);
+            if (fresh is not null)
+            {
+                Interlocked.Exchange(ref _caseMappingFreshAt, now);
+            }
+
             (_caseMappingRefresh, _caseMappingRefreshFailure) = (null, failure);
         }
 
         return failure;
     }
 
+    // Fails only with an InvalidOperationException (a read that fails otherwise, as one read in a test may, too), when it
+    // failed noted.
     private async Task<CaseMapping> ReadCaseMappingAsync()
     {
         try
         {
-            var mapping = await (ReadCaseMapping ?? ReadFromServerAsync)();
-            var now = Stopwatch.GetTimestamp();
-            Interlocked.Exchange(ref _caseMappingReadAt, now);
-            Interlocked.Exchange(ref _caseMappingFreshAt, now);
-            return mapping;
+            return await (ReadCaseMapping ?? ReadFromServerAsync)();
         }
         catch (InvalidOperationException)
         {
             Interlocked.Exchange(ref _caseMappingFailedAt, Stopwatch.GetTimestamp());
             throw;
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Exchange(ref _caseMappingFailedAt, Stopwatch.GetTimestamp());
+            throw new InvalidOperationException($"Couldn't read how ClickHouse changes case (for ci_contains, lower() and upper()): {ex.Message}", ex);
         }
     }
 

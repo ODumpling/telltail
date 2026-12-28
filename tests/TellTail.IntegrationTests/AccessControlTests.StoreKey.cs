@@ -25,6 +25,9 @@ public sealed partial class AccessControlTests
 
     // How the store says it changes case now (CaseMappingNowAsync), when it says otherwise than _storeCase (as a server
     // upgraded since a node read it does); and how often it was asked.
+    // An answer the store gives later, while set (a store first asked, whose answer takes a moment).
+    private volatile TaskCompletionSource<CaseMapping>? _storeCasePending;
+
     private volatile CaseMapping? _storeCaseNow;
     private int _storeCaseNowReads;
 
@@ -329,6 +332,73 @@ public sealed partial class AccessControlTests
         Assert.Equal(["firing", "firing"], Statuses(receiver));
     }
 
+    [Fact]
+    public async Task A_retry_goes_on_on_a_node_that_kept_how_the_store_changed_case_before_an_upgrade()
+    {
+        _storeCase = CaseMappingTests.Garay();
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        await PolicyAsync(new { name = "API", filter = "@Service ci_contains 'API'", roles = Array.Empty<string>(), userIds = new[] { edId } });
+        var hook = await AlertTests.CreateChannel(_admin, "Hook", "webhook", receiver.Url + "/hook");
+        var id = await CreateAlertAsync(await SignInAsync("ed"), new Rule("Api", "Tenant = 'a' or Tenant = 'b'", hook));
+        receiver.OnDelivery = _ =>
+        {
+            if (receiver.Deliveries.Count > 1)
+            {
+                return Task.FromResult<HttpStatusCode?>(null);
+            }
+
+            // The retry runs where the mapping is one from before the store's upgrade, which says now what was read.
+            (_storeCase, _storeCaseNow) = (CaseMapping.Embedded, CaseMappingTests.Garay(reversed: true));
+            return Task.FromResult<HttpStatusCode?>(HttpStatusCode.ServiceUnavailable);
+        };
+
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+
+        Assert.Equal(["firing", "firing"], Statuses(receiver));
+        Assert.DoesNotContain(await HistoryAsync(_admin, id), e => e.Detail?.Contains("not retried", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task A_group_is_muted_and_deleted_while_the_store_is_first_asked_how_it_changes_case()
+    {
+        _storeCase = CaseMappingTests.Garay();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        await PolicyAsync(new { name = "API", filter = "@Service ci_contains 'API'", roles = Array.Empty<string>(), userIds = new[] { edId } });
+        var ed = await SignInAsync("ed");
+        var id = await CreateAlertAsync(ed, new Rule("Grouped", "select count(*) group by Tenant"));
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+        var groups = (await GroupsAsync(ed, id)).Select(g => g.GetProperty("id").GetString()!).ToList();
+        Assert.Equal(2, groups.Count);
+
+        // On a node that hasn't asked the store yet, whose answer takes a moment: a change asks before its transaction,
+        // which doesn't wait for the store, so the group isn't taken for gone.
+        async Task<HttpResponseMessage> AnsweredLaterAsync(Func<Task<HttpResponseMessage>> send)
+        {
+            var pending = new TaskCompletionSource<CaseMapping>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _storeCasePending = pending;
+            try
+            {
+                var sent = send();
+                await Task.Delay(TimeSpan.FromMilliseconds(300), Ct);
+                _storeCasePending = null;
+                pending.SetResult(_storeCase);
+                return await sent;
+            }
+            finally
+            {
+                _storeCasePending = null;
+            }
+        }
+
+        (await AnsweredLaterAsync(() => ed.PutAsJsonAsync($"/api/alerts/{id}/groups/{groups[0]}/muted", new { muted = true }, Ct))).EnsureSuccessStatusCode();
+        (await AnsweredLaterAsync(() => ed.DeleteAsync($"/api/alerts/{id}/groups/{groups[1]}", Ct))).EnsureSuccessStatusCode();
+        var left = Assert.Single(await GroupsAsync(ed, id));
+        Assert.Equal((groups[0], true), (left.GetProperty("id").GetString(), left.GetProperty("muted").GetBoolean()));
+    }
+
     private async Task<string?> RunScopeKeyAsync(int id)
     {
         using var scope = _server.Services.CreateScope();
@@ -338,7 +408,7 @@ public sealed partial class AccessControlTests
 
     // The embedded store, saying it changes case as caseMapping does. Every reader of the class reads through it, so it
     // forwards every member of IEventQuery (a new one must be forwarded too).
-    private sealed class StoreCase(DuckDbEventStore store, Func<bool, CaseMapping> caseMapping) : IEventQuery
+    private sealed class StoreCase(DuckDbEventStore store, Func<bool, Task<CaseMapping>> caseMapping) : IEventQuery
     {
         public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
             store.SearchAsync(search, cancellationToken);
@@ -357,7 +427,7 @@ public sealed partial class AccessControlTests
         {
             try
             {
-                return Task.FromResult(caseMapping(now));
+                return caseMapping(now);
             }
             catch (InvalidOperationException ex)
             {

@@ -103,8 +103,8 @@ public sealed class ClickHouseCaseMappingTests
 
         // A read again that fails fails it (the mapping in use stays for the rest), and does again, without another read,
         // until the retry delay has passed.
-        store.CaseMappingRetryAfter = TimeSpan.FromSeconds(1);
-        await Task.Delay(TimeSpan.FromSeconds(1.2), Ct);
+        store.CaseMappingRetryAfter = TimeSpan.FromSeconds(5);
+        await Task.Delay(TimeSpan.FromSeconds(5.5), Ct);
         reads.Fails = true;
         var failed = await Assert.ThrowsAsync<InvalidOperationException>(() => store.CaseMappingNowAsync(Ct));
         Assert.Contains("nope", failed.Message, StringComparison.Ordinal);
@@ -112,7 +112,7 @@ public sealed class ClickHouseCaseMappingTests
         Assert.Same(reads.Next, await store.CaseMappingAsync(Ct));
         Assert.Equal(3, reads.Count);
 
-        await Task.Delay(TimeSpan.FromSeconds(1.2), Ct);
+        await Task.Delay(TimeSpan.FromSeconds(5.5), Ct);
         reads.Fails = false;
         Assert.Same(reads.Next, await store.CaseMappingNowAsync(Ct));
         Assert.Equal(4, reads.Count);

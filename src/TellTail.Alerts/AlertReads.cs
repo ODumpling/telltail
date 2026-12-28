@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Options;
 using TellTail.Core.Access;
+using TellTail.Core.Events;
 using TellTail.Data.Access;
 using TellTail.Data.Alerts;
 
@@ -19,7 +20,8 @@ public sealed class AlertRunAsOptions
 /// reading everything, as they did: <see cref="AlertRule.RunAsUserId"/> is then null). A rule saved with sign-in off (or
 /// before access policies) reads everything, as every rule does while sign-in is off (<see cref="AlertRunAsOptions"/>).
 /// </summary>
-public sealed class AlertReads(StoreReads store, CaseMappingSource caseMapping, AccessPolicyService policies, IOptions<AlertRunAsOptions> options)
+public sealed class AlertReads(
+    StoreReads store, CaseMappingSource caseMapping, AccessPolicyService policies, IOptions<AlertRunAsOptions> options, IOptions<QueryLimitOptions> limits)
 {
     /// <summary>The error of a rule whose user no longer exists.</summary>
     public const string RunnerGone = "This rule runs as a user who no longer exists: save it again to run it as you.";
@@ -35,10 +37,25 @@ public sealed class AlertReads(StoreReads store, CaseMappingSource caseMapping, 
     public Task<string?> KeyAsync(AccessScope scope, CancellationToken cancellationToken) => AlertScopes.KeyOfAsync(caseMapping, scope, cancellationToken);
 
     /// <summary>
-    /// <see cref="KeyAsync(AccessScope, CancellationToken)"/> for state kept under <paramref name="kept"/>: another key, the
-    /// store's doing, is checked against how it changes case now (<see cref="AlertScopes.KeyOfAsync(CaseMappingSource, AccessScope, string?, CancellationToken)"/>).
+    /// <see cref="KeyAsync(AccessScope, CancellationToken)"/> for state kept under <paramref name="kept"/>, as an evaluation or
+    /// a delivery reads it: another key, the store's doing, is checked against how it changes case now
+    /// (<see cref="AlertScopes.KeyOfAsync(CaseMappingSource, AccessScope, string?, CancellationToken)"/>); in the alert
+    /// timeout. Fails with an <see cref="InvalidOperationException"/> when the store can't say how it changes case, or
+    /// doesn't in time (not the rule's query running long).
     /// </summary>
-    public Task<string?> KeyAsync(AccessScope scope, string? kept, CancellationToken cancellationToken) => AlertScopes.KeyOfAsync(caseMapping, scope, kept, cancellationToken);
+    public async Task<string?> KeyAsync(AccessScope scope, string? kept, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => AlertScopes.KeyOfAsync(caseMapping, scope, kept, ct), cancellationToken);
+        }
+        catch (TimeoutException ex)
+        {
+            throw new InvalidOperationException(
+                $"The store didn't say within {limits.Value.AlertTimeout.TotalSeconds:0.#} s how it changes case, which the access policies of the user the rule runs as depend on.",
+                ex);
+        }
+    }
 
     /// <summary>The scope <paramref name="rule"/> reads through now; throws <see cref="AccessDeniedException"/> (<see cref="RunnerGone"/>) when its user is gone.</summary>
     public Task<AccessScope> ScopeAsync(AlertRule rule, CancellationToken cancellationToken) => ScopeAsync(rule.RunAsUserId, cancellationToken);

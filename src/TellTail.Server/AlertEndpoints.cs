@@ -230,6 +230,8 @@ public static class AlertEndpoints
         int id, string groupId, MuteRequest request, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db,
         CancellationToken cancellationToken)
     {
+        // Read before the transaction, which doesn't wait for the store (AlertAccess.ReadyAsync).
+        await access.ReadyAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view
@@ -251,6 +253,8 @@ public static class AlertEndpoints
     private static async Task<IResult> DeleteGroup(
         int id, string groupId, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // Read before the transaction, which doesn't wait for the store (AlertAccess.ReadyAsync).
+        await access.ReadyAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view
@@ -289,6 +293,8 @@ public static class AlertEndpoints
     {
         // A restricted Editor changes only rules they can see; the rule then runs as whoever saves it (RunAs in the answer).
         var runAs = await access.RunAsAsync(cancellationToken);
+        // Read before the transaction, which doesn't wait for the store (AlertAccess.ReadyAsync).
+        await access.ReadyAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is null)
@@ -322,6 +328,8 @@ public static class AlertEndpoints
     private static async Task<IResult> Mute(
         int id, MuteRequest request, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // Read before the transaction, which doesn't wait for the store (AlertAccess.ReadyAsync).
+        await access.ReadyAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is null
@@ -338,6 +346,8 @@ public static class AlertEndpoints
     private static async Task<IResult> Delete(
         int id, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // Read before the transaction, which doesn't wait for the store (AlertAccess.ReadyAsync).
+        await access.ReadyAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view || !await rules.DeleteAsync(id, cancellationToken))

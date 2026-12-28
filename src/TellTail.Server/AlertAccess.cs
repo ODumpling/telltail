@@ -82,13 +82,13 @@ public sealed class AlertAccess(
     private static readonly TimeSpan CaseMappingWait = TimeSpan.FromSeconds(5);
 
     // How the store changes case, read at most once per request (AlertAccess is the request's), and only when a scope shown
-    // needs it; null when the store couldn't say (soon enough). Not kept when read in a metadata transaction.
+    // needs it; null when the store couldn't say (soon enough). Not waited for in a metadata transaction (ReadyAsync).
     private Task<CaseMapping?>? _caseMapping;
 
     /// <summary>
     /// The key of what <paramref name="scope"/> reads on this store (<see cref="AlertScopes.KeyOfAsync(CaseMappingSource, AccessScope, CancellationToken)"/>),
     /// as views show what was kept under it. When the store can't say how it changes case in 5 s (in a metadata
-    /// transaction, which may hold the database's write lock: when it hasn't said already), one no data is kept
+    /// transaction, which may hold the database's write lock, at once: see <see cref="ReadyAsync"/>), one no data is kept
     /// under (<see cref="AlertScopes.UnknownKey"/>), so the rule is shown, muted, edited or deleted as ever, without its
     /// state, rather than refused, as these read no telemetry.
     /// </summary>
@@ -110,19 +110,34 @@ public sealed class AlertAccess(
             return read;
         }
 
-        if (db.Database.CurrentTransaction is not null)
+        if (db.Database.CurrentTransaction is not null && caseMapping.GetAsync(CancellationToken.None) is { IsCompleted: false } pending)
         {
-            return ReadCaseMappingAsync(TimeSpan.Zero, cancellationToken);
+            // Not waited for (nor reported: nothing failed yet), and asked again later in the request.
+            _ = pending.ContinueWith(static t => t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            return Task.FromResult<CaseMapping?>(null);
         }
 
-        return _caseMapping = ReadCaseMappingAsync(CaseMappingWait, cancellationToken);
+        return _caseMapping = ReadCaseMappingAsync(cancellationToken);
     }
 
-    private async Task<CaseMapping?> ReadCaseMappingAsync(TimeSpan wait, CancellationToken cancellationToken)
+    /// <summary>
+    /// Reads how the store changes case for the rules this request shows (in 5 s), when the caller is restricted: for a
+    /// change that shows them in a metadata transaction, which doesn't wait for it (<see cref="KeyAsync"/>), so a store
+    /// that hasn't said yet doesn't make the group or rule changed look gone.
+    /// </summary>
+    public async Task ReadyAsync(CancellationToken cancellationToken)
+    {
+        if ((await CallerAsync(cancellationToken)).IsRestricted)
+        {
+            await CaseMappingAsync(cancellationToken);
+        }
+    }
+
+    private async Task<CaseMapping?> ReadCaseMappingAsync(CancellationToken cancellationToken)
     {
         try
         {
-            return await caseMapping.GetAsync(cancellationToken).WaitAsync(wait, cancellationToken);
+            return await caseMapping.GetAsync(cancellationToken).WaitAsync(CaseMappingWait, cancellationToken);
         }
         catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
         {
