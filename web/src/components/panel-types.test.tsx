@@ -28,6 +28,10 @@ const byService: AggregateResult = {
   truncated: false,
 }
 
+// Recent 5-minute buckets: a heatmap runs from its first bucket to the dashboard's range end (now), so fixed dates would
+// grow past its cell limit as time goes on.
+const bucket = (back: number) => new Date((Math.floor(Date.now() / 300_000) - back) * 300_000).toISOString()
+
 const latency: AggregateResult = {
   columns: [
     { name: 'time(5m)', type: 'time', kind: 'group' },
@@ -35,9 +39,9 @@ const latency: AggregateResult = {
     { name: 'count(*)', type: 'number', kind: 'aggregate' },
   ],
   rows: [
-    ['2026-12-03T10:00:00+00:00', 0, 10],
-    ['2026-12-03T10:00:00+00:00', 200, 4],
-    ['2026-12-03T10:05:00+00:00', 100, 2],
+    [bucket(2), 0, 10],
+    [bucket(2), 200, 4],
+    [bucket(1), 100, 2],
   ],
   truncated: false,
 }
