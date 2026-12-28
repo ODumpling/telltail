@@ -19,6 +19,20 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
     public void Dispose() => Directory.Delete(_dataPath, recursive: true);
 
     /// <summary>
+    /// The history's own wrapper of the caller's metric reads passes every member on itself: a member it left to the
+    /// interface's default (CheckAsync and ExplainNoneAsync do nothing there) would skip the caller's check (council r9).
+    /// </summary>
+    [Fact]
+    public void The_historys_metric_reader_passes_every_member_on()
+    {
+        var listed = typeof(AnomalyHistory).GetNestedType("Listed", System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(listed);
+        var map = listed.GetInterfaceMap(typeof(IMetricQuery));
+        Assert.All(map.TargetMethods, m => Assert.Equal(listed, m.DeclaringType));
+        Assert.Equal(typeof(IMetricQuery).GetMethods().Length, map.TargetMethods.Length);
+    }
+
+    /// <summary>
     /// A metric with a delta series and a cumulative one, under a metric filter that reads the time: a range of the history
     /// with only cumulative points is refused on its own, but read as none there, so the rule learns from the deltas
     /// (council r3: refusing would keep it from ever learning).

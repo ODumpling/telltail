@@ -263,7 +263,7 @@ public static class AnomalyHistory
             }
         }
 
-        if (!listed.Found && query.Metric is { } metric)
+        if (!listed.Found && cursor < end && query.Metric is { } metric)
         {
             // No range's list of the metric found a point the caller may read (so nothing was read, and the ranges, read to
             // the start, list all of [cursor, end) between them): refused, as a query of the lookback would be, when
