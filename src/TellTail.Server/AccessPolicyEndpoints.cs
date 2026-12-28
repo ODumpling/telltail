@@ -196,23 +196,27 @@ public static class AccessPolicyEndpoints
         }
     }
 
-    private static AccessPolicyDto ToDto(AccessPolicy policy) => new(
-        policy.Id,
-        policy.Name,
-        policy.Description,
-        policy.Filter,
-        policy.HiddenAttributes,
-        policy.Roles,
-        policy.UserIds,
-        policy.ApiKeyIds,
-        policy.ListedGroups(),
-        policy.GroupSids(),
-        policy.CreatedAt,
-        policy.UpdatedAt,
-        policy.Version,
-        AccessPolicyService.Problem(policy),
-        policy.MetricFilter,
-        AccessPolicyService.Problem(policy) is null && AccessScope.Of([policy.ToRule()]).RefusesSeries);
+    private static AccessPolicyDto ToDto(AccessPolicy policy)
+    {
+        var problem = AccessPolicyService.Problem(policy);
+        return new(
+            policy.Id,
+            policy.Name,
+            policy.Description,
+            policy.Filter,
+            policy.HiddenAttributes,
+            policy.Roles,
+            policy.UserIds,
+            policy.ApiKeyIds,
+            policy.ListedGroups(),
+            policy.GroupSids(),
+            policy.CreatedAt,
+            policy.UpdatedAt,
+            policy.Version,
+            problem,
+            policy.MetricFilter,
+            problem is null && AccessScope.Of([policy.ToRule()]).RefusesSeries);
+    }
 
     /// <param name="Groups">As listed: a Windows group listed by <c>DOMAIN\Group</c> name as that name.</param>
     /// <param name="GroupSids">The SID each <c>DOMAIN\Group</c> name of <paramref name="Groups"/> was looked up as (and is matched by), by name.</param>
