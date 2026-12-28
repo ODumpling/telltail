@@ -56,7 +56,7 @@ import {
   type VariableValues,
   workspacesQuery,
 } from '@/lib/api'
-import { hasRole } from '@/lib/auth'
+import { accessAllows, hasRole } from '@/lib/auth'
 import {
   fromDraftVariable,
   newDraftVariable,
@@ -316,15 +316,18 @@ function PanelView({
     refetchInterval: refreshMs ?? false,
   })
   const height = panel.height * rowHeight + (panel.height - 1) * rowGap - chartChrome
-  // A metric panel opens in the metrics explorer (signals don't apply to it), any other in Events.
+  // A metric panel opens in the metrics explorer (signals don't apply to it), any other in Events: not when the user's
+  // access policies keep metrics from them (the server refuses the panel's query too).
   const metric = isMetricQuery(panel.query)
+  const { data: auth } = useQuery(authStateQuery)
+  const refused = metric && !accessAllows(auth, 'metrics')
   // As run: with variables or filters, the server prints the query back with their values written in. Until then (and
   // when it couldn't: a failed query, or one that can't be written out as TQL, such as one too long with its values
   // written in) there is nothing to open, as Events and the metrics explorer refuse {{name}}.
   const bound = variables !== undefined || (!metric && filters.length > 0)
   const query = bound ? data?.query : panel.query
   const events =
-    query === undefined
+    query === undefined || refused
       ? undefined
       : metric
         ? ({ to: '/metrics', search: { query, range: range.range, from: range.from, to: range.to } } as const)
@@ -333,11 +336,13 @@ function PanelView({
             search: { filter: query, signals: signalsParam, range: range.range, from: range.from, to: range.to },
           } as const)
   const target = metric ? 'Metrics' : 'Events'
-  const unopenable = isPending
-    ? `Opens in ${target} once the query has run`
-    : error
-      ? `Can’t open in ${target}: the query failed`
-      : `Can’t open in ${target} with these values written into the query`
+  const unopenable = refused
+    ? 'Metrics isn’t available to you'
+    : isPending
+      ? `Opens in ${target} once the query has run`
+      : error
+        ? `Can’t open in ${target}: the query failed`
+        : `Can’t open in ${target} with these values written into the query`
   const navigate = useNavigate()
   const router = useRouter()
   const openDrill = useOpenDrill()
@@ -350,8 +355,8 @@ function PanelView({
   // result ran over (the title link keeps the live range) unless it is a time bucket's, with the signals (a metric's
   // series opens in Metrics). Only for the result shown. A count(P) note names only the column the marks draw.
   const drill = useMemo(
-    () => (data && !error ? drillFor(data, metric ? undefined : signalsParam, shownColumn(panel, data)) : undefined),
-    [data, error, metric, signalsParam, panel],
+    () => (data && !error && !refused ? drillFor(data, metric ? undefined : signalsParam, shownColumn(panel, data)) : undefined),
+    [data, error, refused, metric, signalsParam, panel],
   )
   // Whether its groups have links to tab to: a table's rows, a bar or pie's entries (a chart's points and a heatmap's
   // cells are only clicked; a map's summary says whether its largest places are links), for the Enter hint to mention.

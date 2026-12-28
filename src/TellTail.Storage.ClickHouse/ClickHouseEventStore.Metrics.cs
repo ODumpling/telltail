@@ -84,6 +84,7 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
             parameters.AddParameter("name", query.Name);
         }
 
+        conditions.AddRange(MetricScope(query.Scope, parameters));
         parameters.AddParameter("limit", query.Limit);
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
         var sql =
@@ -112,13 +113,14 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
         }, cancellationToken);
     }
 
-    public async Task<MetricAttributes> ListMetricAttributesAsync(
-        string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default)
+    public async Task<MetricAttributes> ListMetricAttributesAsync(MetricAttributeQuery query, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(query);
         var parameters = new ClickHouseParameterCollection();
-        var conditions = TimeConditions(from, to, parameters, "timestamp");
+        var conditions = TimeConditions(query.From, query.To, parameters, "timestamp");
         conditions.Add("name = {name:String}");
-        parameters.AddParameter("name", name);
+        parameters.AddParameter("name", query.Name);
+        conditions.AddRange(MetricScope(query.Scope, parameters));
         parameters.AddParameter("limit", MetricAttributes.SampleSize);
         var sql = $"SELECT attributes, mapKeys(resource) FROM metric_points WHERE {string.Join(" AND ", conditions)} ORDER BY timestamp DESC LIMIT {{limit:UInt32}}";
 
@@ -134,6 +136,19 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
 
             return MetricAttributes.From(attributes, resource);
         }, cancellationToken);
+    }
+
+    // A read's scope (MetricListQuery.Scope, MetricAttributeQuery.Scope: a caller's access scope) on the points read.
+    private static IEnumerable<string> MetricScope(Predicate? scope, ClickHouseParameterCollection parameters)
+    {
+        if (scope is null)
+        {
+            return [];
+        }
+
+        var translated = SqlTranslator.Translate(scope, ClickHouseDialect.Instance, "scope", TqlTarget.Metrics);
+        AddParameters(parameters, translated.Parameters);
+        return [$"({translated.Sql})"];
     }
 
     public async Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default)

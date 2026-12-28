@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Data;
 using TellTail.Data.Reports;
 using TellTail.Data.Users;
@@ -1202,6 +1203,24 @@ public sealed class ReportTests : IAsyncDisposable
         await SendAsync(counts.Id);
         Assert.Equal("\"'@Service\",count(*)\r\nweb,1\r\n", Csv(Sent()));
 
+        // Metrics (their policy filters only on @Service): web's series only, without the one that carries email (#399).
+        var at = DateTimeOffset.UtcNow.AddMinutes(-5);
+        MetricPoint Cpu(string service, double value, params (string Key, string Value)[] attributes) => new()
+        {
+            Name = "cpu",
+            Type = MetricType.Gauge,
+            Timestamp = at,
+            Value = value,
+            Service = service,
+            Resource = new Dictionary<string, string> { ["service.name"] = service },
+            Attributes = attributes.ToDictionary(a => a.Key, a => JsonSerializer.SerializeToElement(a.Value)),
+            IngestedAt = at,
+        };
+        await _server.Services.GetRequiredService<IMetricStore>().AppendAsync([Cpu("web", 2), Cpu("web", 50, ("email", "w@private.test")), Cpu("api", 100)], Ct);
+        var cpu = await CreateAsync(QueryReport("metric sum(cpu) group by @Service", title: "CPU"), editor);
+        Assert.Equal("sent", (await SendAsync(cpu.Id)).Status);
+        Assert.Equal("\"'@Service\",sum(cpu)\r\nweb,2\r\n", Csv(Sent()));
+
         var dashboard = await _admin.PostAsJsonAsync(
             "/api/dashboards",
             new
@@ -1220,7 +1239,8 @@ public sealed class ReportTests : IAsyncDisposable
         var shown = await CreateAsync(DashboardReport(dashboardId), editor);
         var sent = await SendAsync(shown.Id);
         Assert.Equal("sent", sent.Status);
-        Assert.Contains("2 panels failed", sent.Error, StringComparison.Ordinal);
+        // The metric panel reads web's series (#399); only the one reading email fails.
+        Assert.DoesNotContain("“Series”", sent.Error, StringComparison.Ordinal);
         Assert.Contains("email is hidden from you by an access policy", sent.Error, StringComparison.Ordinal);
         Assert.DoesNotContain("“Fine”", sent.Error, StringComparison.Ordinal);
         Sent();

@@ -48,14 +48,14 @@ function stubApi(routes: Record<string, Handler>, auth: () => Response = signedI
   return fetchMock
 }
 
-// What the server refuses a caller whose policies filter rows on an attribute: what such a row filter can't narrow, and metrics.
+// What the server refuses a caller whose policies filter rows on an attribute: what such a row filter can't narrow, metrics too.
 const rowFiltered: NamedRead[] = ['profiles', 'httpChecks', 'storage', 'metrics']
 
 /**
  * A Viewer whose access policies filter rows (or only hide attributes), and the reads the server says they refuse: by
- * default, as it would say with nothing else hidden.
+ * default, as it would say with nothing else hidden (storage totals to any restricted caller).
  */
-const restricted = (filtersRows: boolean, refused: NamedRead[] = filtersRows ? rowFiltered : ['metrics']) => () =>
+const restricted = (filtersRows: boolean, refused: NamedRead[] = filtersRows ? rowFiltered : ['storage']) => () =>
   Response.json({
     enabled: true,
     setupRequired: false,
@@ -268,7 +268,7 @@ describe('Access policies for a restricted user', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('An access policy filters on more than where data was sent from')
   })
 
-  it('keep unfiltered pages for a policy that only hides attributes, but not metrics', async () => {
+  it('keep unfiltered pages and metrics for a policy that only hides attributes', async () => {
     stubApi({}, restricted(false))
 
     renderApp('/events')
@@ -276,11 +276,45 @@ describe('Access policies for a restricted user', () => {
     const nav = await screen.findByRole('navigation', { name: 'Main' })
     await waitFor(() => expect(nav).toHaveTextContent('Errors'))
     expect(nav).toHaveTextContent('Service map')
-    expect(nav).not.toHaveTextContent('Metrics')
+    expect(nav).toHaveTextContent('Metrics')
+  })
+
+  it('explain storage totals refused to a policy that only hides attributes', async () => {
+    stubApi({}, restricted(false, ['storage']))
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Storage totals count everything stored, including what an access policy keeps from you')
+  })
+
+  it.each(['/metrics', '/profiles', '/settings/storage'])('explain %s refused by a policy that can’t be applied with its problem', async (path) => {
+    const problem = 'The access policy “Tenant A” can’t be applied, so nothing can be read for now: an Admin must fix it.'
+    stubApi({}, () =>
+      Response.json({
+        enabled: true,
+        setupRequired: false,
+        user: { userName: 'vic', role: 'Viewer', access: { policies: ['Tenant A'], filtersRows: true, hidden: [], refused: rowFiltered, problem } },
+      }),
+    )
+
+    renderApp(path)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(problem)
+  })
+
+  it('keep metrics for a row filter only on service, environment and resource attributes', async () => {
+    stubApi({}, restricted(true, ['httpChecks', 'storage']))
+
+    renderApp('/events')
+
+    const nav = await screen.findByRole('navigation', { name: 'Main' })
+    await waitFor(() => expect(nav).toHaveTextContent('Metrics'))
+    expect(nav).toHaveTextContent('Profiles')
+    expect(nav).not.toHaveTextContent('Checks')
   })
 
   it('hide and explain what a hidden attribute is made into', async () => {
-    stubApi({}, restricted(false, ['serviceMap', 'metrics']))
+    stubApi({}, restricted(false, ['serviceMap', 'storage']))
 
     renderApp('/service-map')
 
@@ -322,9 +356,9 @@ describe('Access policies for a restricted user', () => {
     // Each page, and a user it refuses the linked page to: error groups and the service map narrow by a row filter, and
     // are refused only when a policy hides an attribute they are made from.
     const pages: [string, () => Promise<HTMLElement>, () => Response][] = [
-      [`/events?event=${id}`, () => screen.findByText('System.Exception: boom'), restricted(false, ['errors', 'metrics'])],
+      [`/events?event=${id}`, () => screen.findByText('System.Exception: boom'), restricted(false, ['errors', 'storage'])],
       [`/traces/${traceId}`, () => screen.findByRole('complementary', { name: 'Span details' }), restricted(true)],
-      ['/traces?range=1h', () => screen.findByRole('heading', { name: 'Traces' }), restricted(false, ['serviceMap', 'metrics'])],
+      ['/traces?range=1h', () => screen.findByRole('heading', { name: 'Traces' }), restricted(false, ['serviceMap', 'storage'])],
     ]
 
     for (const [path, ready, refused] of pages) {
@@ -341,6 +375,8 @@ describe('Access policies for a restricted user', () => {
 
     renderApp('/metrics')
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('An access policy limits what you can read')
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'An access policy filters on more than where data was sent from (service, environment, resource attributes), so metrics aren’t available to you.',
+    )
   })
 })

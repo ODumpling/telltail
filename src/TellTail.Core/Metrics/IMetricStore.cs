@@ -20,8 +20,7 @@ public interface IMetricQuery
     /// The attribute and resource attribute names of a sample of one metric's newest data points in the range (at most
     /// <see cref="MetricAttributes.SampleSize"/>), sorted.
     /// </summary>
-    Task<MetricAttributes> ListMetricAttributesAsync(
-        string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default);
+    Task<MetricAttributes> ListMetricAttributesAsync(MetricAttributeQuery query, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Runs a metric query over the data points of <see cref="MetricAggregation.Type"/> in a time range: the group
@@ -29,6 +28,12 @@ public interface IMetricQuery
     /// </summary>
     /// <exception cref="ArgumentException">The query's function doesn't apply to the type.</exception>
     Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Refuses <paramref name="query"/> as <see cref="QueryMetricAsync"/> would, before anything about its metric is
+    /// looked up (<see cref="MetricQueries.RunAsync"/>): nothing to refuse but for a caller an access policy restricts.
+    /// </summary>
+    Task CheckAsync(MetricQuery query, CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
 /// <summary>One metric: its name and type, and what its newest points say about it.</summary>
@@ -59,7 +64,18 @@ public sealed record MetricListQuery
 
     /// <summary>Only the metric of this exact name.</summary>
     public string? Name { get; init; }
+
+    /// <summary>
+    /// Only data points this matches (a filter on <see cref="TqlTarget.Metrics"/>: a caller's access scope,
+    /// <c>AccessScope.RestrictMetrics</c>), so what is listed of a metric is of those points only.
+    /// </summary>
+    public Predicate? Scope { get; init; }
 }
+
+/// <summary>Parameters for <see cref="IMetricQuery.ListMetricAttributesAsync"/>.</summary>
+/// <param name="Name">The metric's exact name.</param>
+/// <param name="Scope">Only data points this matches (as <see cref="MetricListQuery.Scope"/>).</param>
+public sealed record MetricAttributeQuery(string Name, DateTimeOffset? From = null, DateTimeOffset? To = null, Predicate? Scope = null);
 
 /// <summary>Names a metric's data points carry: point attributes and resource attributes.</summary>
 public sealed record MetricAttributes(IReadOnlyList<string> Attributes, IReadOnlyList<string> Resource)

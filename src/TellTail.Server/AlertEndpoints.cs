@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Alerts;
 using TellTail.Alerts.Anomaly;
+using TellTail.Core.Access;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
@@ -128,6 +129,18 @@ public static class AlertEndpoints
         // baselines learned through that scope.
         var scope = view.Scope ?? await reads.ScopeAsync(rule, cancellationToken);
         rule.RunScopeKey = AlertScopes.KeyOf(scope);
+        // Refused as reading it would be (a policy changed since: metrics refused, a name hidden), before the stored
+        // baselines could answer with an empty or pending chart (council r3).
+        if (query.Metric is { } metric)
+        {
+            await reads.Store.MetricsFor(scope).CheckAsync(metric, cancellationToken);
+        }
+        else
+        {
+            scope.Demand(AccessNeed.Scoped);
+            scope.CheckReads(query.Events);
+        }
+
         return TypedResults.Ok(await baselines.ChartAsync(
             db, rule, query, scope, computed, string.IsNullOrEmpty(group) ? null : group, days ?? AnomalyCharts.DefaultDays, time.GetUtcNow(), cancellationToken));
     }

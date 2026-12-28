@@ -215,6 +215,28 @@ describe('Dashboard', () => {
     expect(router.state.location.search).toEqual({ query, range: '24h' })
   })
 
+  it('doesn’t open a metric panel in Metrics for a user an access policy keeps metrics from', async () => {
+    const query = 'metric rate(http.server.requests) group by time(5m)'
+    const panels: DashboardPanel[] = [{ title: 'Request rate', query, visualization: 'chart', width: 12, height: 2 }]
+    stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard({ panels })),
+      'GET /api/auth/state': () =>
+        Response.json({
+          enabled: true,
+          setupRequired: false,
+          user: { userName: 'vic', role: 'Viewer', access: { policies: ['P'], filtersRows: true, hidden: [], refused: ['metrics'], problem: null } },
+        }),
+      'POST /api/query': () =>
+        Response.json({ title: 'This isn’t available to you: an access policy limits what you can read.', code: 'access_policy' }, { status: 403 }),
+    })
+
+    renderApp('/dashboards/7?range=24h')
+
+    const panel = await screen.findByRole('region', { name: 'Request rate' })
+    await waitFor(() => expect(within(panel).getByText('Request rate')).toHaveAttribute('title', 'Metrics isn’t available to you'))
+    expect(within(panel).queryByRole('link', { name: 'Request rate' })).not.toBeInTheDocument()
+  })
+
   it.each([
     ['chart', 'Errors over time', 'select count(*) group by time(5m)'],
     ['table', 'By service', 'select count(*) group by @Service'],

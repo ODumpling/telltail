@@ -9,9 +9,9 @@ public static class MetricEndpoints
 {
     public static RouteGroupBuilder MapMetricEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/metrics", List).WithName("ListMetrics").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unrestricted);
+        api.MapGet("/metrics", List).WithName("ListMetrics").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Series);
         api.MapGet("/metrics/attributes", Attributes).WithName("ListMetricAttributes")
-            .RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unrestricted);
+            .RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Series);
         return api;
     }
 
@@ -56,6 +56,6 @@ public static class MetricEndpoints
             return tooWide;
         }
 
-        return TypedResults.Ok(await metrics.ListMetricAttributesAsync(name, from, to, cancellationToken));
+        return TypedResults.Ok(await metrics.ListMetricAttributesAsync(new MetricAttributeQuery(name, from, to), cancellationToken));
     }
 }

@@ -174,7 +174,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(["cpu"], (await data.Metrics.ListMetricsAsync(new MetricListQuery { Name = "cpu" }, Ct)).Select(m => m.Name));
         Assert.Empty(await data.Metrics.ListMetricsAsync(new MetricListQuery { From = M0.AddHours(1) }, Ct));
 
-        var attributes = await data.Metrics.ListMetricAttributesAsync("cpu", null, null, Ct);
+        var attributes = await data.Metrics.ListMetricAttributesAsync(new MetricAttributeQuery("cpu"), Ct);
         Assert.Equal(["host"], attributes.Attributes);
         Assert.Equal(["host.name", "service.name"], attributes.Resource);
     }

@@ -36,8 +36,12 @@ vi.mock('uplot', () => ({
   },
 }))
 
+// What sign-in says the user's access policies refuse (none: no policy applies).
+let refusedReads: string[] | undefined
+
 afterEach(() => {
   charts.length = 0
+  refusedReads = undefined
 })
 
 const t0 = '2026-12-03T10:00:00+00:00'
@@ -223,7 +227,14 @@ function showAt(search: string, ...panels: DashboardPanel[]) {
     'fetch',
     vi.fn<typeof fetch>(async (input, init) => {
       const url = String(input)
-      if (url === '/api/auth/state') return signedInAs('Viewer')
+      if (url === '/api/auth/state')
+        return refusedReads
+          ? Response.json({
+              enabled: true,
+              setupRequired: false,
+              user: { userName: 'vic', role: 'Viewer', access: { policies: ['P'], filtersRows: true, hidden: [], refused: refusedReads, problem: null } },
+            })
+          : signedInAs('Viewer')
       if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1', commit: null })
       if (url === '/api/dashboards/7') return Response.json(dashboard)
       // Signal 4 exists, so Events keeps it in the URL.
@@ -521,6 +532,18 @@ describe('Dashboard drilldowns', () => {
     const map = await screen.findByRole('group', { name: /^CPU \(/ })
     await screen.findByRole('img', { name: /Map: CPU/ })
     await waitFor(() => expect(map).toHaveAccessibleDescription(/Its largest places link to their series in Metrics\./))
+  })
+
+  // Council r1 (Opus): a metric panel's groups open nothing when the user's policies keep metrics from them.
+  it.each([
+    [undefined, 1],
+    [['metrics'], 0],
+  ])('links a metric table’s rows to their series only when metrics are allowed (refused: %j)', async (refused, links) => {
+    refusedReads = refused
+    show(panel('CPU', 'metric max(cpu) group by country', 'table'))
+    const table = await screen.findByRole('table')
+    await within(table).findByText('FR')
+    await waitFor(() => expect(within(table).queryAllByRole('link')).toHaveLength(links))
   })
 
   it('opens nothing after a drag across the chart (zooming it)', async () => {

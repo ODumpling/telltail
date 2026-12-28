@@ -163,8 +163,7 @@ public sealed class MetricAlertTests : IAsyncLifetime
         public Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<MetricInfo>>([new(query.Name!, MetricType.Sum, null, null, MetricTemporalities.Cumulative, true, 2, T0)]);
 
-        public Task<MetricAttributes> ListMetricAttributesAsync(
-            string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default) =>
+        public Task<MetricAttributes> ListMetricAttributesAsync(MetricAttributeQuery query, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
         public Task<Core.Events.AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default) =>

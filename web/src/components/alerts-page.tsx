@@ -24,6 +24,7 @@ import {
   deleteAlert,
   deleteAlertGroup,
   errorsFrom,
+  isMetricQuery,
   previewAlert,
   queryErrorMessage,
   setAlertGroupMuted,
@@ -43,7 +44,7 @@ import {
   type Channel,
   type Signal,
 } from '@/lib/api'
-import { hasRole } from '@/lib/auth'
+import { accessAllows, hasRole } from '@/lib/auth'
 import { formatSpan } from '@/lib/format'
 import { describeSignals } from '@/lib/signals'
 import { useMounted } from '@/lib/use-mounted'
@@ -1063,6 +1064,13 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
             Add <code className="font-mono">group by @Service</code> to check each service on its own: each group fires,
             resolves and notifies separately, and at most a server-set number of groups (100 by default) is checked, those
             furthest past the threshold first.
+            {isMetricQuery(form.query) && !accessAllows(auth, 'metrics') && (
+              <span className="mt-1 block text-destructive">
+                {auth?.user?.access?.problem
+                  ? auth.user.access.problem
+                  : 'Metric rules aren’t available to you: an access policy filters on more than where data was sent from (service, environment, resource attributes).'}
+              </span>
+            )}
           </>,
         )}
 

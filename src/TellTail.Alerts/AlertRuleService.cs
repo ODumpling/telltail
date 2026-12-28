@@ -54,7 +54,8 @@ public sealed record AlertRuleErrors(IReadOnlyDictionary<string, string[]> Error
 /// <summary>
 /// The user saving a rule (#181): the rule runs as them (<see cref="AlertRule.RunAsUserId"/>, through their scope when it
 /// runs), so it may only read what <paramref name="Scope"/> lets them; when an access policy restricts them, a query
-/// reading a hidden attribute, a metric query and an error-group rule they can't read error groups for are refused.
+/// reading a hidden attribute, a metric query their policies keep metrics from (#399) and an error-group rule they can't
+/// read error groups for are refused.
 /// </summary>
 public sealed record AlertRunAs(string UserId, AccessScope Scope);
 
@@ -364,12 +365,13 @@ public sealed class AlertRuleService(
     /// <summary>What a restricted user can't save a rule for: refused for an error-group rule.</summary>
     public const string ErrorGroupsDenied = "Error-group rules aren't available to you: an access policy limits what you can read.";
 
-    /// <summary>What a restricted user can't save a rule for: refused for a metric query.</summary>
-    public const string MetricsDenied = "Metric rules aren't available to you: an access policy limits what you can read.";
+    /// <summary>What a restricted user can't save a rule for: refused for a metric query when their scope refuses metrics.</summary>
+    public const string MetricsDenied =
+        "Metric rules aren't available to you: an access policy filters on more than where data was sent from (service, environment, resource attributes).";
 
     /// <summary>
     /// Adds what a rule run as <paramref name="scope"/> can't read to <paramref name="errors"/>: an error-group rule with
-    /// a row filter or hiding what error groups are made from, a metric query, or a query or chosen signal reading a hidden
+    /// a row filter or hiding what error groups are made from, a metric query when the scope refuses metrics, or a query or chosen signal reading a hidden
     /// attribute. Returns where in the query.
     /// </summary>
     private static TextSpan? CheckRunAs(
@@ -393,7 +395,23 @@ public sealed class AlertRuleService(
 
         if (AlertQuery.IsMetric(query))
         {
-            errors["query"] = [MetricsDenied];
+            // Read through the scope (#399): refused when it filters on more than what is fixed per series.
+            if (!scope.Permits(AccessNeed.Series, []))
+            {
+                errors["query"] = [MetricsDenied];
+                return null;
+            }
+
+            try
+            {
+                scope.CheckReads(AlertQuery.ParseMetric(query));
+            }
+            catch (TqlException ex)
+            {
+                errors["query"] = [ex.Message];
+                return ex.Span;
+            }
+
             return null;
         }
 
