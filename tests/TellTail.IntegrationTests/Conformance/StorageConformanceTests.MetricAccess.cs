@@ -242,6 +242,42 @@ public abstract partial class StorageConformanceTests<TBackend>
         }
     }
 
+    /// <summary>
+    /// A name sent as a sum by an allowed series and, later, as a gauge by one outside the scope: the caller's queries
+    /// take the type from the allowed points (the sum), and the list shows only it (council r3).
+    /// </summary>
+    [Fact]
+    public async Task A_metric_type_is_taken_from_the_allowed_points()
+    {
+        MetricPoint Mixed(int seconds, double value, string service, MetricType type) => new()
+        {
+            Name = "mixed",
+            Unit = "1",
+            Type = type,
+            Temporality = type == MetricType.Gauge ? MetricTemporalities.Unspecified : MetricTemporalities.Cumulative,
+            Monotonic = type == MetricType.Sum,
+            Timestamp = MA0.AddSeconds(seconds),
+            StartTime = type == MetricType.Gauge ? DateTimeOffset.UnixEpoch : MA0.AddHours(-2),
+            Service = service,
+            Environment = "prod",
+            Resource = new Dictionary<string, string> { ["service.name"] = service, ["region"] = "eu" },
+            Attributes = Attributes(("route", "/a")),
+            IngestedAt = MA0,
+            Value = value,
+        };
+
+        MetricPoint[] points = [Mixed(0, 1, "api", MetricType.Sum), Mixed(60, 4, "api", MetricType.Sum), Mixed(90, 100, "web", MetricType.Gauge)];
+        var data = await Backend.DatasetAsync("metric-types", points.Where(p => p.Timestamp <= MA0).ToArray(), points.Where(p => p.Timestamp > MA0).ToArray());
+        var metrics = ScopedMetrics(data, ApiInEu);
+        var range = new MetricListQuery { From = MA0.AddHours(-1), To = MA0.AddHours(1) };
+
+        Assert.Equal(["mixed sum 2"], (await metrics.ListMetricsAsync(range, Ct)).Select(m => $"{m.Name} {m.Type.ToString().ToLowerInvariant()} {m.Points}"));
+        Assert.Equal("3", await RunMetricAsync(metrics, "metric increase(mixed)"));
+        // Unrestricted, the newer gauge is the metric's type.
+        Assert.Equal(["mixed gauge 1", "mixed sum 2"], (await data.Metrics.ListMetricsAsync(range, Ct)).Select(m => $"{m.Name} {m.Type.ToString().ToLowerInvariant()} {m.Points}"));
+        Assert.Contains("a gauge", (await Assert.ThrowsAsync<TqlException>(() => RunMetricAsync(data.Metrics, "metric increase(mixed)"))).Message, StringComparison.Ordinal);
+    }
+
     // Each series twice: at MA0 (sealed) and a minute later (hot), cumulative ones from a start before the range.
     private Task<Dataset> MetricAccessAsync()
     {

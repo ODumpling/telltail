@@ -120,6 +120,37 @@ public sealed partial class AccessControlTests
         await AssertAlertRefusedAsync(_server.CreateAuthenticatedClient(Role.Editor), rule, AlertRuleService.MetricsDenied);
     }
 
+    // Council r3: a rule saved while its user could read metrics, whose policy then keeps them from them: its chart is
+    // refused, not answered from the stored baselines with an empty or pending chart.
+    [Fact]
+    public async Task A_metric_anomaly_chart_is_refused_once_a_policy_keeps_metrics_from_its_user()
+    {
+        await AppendMetricsAsync();
+        var policy = await PolicyAsync(new { name = "API", filter = "@Service = 'api'", roles = new[] { Role.Viewer, Role.Editor } });
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var id = await CreateAlertAsync(editor, new
+        {
+            title = "CPU",
+            query = "metric sum(cpu)",
+            window = "1h",
+            interval = "1m",
+            suppressFor = "0s",
+            channelIds = Array.Empty<int>(),
+            anomaly = new { sensitivity = 3, direction = "both", minHistory = "1d" },
+        });
+        Assert.Equal(HttpStatusCode.OK, (await editor.GetAsync($"/api/alerts/{id}/anomaly", Ct)).StatusCode);
+
+        var updated = await _admin.PutAsJsonAsync(
+            $"/api/access-policies/{policy}",
+            new { name = "API", filter = "@Service = 'api' and hour_of_day(@Timestamp) < 12", roles = new[] { Role.Viewer, Role.Editor }, version = 1 },
+            Ct);
+        Assert.True(updated.IsSuccessStatusCode, await updated.Content.ReadAsStringAsync(Ct));
+
+        var chart = await editor.GetAsync($"/api/alerts/{id}/anomaly", Ct);
+        Assert.Equal(HttpStatusCode.Forbidden, chart.StatusCode);
+        Assert.Equal(AccessControl.DeniedCode, (await chart.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("code").GetString());
+    }
+
     private static async Task<string> MetricRowsAsync(HttpClient client, string query)
     {
         var response = await client.PostAsJsonAsync("/api/query", new { query, from = T0.AddHours(-1), to = T0.AddHours(1) }, Ct);
