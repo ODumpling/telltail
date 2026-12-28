@@ -284,12 +284,10 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
     /// <remarks>
     /// Only the metric's name and the range are looked at, not the query's own conditions: so all it tells is whether the
     /// name has cumulative points at times the caller may see, and it reads no clock (a condition's <c>now()</c>). One more
-    /// list of the name, run only when the query found nothing (two with <paramref name="listFirst"/>: the caller's own list
-    /// first, and only for a caller this applies to, council r8).
+    /// list of the name, run only when the query found nothing.
     /// </remarks>
     /// <exception cref="AccessDeniedException">So.</exception>
-    public async Task ExplainNoneAsync(
-        MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default, bool listFirst = false)
+    public async Task ExplainNoneAsync(MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
         var caller = await source.GetAsync(cancellationToken);
@@ -299,12 +297,6 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
         }
 
         Check(caller, query);
-        if (listFirst && (await ListMetricsAsync(new MetricListQuery { Name = query.Metric, From = from, To = to, Limit = 1 }, cancellationToken)).Count > 0)
-        {
-            // A point of the metric the caller may read: the query's own conditions are why it found none.
-            return;
-        }
-
         // Read as the caller's other reads are (#430: no archived segments, unless the archive lets restricted reads have them).
         using var restricted = RestrictedReads.Enter();
         // Any cumulative point (or sum or histogram of unspecified temporality, let through only as one), not the newest

@@ -239,12 +239,13 @@ public static class AnomalyHistory
         var keep = 2 * Math.Max(1, seriesCap);
         var capped = false;
         var cursor = end;
+        var listed = new Listed(metrics);
         while (cursor > start && read < Math.Min((long)maxRows * Math.Clamp(series.Count, 1, Math.Max(1, seriesCap)), totalRows))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var span = TimeSpan.FromTicks(window.Ticks * Math.Min(bucketsPerQuery, (cursor - start).Ticks / window.Ticks));
             var rangeFrom = cursor - span;
-            var result = await QueryTimeout.RunAsync(timeout, ct => RunAsync(events, metrics, query, window, rangeFrom, cursor, now, queryRows, ct), cancellationToken);
+            var result = await QueryTimeout.RunAsync(timeout, ct => RunAsync(events, listed, query, window, rangeFrom, cursor, now, queryRows, ct), cancellationToken);
             if (result.Truncated && bucketsPerQuery > 1)
             {
                 // More rows than one query returns: the range again, in halves.
@@ -262,22 +263,22 @@ public static class AnomalyHistory
             }
         }
 
-        if (series.Count == 0 && query.Metric is { } metric)
+        if (!listed.Found && query.Metric is { } metric)
         {
-            // Nothing read (so the whole lookback was, and no row cap applied): refused, as a query of the lookback would be,
-            // when cumulative points a caller's time condition can't narrow are why (#433), so the rule's preview, baseline
-            // and chart say why, not that there is no history (council r6). As there, only when the caller may read no point
-            // of the metric in the lookback: one the query's own where (or a chart's group) leaves out is no history, not a
-            // refusal (council r7); and that list is read only for a caller the check applies to (council r8). Checked once,
-            // after the ranges are read, so it never keeps older deltas from being read; past the timeout, no history is the
-            // answer.
+            // No range's list of the metric found a point the caller may read (so nothing was read, and the ranges, read to
+            // the start, list all of [cursor, end) between them): refused, as a query of the lookback would be, when
+            // cumulative points a caller's time condition can't narrow are why (#433), so the rule's preview, baseline and
+            // chart say why, not that there is no history (council r6). Not when a point the caller may read is there and the
+            // query's own where (or a chart's group) leaves it out: that is no history, as for a query (council r7). Taken
+            // from the ranges' own lists, so it costs no list of its own (council r8). Checked once, after the ranges are
+            // read, so it never keeps older deltas from being read; past the timeout, no history is the answer.
             try
             {
                 await QueryTimeout.RunAsync(
                     timeout,
                     async ct =>
                     {
-                        await metrics.ExplainNoneAsync(metric, cursor, end, ct, listFirst: true);
+                        await metrics.ExplainNoneAsync(metric, cursor, end, ct);
                         return true;
                     },
                     cancellationToken);
@@ -379,6 +380,31 @@ public static class AnomalyHistory
     }
 
     private static DateTimeOffset Ceiling(DateTimeOffset at, TimeSpan window) => Floor(at, window) is var floor && floor < at ? floor + window : floor;
+
+    // A history's metric reads, noting whether a list of the metric (each range's, as MetricQueries.RunAsync reads it before
+    // the query, as the caller) found a point; the rest passes through, the caller's checks too.
+    private sealed class Listed(IMetricQuery inner) : IMetricQuery
+    {
+        public bool Found { get; private set; }
+
+        public async Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default)
+        {
+            var found = await inner.ListMetricsAsync(query, cancellationToken);
+            Found |= found.Count > 0;
+            return found;
+        }
+
+        public Task<MetricAttributes> ListMetricAttributesAsync(MetricAttributeQuery query, CancellationToken cancellationToken = default) =>
+            inner.ListMetricAttributesAsync(query, cancellationToken);
+
+        public Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default) =>
+            inner.QueryMetricAsync(aggregation, cancellationToken);
+
+        public Task CheckAsync(MetricQuery query, CancellationToken cancellationToken = default) => inner.CheckAsync(query, cancellationToken);
+
+        public Task ExplainNoneAsync(MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default) =>
+            inner.ExplainNoneAsync(query, from, to, cancellationToken);
+    }
 
     // One query of buckets: the rule's query grouped by time(window) first (so rows come oldest first), then its groups.
     private static Task<AggregateResult> RunAsync(

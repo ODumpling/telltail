@@ -38,12 +38,9 @@ public interface IMetricQuery
     /// <summary>
     /// Refuses <paramref name="query"/>, which found no data point in the range, when that is because of what the caller
     /// may read rather than because there are none (<see cref="MetricQueries.RunAsync"/>): nothing to refuse but for a
-    /// caller an access policy restricts. <paramref name="listFirst"/>: whether the caller's own list of the metric in the
-    /// range is yet to be read (a query that found no rows, not that its metric has no point the caller may read): if it
-    /// has one, nothing is refused.
+    /// caller an access policy restricts.
     /// </summary>
-    Task ExplainNoneAsync(
-        MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default, bool listFirst = false) =>
+    Task ExplainNoneAsync(MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
 }
 
