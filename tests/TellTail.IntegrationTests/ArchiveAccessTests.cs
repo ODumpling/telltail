@@ -256,7 +256,7 @@ public sealed class ArchiveAccessStoreTests : IDisposable
 
         using (var store = Open(maxQueryBytes: 1, restrictedReads: true))
         {
-            var refused = await Assert.ThrowsAsync<AccessDeniedException>(() => MetricAsync(Scoped(store, before).Metrics, "metric increase(jobs)"));
+            var refused = await Assert.ThrowsAsync<CumulativeRefusedException>(() => MetricAsync(Scoped(store, before).Metrics, "metric increase(jobs)"));
             Assert.Equal(AccessScope.CumulativeRefused, refused.Message);
         }
 

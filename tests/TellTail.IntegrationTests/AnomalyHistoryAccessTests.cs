@@ -37,7 +37,7 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
         var query = TqlParser.ParseMetric("metric increase(jobs)");
 
         // The range with the cumulative points alone is refused.
-        var refused = await Assert.ThrowsAsync<AccessDeniedException>(() => metrics.RunAsync(query, Now.AddDays(-4), Now.AddDays(-2), Now, 100, Ct));
+        var refused = await Assert.ThrowsAsync<CumulativeRefusedException>(() => metrics.RunAsync(query, Now.AddDays(-4), Now.AddDays(-2), Now, 100, Ct));
         Assert.Equal(AccessScope.CumulativeRefused, refused.Message);
 
         // A history read in ranges of 12 hours, newest first, reads it as none there.
@@ -80,7 +80,7 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
             return [.. history.Series.Select(s => s.Id)];
         }
 
-        await Assert.ThrowsAsync<AccessDeniedException>(() => metrics.RunAsync(TqlParser.ParseMetric("metric increase(jobs)"), Now.AddHours(-24), Now.AddHours(-8), Now, 100, Ct));
+        await Assert.ThrowsAsync<CumulativeRefusedException>(() => metrics.RunAsync(TqlParser.ParseMetric("metric increase(jobs)"), Now.AddHours(-24), Now.AddHours(-8), Now, 100, Ct));
         Assert.Equal(await GroupsAsync("plain"), await GroupsAsync("jobs"));
     }
 

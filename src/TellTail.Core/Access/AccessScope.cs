@@ -733,4 +733,11 @@ public enum AccessNeed
 }
 
 /// <summary>A read the caller's access policy doesn't allow: a 403.</summary>
-public sealed class AccessDeniedException(string message) : Exception(message);
+public class AccessDeniedException(string message) : Exception(message);
+
+/// <summary>
+/// A metric query refused because the only points of its metric the caller may see are cumulative ones their metric
+/// filter's time condition leaves out (<see cref="AccessScope.CumulativeRefused"/>, #433): a 403 like any other, told
+/// apart by type where a read takes it as no data instead (an anomaly rule's older history).
+/// </summary>
+public sealed class CumulativeRefusedException() : AccessDeniedException(AccessScope.CumulativeRefused);

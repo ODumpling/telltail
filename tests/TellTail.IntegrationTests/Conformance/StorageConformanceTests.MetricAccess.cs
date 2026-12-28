@@ -893,7 +893,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     {
         var data = await MetricTimeAsync();
 
-        var refused = await Assert.ThrowsAsync<AccessDeniedException>(() => RunTimeAsync(ScopedMetrics(data, TimeScope(metricFilter)), query));
+        var refused = await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunTimeAsync(ScopedMetrics(data, TimeScope(metricFilter)), query));
         Assert.Equal(AccessScope.CumulativeRefused, refused.Message);
         Assert.NotEqual("", await RunTimeAsync(data.Metrics, query));
     }
@@ -911,12 +911,12 @@ public abstract partial class StorageConformanceTests<TBackend>
         // A metric with points it lets through isn't refused for a where that matches only its cumulative ones: the check
         // reads only the name and the range (council r1). Nor is a where on the clock looked at.
         Assert.Equal("null", await RunTimeAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(mix) where kind = 'cumulative'"));
-        var clock = await Assert.ThrowsAsync<AccessDeniedException>(
+        var clock = await Assert.ThrowsAsync<CumulativeRefusedException>(
             () => RunTimeAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(total) where @Timestamp >= now() - 10m"));
         Assert.Equal(AccessScope.CumulativeRefused, clock.Message);
         // The check reads only what the caller may: not a series a hidden name leaves out, nor a tenant another policy does
         // (council r3), so those are no data, as the same with no point would be.
-        await Assert.ThrowsAsync<AccessDeniedException>(() => RunTimeAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(secretive)"));
+        await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunTimeAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(secretive)"));
         var hiding = AccessScope.Of([new AccessRule(1, "P", "Tenant = 'a'", ["secret"], Before)]);
         Assert.Equal("", await RunTimeAsync(ScopedMetrics(data, hiding), "metric increase(secretive)"));
         Assert.Equal("", await RunTimeAsync(ScopedMetrics(data, TimeScope(Before, "tenant = 'b'")), "metric increase(total)"));
@@ -924,7 +924,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         // ingested since the query found nothing would be wrong (council r3).
         var whole = ScopedMetrics(data, TimeScope("tenant = 'a' and (@Timestamp < '2026-12-03T12:00:00Z' or @Name = 'total')"));
         await whole.ExplainNoneAsync(TqlParser.ParseMetric("metric increase(total)"), B.AddDays(-2), B.AddDays(2), Ct);
-        await Assert.ThrowsAsync<AccessDeniedException>(
+        await Assert.ThrowsAsync<CumulativeRefusedException>(
             () => ScopedMetrics(data, TimeScope(Before)).ExplainNoneAsync(TqlParser.ParseMetric("metric increase(total)"), B.AddDays(-2), B.AddDays(2), Ct));
         // A filter without a time condition reads cumulative metrics as before (#428).
         Assert.Equal("507", await RunTimeAsync(ScopedMetrics(data, TimeScope("tenant = 'a'")), "metric increase(total)"));
@@ -966,7 +966,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var noon = ScopedMetrics(data, TimeScope(
             "tenant = 'a' and (@Name = 'total' or @Timestamp < '2026-12-03T12:00:00Z')", "@Timestamp >= '2026-12-03T12:00:00Z'"));
         Assert.DoesNotContain("total", (await noon.ListMetricsAsync(new MetricListQuery { From = B.AddDays(-2), To = B.AddDays(2) }, Ct)).Select(m => m.Name));
-        Assert.Equal(AccessScope.CumulativeRefused, (await Assert.ThrowsAsync<AccessDeniedException>(() => RunTimeAsync(noon, "metric increase(total)"))).Message);
+        Assert.Equal(AccessScope.CumulativeRefused, (await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunTimeAsync(noon, "metric increase(total)"))).Message);
         // The caller's own or (on the time too) can't widen it.
         var before = ScopedMetrics(data, TimeScope(Before));
         Assert.Equal("3", await RunTimeAsync(before, "metric increase(sent) where @Timestamp >= '2026-12-03T12:00:00Z' or tenant = 'a' or tenant = 'b'"));

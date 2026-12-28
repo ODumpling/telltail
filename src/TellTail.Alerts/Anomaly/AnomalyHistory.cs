@@ -246,7 +246,7 @@ public static class AnomalyHistory
             {
                 result = await QueryTimeout.RunAsync(timeout, ct => RunAsync(events, metrics, query, window, rangeFrom, cursor, now, queryRows, ct), cancellationToken);
             }
-            catch (AccessDeniedException ex) when (answered && ex.Message == AccessScope.CumulativeRefused)
+            catch (CumulativeRefusedException) when (answered)
             {
                 // A range, after the first read, in which a caller whose metric filter reads the time may read only cumulative
                 // points it leaves out (#433): none there for them, read on as any range without data is (so how the rest is

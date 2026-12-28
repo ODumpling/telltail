@@ -279,7 +279,7 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
             cancellationToken);
         if (there.Count > 0)
         {
-            throw new AccessDeniedException(AccessScope.CumulativeRefused);
+            throw new CumulativeRefusedException();
         }
     }
 
