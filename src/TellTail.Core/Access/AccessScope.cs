@@ -129,7 +129,7 @@ public sealed class AccessScope
     /// policies' metric filters allow (<see cref="RestrictMetricsAtTheirTime"/>).
     /// </summary>
     public const string CumulativeRefused =
-        "Cumulative sums and histograms aren't available to you: an access policy's metric filter reads the time, and a cumulative point holds everything since its series started, times the filter leaves out included. Gauges and delta sums and histograms are.";
+        "Cumulative sums and histograms aren't available to you: an access policy's metric filter reads the time, and a cumulative point holds everything since its series started, so it can be let through only by a part of the filter that doesn't read the time. Gauges and delta sums and histograms are.";
 
     /// <summary>
     /// A policy's metric filter (#428) as TQL: a <see cref="ParseFilter"/> filter on data points

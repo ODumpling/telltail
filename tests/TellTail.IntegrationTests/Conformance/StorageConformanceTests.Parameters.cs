@@ -583,6 +583,8 @@ public abstract partial class StorageConformanceTests<TBackend>
             [
                 Edge("cpu", MetricType.Gauge, null, t0.AddTicks(-20), 1), Edge("cpu", MetricType.Gauge, null, t0.AddTicks(-10), 1),
                 Edge("load", MetricType.Sum, t0.AddTicks(-20), t0.AddSeconds(30), 100), Edge("load", MetricType.Sum, t0.AddTicks(-10), t0.AddSeconds(30), 1),
+                Edge("early", MetricType.Sum, t0.AddHours(-1), t0.AddTicks(-20), 1, MetricTemporalities.Cumulative),
+                Edge("cut", MetricType.Sum, t0.AddHours(-1), t0.AddTicks(-10), 1, MetricTemporalities.Cumulative),
             ]).ToArray();
         var data = await Backend.DatasetAsync("metric-scope-fields", points);
         var filter = $"@Timestamp >= '2026-12-03T09:59:59.999999Z' and ({FourLists()})";
@@ -596,21 +598,26 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("", await RunMetricAsync(metrics, "metric count(nothing)", t0.AddMinutes(-1), t0.AddMinutes(1)));
         // A cumulative metric of a value in the lists: refused for it, the check's scope packed too (council r5).
         await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunMetricAsync(metrics, "metric increase(jobs)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+        // The check tests a cumulative point at its own time against the packed cutoff, to the microsecond (council r6).
+        Assert.Equal("", await RunMetricAsync(metrics, "metric increase(early)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+        await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunMetricAsync(metrics, "metric increase(cut)", t0.AddMinutes(-1), t0.AddMinutes(1)));
     }
 
-    // A point of n = 0 (#433's test of a policy's metric filter of a thousand values): a gauge at its time, or a delta.
-    private static MetricPoint Edge(string name, MetricType type, DateTimeOffset? start, DateTimeOffset at, double value) => new()
-    {
-        Name = name,
-        Type = type,
-        Temporality = type == MetricType.Gauge ? MetricTemporalities.Unspecified : MetricTemporalities.Delta,
-        Monotonic = type != MetricType.Gauge,
-        Timestamp = at,
-        StartTime = start ?? DateTimeOffset.UnixEpoch,
-        Value = value,
-        Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(0) },
-        IngestedAt = at,
-    };
+    // A point of n = 0 (#433's test of a policy's metric filter of a thousand values): a gauge at its time, or a sum (a delta
+    // unless `temporality` says otherwise).
+    private static MetricPoint Edge(
+        string name, MetricType type, DateTimeOffset? start, DateTimeOffset at, double value, string temporality = MetricTemporalities.Delta) => new()
+        {
+            Name = name,
+            Type = type,
+            Temporality = type == MetricType.Gauge ? MetricTemporalities.Unspecified : temporality,
+            Monotonic = type != MetricType.Gauge,
+            Timestamp = at,
+            StartTime = start ?? DateTimeOffset.UnixEpoch,
+            Value = value,
+            Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(0) },
+            IngestedAt = at,
+        };
 
     /// <summary>
     /// Where the server refuses a request for its fields (#327): measured with the driver as the store uses it, reported

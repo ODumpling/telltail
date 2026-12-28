@@ -1,5 +1,4 @@
 using System.Globalization;
-using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
@@ -240,21 +239,7 @@ public static class AnomalyHistory
             cancellationToken.ThrowIfCancellationRequested();
             var span = TimeSpan.FromTicks(window.Ticks * Math.Min(bucketsPerQuery, (cursor - start).Ticks / window.Ticks));
             var rangeFrom = cursor - span;
-            AggregateResult result;
-            try
-            {
-                result = await QueryTimeout.RunAsync(timeout, ct => RunAsync(events, metrics, query, window, rangeFrom, cursor, now, queryRows, ct), cancellationToken);
-            }
-            catch (CumulativeRefusedException)
-            {
-                // A range in which a caller whose metric filter reads the time may read only cumulative points it leaves out
-                // (#433): none there for them, read on as any range without data is, so how the rest is read (and whether
-                // older deltas they may read are reached) depends only on what they may read. The rule's evaluations say why
-                // (the refusal as their error); refusing here would keep a metric with delta and cumulative series from
-                // ever learning.
-                result = new AggregateResult([], [], false);
-            }
-
+            var result = await QueryTimeout.RunAsync(timeout, ct => RunAsync(events, metrics, query, window, rangeFrom, cursor, now, queryRows, ct), cancellationToken);
             if (result.Truncated && bucketsPerQuery > 1)
             {
                 // More rows than one query returns: the range again, in halves.
@@ -376,8 +361,14 @@ public static class AnomalyHistory
             return events.AggregateAsync(new EventAggregation { Query = bucketed, From = from, To = to, Now = now, Limit = limit }, cancellationToken);
         }
 
+        // A range in which a caller whose metric filter reads the time may read only cumulative points it leaves out (#433)
+        // is none there for them, read on as any range without data is, so how the rest is read (and whether older deltas
+        // they may read are reached) depends only on what they may read; nor is the range's time spent finding out why
+        // (council r6). The rule's evaluations say why (the refusal as their error); refusing here would keep a metric with
+        // delta and cumulative series from ever learning.
         var metric = query.Metric!;
-        return metrics.RunAsync(metric with { GroupBy = [new TimeBucket(window, metric.Span), .. metric.GroupBy] }, from, to, now, limit, cancellationToken);
+        return metrics.RunAsync(
+            metric with { GroupBy = [new TimeBucket(window, metric.Span), .. metric.GroupBy] }, from, to, now, limit, cancellationToken, explainNone: false);
     }
 
     // Adds a query's rows to their series, keeping at most `keep`: from the first range read (none kept yet), the groups

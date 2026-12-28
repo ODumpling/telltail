@@ -1,5 +1,6 @@
 using TellTail.Alerts.Anomaly;
 using TellTail.Core.Access;
+using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Query;
 using TellTail.Storage.Embedded;
@@ -107,6 +108,30 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
             queryRows: 8, maxRows: 10_000, seriesCap: 10, totalRows: 100_000, TimeSpan.FromSeconds(30), groupsHint: 1, Ct);
 
         Assert.Equal([4d], Assert.Single(history.Series).Values.Select(v => v.Value));
+
+        // Nor does the check of why a range has none take a range's time: one that would run past it isn't run (council r6).
+        history = await AnomalyHistory.ReadAsync(
+            null!, new NeverExplained(metrics), new AnomalyQuery(null, query), TimeSpan.FromHours(1), Now.AddDays(-1), Now, Now,
+            queryRows: 8, maxRows: 10_000, seriesCap: 10, totalRows: 100_000, TimeSpan.FromSeconds(5), groupsHint: 1, Ct);
+        Assert.Equal([4d], Assert.Single(history.Series).Values.Select(v => v.Value));
+    }
+
+    // A caller's reads whose check of why a query found none never ends (it would run past the range's timeout).
+    private sealed class NeverExplained(IMetricQuery inner) : IMetricQuery
+    {
+        public Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default) =>
+            inner.ListMetricsAsync(query, cancellationToken);
+
+        public Task<MetricAttributes> ListMetricAttributesAsync(MetricAttributeQuery query, CancellationToken cancellationToken = default) =>
+            inner.ListMetricAttributesAsync(query, cancellationToken);
+
+        public Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default) =>
+            inner.QueryMetricAsync(aggregation, cancellationToken);
+
+        public Task CheckAsync(MetricQuery query, CancellationToken cancellationToken = default) => inner.CheckAsync(query, cancellationToken);
+
+        public Task ExplainNoneAsync(MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default) =>
+            Task.Delay(Timeout.Infinite, cancellationToken);
     }
 
     private static MetricPoint Jobs(string service, string temporality, DateTimeOffset start, DateTimeOffset at, double value) => new()
