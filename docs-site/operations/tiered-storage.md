@@ -66,6 +66,15 @@ Searches, aggregates, error groups, traces, metrics and profiles read archived s
 
 A download that fails, whose size doesn't match the catalog's, or whose MD5 doesn't match the one recorded when it was uploaded, fails the query (a later query tries again) and is never read: a damaged object fails with an error naming its key (restore it from a bucket version or replica). A damaged object isn't downloaded again for a minute: queries needing it meanwhile fail at once with the same error, so a restored object is read a minute after the failure at most. Segments archived before MD5s were recorded are checked by size only.
 
+### Callers under access policies
+
+`MaxQueryBytes` limits only callers no [access policy](/operations/access-policies) applies to. A query lists the archived segments in its range (and those its text filter doesn't rule out) before the caller's policies narrow the rows, so a refusal, and the size it names, would tell a restricted caller how much archived data there is that they can't read. So a restricted caller's query (and an alert rule or scheduled report read as one) is never refused for the archived data it needs, and what it reads of the archive doesn't depend on what is archived:
+
+- **By default (`Storage:Archive:RestrictedReads: false`) it reads no archived segment**, as if they weren't stored: its results, counts and charts leave out data older than about `Storage:Archive:After` (what has been archived), with no error. Hot and local segments are read as usual. Opening an archived event or trace by id finds nothing, and an error group's status can be changed only from its local occurrences.
+- **With `Storage:Archive:RestrictedReads: true` it reads them, with no limit in bytes:** only `Query:Timeout` (or `Query:AlertTimeout`) and `Query:MaxRange` bound it. Such a query can download more than `MaxQueryBytes` and pin it in the cache until it ends, so set a `Query:Timeout` (and perhaps a `Query:MaxRange`) that keeps its downloads within the disk you have. How long a query takes, and so whether it times out, still depends on how much it downloads, as a query over local data depends on how much it scans.
+
+Callers no policy applies to (Admins and users outside every policy, unrestricted API keys) read the archive as above either way.
+
 ## Retention
 
 [Retention](/operations/retention) applies to archived segments as to local ones. A segment past its retention is removed from the catalog first; its object is deleted by the next archive pass, once no query still reads it. Per-filter rules rewrite an archived segment holding events they expired: it is downloaded, written again without those events as a new local segment (archived again later), and its old object deleted. Each archived segment remembers when the rules last found nothing to remove in it, so a pass downloads only segments where rows have aged past a rule since; adding or changing a rule makes the next pass check every archived event segment once. An event segment holding events a rule has already expired is archived only after retention has rewritten it.

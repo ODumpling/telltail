@@ -70,6 +70,8 @@ public static class PinEndpoints
         if (stored is not null && (await access.GetAsync(cancellationToken)).IsRestricted)
         {
             // Pinned whole, as anyone's pin is: every reader gets the copy through their own scope (PinService).
+            // Read as for them (RestrictedReads): what is archived is read as their own lookup read it.
+            using var restricted = RestrictedReads.Enter();
             stored = await EventEndpoints.FindAsync(reads.Events, eventId, cancellationToken);
         }
 

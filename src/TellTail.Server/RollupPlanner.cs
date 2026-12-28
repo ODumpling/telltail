@@ -146,6 +146,8 @@ public sealed partial class RollupPlanner(
         string? name = null;
         try
         {
+            // Read as the caller's own (RestrictedReads): the rollup's parts left to the events read archived segments as theirs.
+            using var restricted = RestrictedReads.EnterFor(access);
             return await AggregateAsync(aggregation, n => name = n, cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not (OperationCanceledException or QueryTimeoutException or QueryTooLargeException))

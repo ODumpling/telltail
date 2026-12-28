@@ -1,0 +1,336 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Access;
+using TellTail.Core.Errors;
+using TellTail.Core.Events;
+using TellTail.Core.Metrics;
+using TellTail.Core.Profiles;
+using TellTail.Core.Storage;
+using TellTail.Core.Traces;
+using TellTail.Data.Users;
+using TellTail.Query;
+using TellTail.Storage.Embedded;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Archived data and callers an access policy applies to (#430): the per-query limit on archived bytes counts whole
+/// segments before the caller's scope narrows them, so it never applies to them. By default they read no archived segment
+/// (as if not stored); with <c>Storage:Archive:RestrictedReads</c> they read them uncharged. Either way a restricted read
+/// is never refused, nor reads differently, for what is archived; callers no policy applies to are limited as before.
+/// Every signal: events, spans, metric points, profile samples, and the error groups made of events and spans.
+/// </summary>
+public sealed class ArchiveAccessStoreTests : IDisposable
+{
+    private const string Prefix = "telltail/";
+    private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-03T12:00:00Z");
+    private static readonly DateTimeOffset Old = Now.AddDays(-30);
+    private static readonly DateTimeOffset Recent = Now.AddHours(-2);
+    private static readonly DateTimeOffset From = Now.AddDays(-40);
+    private const string AllowedTrace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    private const string HiddenTrace = "0af7651916cd43dd8448eb211c80319c";
+    private const string RecentTrace = "a3ce929d0e0e47364bf92f3577b34da6";
+
+    private static readonly AccessScope ApiOnly = AccessScope.Of([new AccessRule(1, "API only", "@Service = 'api'", [])]);
+
+    private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-archive-access-").FullName;
+    private readonly FakeSegmentArchive _archive = new();
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public void Dispose() => Directory.Delete(_dataPath, recursive: true);
+
+    [Fact]
+    public async Task By_default_a_restricted_caller_reads_no_archived_segment_and_is_never_refused_for_them()
+    {
+        await ArchiveAsync();
+        // Room for no archived segment at all: a caller no policy applies to is refused, as before.
+        using var store = Open(maxQueryBytes: 1);
+        var reads = Scoped(store, ApiOnly);
+
+        // Events: only the recent (local) one, from the archived range too; no download, no refusal.
+        Assert.Equal(["recent api"], (await reads.Events.SearchAsync(new EventSearch { From = From, Limit = 100 }, Ct)).Select(e => e.Message));
+        Assert.Equal(["recent api"], (await reads.Events.SearchAsync(new EventSearch { Limit = 100 }, Ct)).Select(e => e.Message));
+        Assert.Equal(["1"], Cells(await reads.Events.AggregateAsync(Count(From), Ct)));
+        // A range whose only data is archived (the hidden service's and the caller's own) reads as if nothing were stored.
+        Assert.Empty(await reads.Events.SearchAsync(new EventSearch { From = Old.AddDays(-1), To = Old.AddDays(1), Limit = 100 }, Ct));
+        Assert.Equal(["0"], Cells(await reads.Events.AggregateAsync(Count(Old.AddDays(-1), Old.AddDays(1)), Ct)));
+        // Spans: the archived trace isn't found, the recent one is.
+        Assert.Empty(await reads.Traces.GetTraceAsync(AllowedTrace, cancellationToken: Ct));
+        Assert.Single(await reads.Traces.GetTraceAsync(RecentTrace, cancellationToken: Ct));
+        Assert.Equal([RecentTrace], (await reads.Traces.ListTracesAsync(new TraceSearch { From = From }, Ct)).Select(t => t.TraceId));
+
+        // Metrics: the archived points aren't read; the recent one is.
+        Assert.Equal("1", await MetricAsync(reads.Metrics, "metric count(requests)"));
+        Assert.Equal(["requests"], (await reads.Metrics.ListMetricsAsync(new MetricListQuery { From = From }, Ct)).Select(m => m.Name));
+        Assert.Empty(await reads.Metrics.ListMetricsAsync(new MetricListQuery { From = Old.AddDays(-1), To = Old.AddDays(1) }, Ct));
+
+        // Profiles: the recent sample only.
+        Assert.Equal(1, (await reads.Profiles.ReadStacksAsync(Profile(From), 100, long.MaxValue, Ct)).Total);
+        Assert.Equal([1L], (await reads.Profiles.ListProfileTypesAsync(new ProfileTypeQuery { From = From }, Ct)).Select(p => p.Total));
+
+        // Error groups (events and spans): the recent occurrence only.
+        Assert.Equal([1L], (await reads.ErrorGroups.ListErrorGroupsAsync(Errors(From), Ct)).Groups.Select(g => g.Count));
+
+        Assert.Equal(0, _archive.Downloads);
+
+        // The same store refuses a caller no policy applies to, as before (archived events are what an aggregate reads first).
+        var refused = await Assert.ThrowsAsync<ArchivedDataLimitException>(() => store.AggregateAsync(Count(From), Ct));
+        Assert.Contains("Storage:Archive:MaxQueryBytes", refused.Message, StringComparison.Ordinal);
+        Assert.Equal(0, _archive.Downloads);
+    }
+
+    [Fact]
+    public async Task A_restricted_read_leaves_out_archived_segments_whatever_they_hold()
+    {
+        await ArchiveAsync();
+        using var store = Open();
+        var reads = Scoped(store, ApiOnly);
+
+        // An archived event the caller may read isn't found by id either, while a caller no policy applies to finds it.
+        var id = (await store.SearchAsync(new EventSearch { From = Old.AddDays(-1), To = Old.AddDays(1), Limit = 100, Filter = TqlParser.Parse("@Service = 'api'") }, Ct))[0].Id;
+        Assert.Empty(await reads.Events.SearchAsync(new EventSearch { Filter = TqlParser.Parse($"@Id = '{id}'"), Limit = 1 }, Ct));
+        var downloads = _archive.Downloads;
+
+        // A hidden-attribute-only scope is restricted too: what it hides is archived data the caller can't read.
+        var hiding = Scoped(store, AccessScope.Of([new AccessRule(2, "No emails", null, ["Email"])]));
+        Assert.Equal(["recent api", "recent secret"], (await hiding.Events.SearchAsync(new EventSearch { From = From, Limit = 100 }, Ct)).Select(e => e.Message).Order(StringComparer.Ordinal));
+        Assert.Equal(downloads, _archive.Downloads);
+
+        // Unrestricted, everything is read.
+        Assert.Equal(5, (await store.SearchAsync(new EventSearch { From = From, Limit = 100 }, Ct)).Count);
+        Assert.Equal(3, (await store.ListTracesAsync(new TraceSearch { From = From }, Ct)).Count);
+    }
+
+    [Fact]
+    public async Task With_RestrictedReads_a_restricted_caller_reads_archived_segments_with_no_limit_in_bytes()
+    {
+        await ArchiveAsync();
+        using var store = Open(maxQueryBytes: 1, restrictedReads: true);
+        var reads = Scoped(store, ApiOnly);
+
+        Assert.Equal(["recent api", "old api"], (await reads.Events.SearchAsync(new EventSearch { From = From, Limit = 100 }, Ct)).Select(e => e.Message));
+        Assert.Equal(["2"], Cells(await reads.Events.AggregateAsync(Count(From), Ct)));
+        Assert.Single(await reads.Traces.GetTraceAsync(AllowedTrace, cancellationToken: Ct));
+        Assert.Empty(await reads.Traces.GetTraceAsync(HiddenTrace, cancellationToken: Ct));
+        Assert.Equal([RecentTrace, AllowedTrace], (await reads.Traces.ListTracesAsync(new TraceSearch { From = From }, Ct)).Select(t => t.TraceId));
+        Assert.Equal("2", await MetricAsync(reads.Metrics, "metric count(requests)"));
+        Assert.Equal(2, (await reads.Profiles.ReadStacksAsync(Profile(From), 100, long.MaxValue, Ct)).Total);
+        Assert.Equal([2L], (await reads.ErrorGroups.ListErrorGroupsAsync(Errors(From), Ct)).Groups.Select(g => g.Count));
+        Assert.True(_archive.Downloads > 0);
+
+        // A caller no policy applies to is still limited.
+        await Assert.ThrowsAsync<ArchivedDataLimitException>(() => store.AggregateAsync(Count(From), Ct));
+        await Assert.ThrowsAsync<ArchivedDataLimitException>(() => new StoreReads(store, store, store, store, store, store).Metrics.RunAsync(
+            TqlParser.ParseMetric("metric count(requests)"), From, Now, Now, 100, Ct));
+    }
+
+    [Fact]
+    public async Task The_mark_holds_only_within_its_scope()
+    {
+        Assert.False(RestrictedReads.Active);
+        using (RestrictedReads.EnterFor(AccessScope.Unrestricted))
+        {
+            Assert.False(RestrictedReads.Active);
+        }
+
+        using (RestrictedReads.Enter())
+        {
+            Assert.True(RestrictedReads.Active);
+            using (RestrictedReads.Enter())
+            {
+                Assert.True(RestrictedReads.Active);
+            }
+
+            Assert.True(RestrictedReads.Active);
+            await Task.Yield();
+            Assert.True(await Task.Run(() => RestrictedReads.Active, Ct));
+        }
+
+        Assert.False(RestrictedReads.Active);
+
+        // Entered in an async method that returns without disposing: the caller's context is untouched.
+        static async Task Leak()
+        {
+            await Task.Yield();
+            _ = RestrictedReads.Enter();
+        }
+
+        await Leak();
+        Assert.False(RestrictedReads.Active);
+    }
+
+    /// <summary>
+    /// Per signal, an archived segment 30 days old holding the hidden service's rows and one of the caller's (service
+    /// <c>api</c>), and a recent local segment with one row of each service.
+    /// </summary>
+    private async Task ArchiveAsync()
+    {
+        using var store = Open();
+        await store.AppendAsync([Event(Old, "secret", "old secret"), Event(Old.AddMinutes(1), "secret", "old secret"), Event(Old.AddMinutes(2), "api", "old api")], Ct);
+        await store.SealAsync(Ct);
+        await store.AppendAsync([Event(Recent, "secret", "recent secret"), Event(Recent.AddMinutes(1), "api", "recent api")], Ct);
+        await store.SealAsync(Ct);
+
+        await store.AppendAsync([Span(HiddenTrace, "00f067aa0ba902b1", Old, "secret"), Span(AllowedTrace, "00f067aa0ba902b2", Old.AddMinutes(1), "api")], Ct);
+        await store.SealSpansAsync(Ct);
+        await store.AppendAsync([Span(RecentTrace, "00f067aa0ba902b3", Recent, "api")], Ct);
+        await store.SealSpansAsync(Ct);
+
+        await store.AppendAsync([Point(Old, "secret"), Point(Old.AddMinutes(1), "secret"), Point(Old.AddMinutes(2), "api")], Ct);
+        await store.SealMetricsAsync(Ct);
+        await store.AppendAsync([Point(Recent, "api"), Point(Recent.AddMinutes(1), "secret")], Ct);
+        await store.SealMetricsAsync(Ct);
+
+        await store.AppendAsync([Sample(Old, "secret"), Sample(Old.AddMinutes(1), "api")], Ct);
+        await store.SealProfilesAsync(Ct);
+        await store.AppendAsync([Sample(Recent, "api"), Sample(Recent.AddMinutes(1), "secret")], Ct);
+        await store.SealProfilesAsync(Ct);
+
+        var result = await store.ArchiveAsync(Now.AddDays(-7), RetentionPolicy.KeepForever, Now, Ct);
+        Assert.Equal(4, result.SegmentsArchived);
+        Assert.Equal(0, _archive.Downloads);
+    }
+
+    private DuckDbEventStore Open(long? maxQueryBytes = null, bool restrictedReads = false)
+    {
+        var store = DuckDbEventStore.Open(_dataPath);
+        store.UseArchive(_archive, Prefix, ArchiveOptions.DefaultCacheBytes, maxQueryBytes, restrictedReads);
+        return store;
+    }
+
+    private static (IEventQuery Events, ITraceQuery Traces, IMetricQuery Metrics, IProfileQuery Profiles, IErrorGroupQuery ErrorGroups) Scoped(
+        DuckDbEventStore store, AccessScope scope)
+    {
+        var source = new FixedAccessScope(scope);
+        return (new ScopedEventQuery(store, source), new ScopedTraceQuery(store, source), new ScopedMetricQuery(store, source),
+            new ScopedProfileQuery(store, source), new ScopedErrorGroupQuery(store, source));
+    }
+
+    private static EventAggregation Count(DateTimeOffset from, DateTimeOffset? to = null) =>
+        new() { Query = TqlParser.ParseAggregate("select count(*)"), From = from, To = to ?? Now, Limit = 10 };
+
+    private static string[] Cells(AggregateResult result) => [.. result.Rows.SelectMany(r => r).Select(c => Convert.ToString(c, System.Globalization.CultureInfo.InvariantCulture)!)];
+
+    private static async Task<string> MetricAsync(IMetricQuery metrics, string query)
+    {
+        var result = await metrics.RunAsync(TqlParser.ParseMetric(query), From, Now, Now, 100, Ct);
+        return string.Join("; ", result.Rows.Select(r => string.Join(" ", r.Select(c => Convert.ToString(c, System.Globalization.CultureInfo.InvariantCulture)))));
+    }
+
+    private static ProfileFilter Profile(DateTimeOffset from) => new() { Type = "cpu", Unit = "nanoseconds", From = from, To = Now };
+
+    private static ErrorGroupSearch Errors(DateTimeOffset from) => new() { From = from, To = Now, Limit = 100 };
+
+    private static LogEvent Event(DateTimeOffset timestamp, string service, string message) => new()
+    {
+        Id = Guid.CreateVersion7(timestamp),
+        Timestamp = timestamp,
+        IngestedAt = timestamp,
+        Level = LogLevels.Error,
+        MessageTemplate = message,
+        Message = message,
+        TemplateHash = 1,
+        Service = service,
+        ErrorGroup = "0123456789abcdef",
+    };
+
+    private static Span Span(string traceId, string spanId, DateTimeOffset start, string service) => new()
+    {
+        TraceId = traceId,
+        SpanId = spanId,
+        Name = "op",
+        Kind = SpanKinds.Server,
+        Start = start,
+        DurationNs = 1_000,
+        Status = SpanStatuses.Ok,
+        IngestedAt = start,
+        Service = service,
+        Attributes = new Dictionary<string, JsonElement>(),
+    };
+
+    private static MetricPoint Point(DateTimeOffset at, string service) => new()
+    {
+        Name = "requests",
+        Type = MetricType.Gauge,
+        Timestamp = at,
+        Value = 1,
+        Service = service,
+        Resource = new Dictionary<string, string> { ["service.name"] = service },
+        IngestedAt = at,
+    };
+
+    private static ProfileSample Sample(DateTimeOffset at, string service) => new()
+    {
+        Timestamp = at,
+        EndTime = at,
+        Service = service,
+        Type = "cpu",
+        Unit = "nanoseconds",
+        Stack = ["main", service],
+        Value = 1,
+        ProfileId = "p-" + service + at.ToUnixTimeSeconds(),
+        IngestedAt = at,
+    };
+}
+
+/// <summary>Archived data and restricted callers over the API (#430).</summary>
+public sealed class ArchiveAccessServerTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    /// <summary>
+    /// The issue's case: a range whose only archived data is outside the caller's scope. A caller no policy applies to is
+    /// refused (and told how much it needs); a restricted one gets the same answer as over a range with nothing archived.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_restricted_caller_gets_no_refusal_or_size_for_archived_data_outside_their_scope(bool restrictedReads)
+    {
+        var archive = new FakeSegmentArchive();
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string>
+            {
+                ["Storage:Archive:Enabled"] = "true",
+                ["Storage:Archive:Bucket"] = "bucket",
+                ["Storage:Archive:After"] = "2.00:00:00",
+                ["Storage:Archive:MaxQueryBytes"] = "1",
+                ["Storage:Archive:RestrictedReads"] = restrictedReads ? "true" : "false",
+            },
+            s => s.AddSingleton<ISegmentArchive>(archive));
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PostAsJsonAsync("/api/access-policies", new { name = "API only", filter = "@Service = 'api'", roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
+        var viewer = server.CreateAuthenticatedClient(Role.Viewer);
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var old = DateTimeOffset.UtcNow.AddDays(-10);
+        await store.AppendAsync(
+            [new LogEvent { Id = Guid.CreateVersion7(), Timestamp = old, IngestedAt = old, Level = LogLevels.Warning, MessageTemplate = "Disk low", Message = "Disk low", TemplateHash = 7, Service = "db" }],
+            Ct);
+        await store.SealAsync(Ct);
+        await server.Services.GetRequiredService<TellTail.Server.SegmentArchiver>().RunAsync(Ct);
+        Assert.Single(archive.Objects);
+        var from = Uri.EscapeDataString(old.AddDays(-1).ToString("O"));
+        var to = Uri.EscapeDataString(old.AddDays(1).ToString("O"));
+
+        // Unrestricted: refused, with the size, as before.
+        var refused = await admin.GetAsync($"/api/events?from={from}&to={to}", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        Assert.Contains("Storage:Archive:MaxQueryBytes", await refused.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+
+        // Restricted: an empty page, as over a range with nothing stored, and the same for an aggregate.
+        foreach (var range in new[] { (from, to), (Uri.EscapeDataString(old.AddDays(-30).ToString("O")), Uri.EscapeDataString(old.AddDays(-29).ToString("O"))) })
+        {
+            var page = await viewer.GetAsync($"/api/events?from={range.Item1}&to={range.Item2}", Ct);
+            Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+            Assert.Equal(0, (await page.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("events").GetArrayLength());
+        }
+
+        var counted = await viewer.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = old.AddDays(-1), to = old.AddDays(1) }, Ct);
+        Assert.Equal(HttpStatusCode.OK, counted.StatusCode);
+        // Without RestrictedReads nothing is downloaded; with it, the segment once (then from the cache).
+        Assert.Equal(restrictedReads ? 1 : 0, archive.Downloads);
+    }
+}

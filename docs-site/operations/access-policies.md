@@ -71,6 +71,10 @@ Some reads can't be narrowed by a row filter, so they are refused (`403`, `code:
 
 What a restricted user can still see: definitions, which hold no stored data (signals, dashboards and their queries, computed fields, rollups, workspaces, alert rules they may see, notification channels, scheduled reports), and their own query history. How far a rollup is built, while it is first catching up, also gives away roughly how old the oldest stored events are.
 
+### Archived data
+
+On the embedded store with [tiered storage](/operations/tiered-storage), a restricted caller's queries (and alert rules and reports read through a policy) leave segments archived in object storage out by default, as if not stored, so they read nothing older than about `Storage:Archive:After`. The per-query limit on archived data (`Storage:Archive:MaxQueryBytes`) counts whole segments before a policy narrows their rows, so refusing at it would tell the caller how much archived data their policies keep from them. `Storage:Archive:RestrictedReads: true` lets restricted callers read archived segments with no limit in bytes, bounded by `Query:Timeout` and `Query:MaxRange` only ([Callers under access policies](/operations/tiered-storage#callers-under-access-policies)). Either way such a query is never refused, nor reads differently, for what is archived.
+
 ## Alert rules
 
 A rule **runs as the user who last saved it** (created, edited or imported in a [template](/features/templates)): it reads through their policies as they are when it runs, so it counts what they could, and an Admin's (or an unrestricted user's) reads everything. Rules saved before access policies existed read everything until they are saved again, and so does every rule while sign-in is off. So:

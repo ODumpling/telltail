@@ -113,6 +113,16 @@ public sealed class ArchiveOptions
     /// </summary>
     public long? MaxQueryBytes { get; set; }
 
+    /// <summary>
+    /// Whether callers an access policy applies to read archived segments (#430). <see cref="MaxQueryBytes"/> can't limit
+    /// them: what a query lists is all that is archived in its range, before their scope narrows it, so a refusal (or how
+    /// much it says the query needs) would tell them how much archived data they can't read. Off (default): their queries
+    /// leave archived segments out, as if not stored. On: they read them, with no limit in bytes (only
+    /// <c>Query:Timeout</c> and <c>Query:MaxRange</c> bound such a query). Callers no policy applies to are limited by
+    /// <see cref="MaxQueryBytes"/> either way.
+    /// </summary>
+    public bool RestrictedReads { get; set; }
+
     /// <summary>The default of <see cref="StallTimeout"/>.</summary>
     public static readonly TimeSpan DefaultStallTimeout = TimeSpan.FromMinutes(5);
 

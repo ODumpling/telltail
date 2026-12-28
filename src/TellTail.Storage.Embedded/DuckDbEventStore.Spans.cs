@@ -189,6 +189,11 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
             }
         }
 
+        if (lease.SkipsArchived)
+        {
+            files = [.. files.Where(f => !_archived.ContainsKey(f.Path))];
+        }
+
         var paths = await ReadPathsAsync([.. files.Select(f => f.Path)], cancellationToken);
         files = [.. files.Select((f, i) => (paths[i], f.Format))];
         var source = $"SELECT {SpanColumns} FROM spans WHERE trace_id = $trace_id";
