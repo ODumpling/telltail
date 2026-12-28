@@ -6,6 +6,7 @@ using TellTail.Core;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Core.Storage;
 using TellTail.Data.Alerts;
 using TellTail.Data.Signals;
 using TellTail.Query;
@@ -75,6 +76,7 @@ public sealed partial class AlertEvaluator(
     AlertDeliveryGate gate,
     IOptions<QueryLimitOptions> limits,
     IOptions<AlertOptions> options,
+    IOptions<StorageOptions> storage,
     FailureText failures,
     ILogger<AlertEvaluator> logger)
 {
@@ -141,11 +143,12 @@ public sealed partial class AlertEvaluator(
         double? value = null;
         AlertGroupResult? groups = null;
         (bool Known, string? Value) key = default;
+        AccessScope scope;
         IReadOnlySet<int> withheld;
         try
         {
             // As the rule's user (AlertReads), on this store (AlertScopes.KeyOfAsync).
-            var scope = await reads.ScopeAsync(rule, cancellationToken);
+            scope = await reads.ScopeAsync(rule, cancellationToken);
             key = (true, await reads.KeyAsync(scope, rule.RunScopeKey, cancellationToken));
             withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
             var (events, metrics) = (reads.Store.EventsFor(scope), reads.Store.MetricsFor(scope));
@@ -210,7 +213,7 @@ public sealed partial class AlertEvaluator(
             Withheld = withheld,
             Computed = computed,
             Anomaly = rule.Condition == AlertConditionKind.Anomaly
-                ? new AnomalyJudge(rule, baselines, computed, AnomalyBaselines.Lookback(options.Value, limits.Value), now, noData == 0)
+                ? new AnomalyJudge(rule, baselines, computed, AnomalyBaselines.Lookback(options.Value, limits.Value, storage.Value, scope.IsRestricted), now, noData == 0)
                 : null,
         };
         var delivered = groups is null

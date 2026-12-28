@@ -9,6 +9,7 @@ using TellTail.Core;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Core.Storage;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Computed;
@@ -36,6 +37,7 @@ public sealed partial class AnomalyBaselines(
     MetadataRestoreGate restores,
     IOptions<AlertOptions> options,
     IOptions<QueryLimitOptions> limits,
+    IOptions<StorageOptions> storage,
     FailureText failures,
     ILogger<AnomalyBaselines> logger)
 {
@@ -77,6 +79,35 @@ public sealed partial class AnomalyBaselines(
 
     /// <summary>This server's <see cref="Lookback(AlertOptions, QueryLimitOptions)"/>.</summary>
     public TimeSpan Lookback() => Lookback(options.Value, limits.Value);
+
+    /// <summary>
+    /// How far back baselines learn for a rule read through a <paramref name="restricted"/> scope: the
+    /// <see cref="Lookback(AlertOptions, QueryLimitOptions)"/>, but no further back than such reads see
+    /// (<see cref="StorageOptions.RestrictedHistory"/>: they leave archived segments out, #430). So a rule's least history
+    /// counts for at most a day less than that (<see cref="MinHistory"/>), and its baselines get ready.
+    /// </summary>
+    public static TimeSpan Lookback(AlertOptions options, QueryLimitOptions limits, StorageOptions storage, bool restricted) =>
+        Lookback(options, limits) is var lookback && restricted && storage.RestrictedHistory() is { } local && local < lookback ? local : lookback;
+
+    /// <summary>This server's <see cref="Lookback(AlertOptions, QueryLimitOptions, StorageOptions, bool)"/>.</summary>
+    public TimeSpan Lookback(bool restricted) => Lookback(options.Value, limits.Value, storage.Value, restricted);
+
+    /// <summary>How <see cref="RestrictedUnusableError(bool)"/> starts: a rule whose last refresh failed with it is due again once it no longer holds.</summary>
+    public const string RestrictedUnusable = "Anomaly rules learn from at least 2 days of history, but rules read under access policies read only ";
+
+    /// <summary>
+    /// Why a rule read through <paramref name="scope"/> can't learn: restricted, it reads less than 2 days of history
+    /// (<see cref="Usable"/>), as <c>Storage:Archive:After</c> keeps no more local (#430). Null when it can (or when only
+    /// <c>Query:MaxRange</c> is too short: a rule isn't saved then).
+    /// </summary>
+    public string? RestrictedUnusableError(AccessScope scope) => RestrictedUnusableError(scope.IsRestricted);
+
+    /// <summary><see cref="RestrictedUnusableError(AccessScope)"/> for a rule read through a scope that is <paramref name="restricted"/> or not.</summary>
+    public string? RestrictedUnusableError(bool restricted) =>
+        restricted && Lookback(restricted: true) is var lookback && !Usable(lookback) && Usable(Lookback())
+            ? RestrictedUnusable + $"{AlertDuration.Format(lookback)} "
+                + "(Storage:Archive:After: older data is archived, and left out of their reads). An Admin can turn on Storage:Archive:RestrictedReads, or archive later."
+            : null;
 
     /// <summary>
     /// Whether anomaly rules can learn anything with this lookback: at least 2 days (<see cref="AnomalyOptions.MinLookback"/>;
@@ -139,7 +170,7 @@ public sealed partial class AnomalyBaselines(
         AnomalyQuery query, AccessScope scope, TimeSpan window, DateTimeOffset now, int groupCap, int groupsHint, CancellationToken cancellationToken, bool preview = false)
     {
         var limit = limits.Value;
-        var lookback = Lookback(options.Value, limit);
+        var lookback = Lookback(options.Value, limit, storage.Value, scope.IsRestricted);
         var read = await ReadAsync(query, scope, window, now - lookback, now, now, groupsHint, cancellationToken, preview);
 
         // An ungrouped count is 0 (not unknown) from when the store has events: its history starts then, not at its first.
@@ -218,21 +249,31 @@ public sealed partial class AnomalyBaselines(
                 return false;
             }
 
-            var learned = await LearnAsync(query, scope, rule.Window, now, options.Value.GroupCap, hint, deadline.Token);
-            rows = [.. learned.Series.Select(s => new AlertBaseline
+            if (RestrictedUnusableError(scope) is { } unusable)
             {
-                RuleId = ruleId,
-                SeriesId = s.History.Id,
-                Name = s.History.Key?.Name,
-                Values = s.History.Key?.Values,
-                Basis = basis,
-                ComputedAt = learned.Read.To,
-                HistoryFrom = s.History.HistoryFrom == DateTimeOffset.MaxValue ? learned.Read.To : s.History.HistoryFrom,
-                LearnedFrom = s.LearnedFrom == DateTimeOffset.MaxValue ? learned.Read.To : s.LearnedFrom,
-                Shortened = s.Shortened,
-                Samples = s.Samples,
-                Slots = s.Slots,
-            })];
+                // Nothing to learn from: no baselines, and the rule says why (else it would be ready with none of the
+                // history the model needs, and never fire).
+                error = unusable;
+                rows = [];
+            }
+            else
+            {
+                var learned = await LearnAsync(query, scope, rule.Window, now, options.Value.GroupCap, hint, deadline.Token);
+                rows = [.. learned.Series.Select(s => new AlertBaseline
+                {
+                    RuleId = ruleId,
+                    SeriesId = s.History.Id,
+                    Name = s.History.Key?.Name,
+                    Values = s.History.Key?.Values,
+                    Basis = basis,
+                    ComputedAt = learned.Read.To,
+                    HistoryFrom = s.History.HistoryFrom == DateTimeOffset.MaxValue ? learned.Read.To : s.History.HistoryFrom,
+                    LearnedFrom = s.LearnedFrom == DateTimeOffset.MaxValue ? learned.Read.To : s.LearnedFrom,
+                    Shortened = s.Shortened,
+                    Samples = s.Samples,
+                    Slots = s.Slots,
+                })];
+            }
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {

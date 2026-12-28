@@ -176,7 +176,9 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         await using (var list = connection.CreateCommand())
         {
             // Archived segments whose trace id sidecar rules the trace out aren't downloaded.
-            list.CommandText = "SELECT path, format, CASE WHEN archive_key IS NOT NULL THEN bloom END FROM span_segments";
+            // A query that reads no archived segment lists only local ones (QueryLease.SkipsArchived).
+            list.CommandText = "SELECT path, format, CASE WHEN archive_key IS NOT NULL THEN bloom END FROM span_segments"
+                + (lease.SkipsArchived ? " WHERE archive_key IS NULL" : "");
             await using var reader = await list.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {

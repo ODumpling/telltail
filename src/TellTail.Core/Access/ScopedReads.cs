@@ -101,6 +101,7 @@ public sealed class ScopedEventQuery(IEventQuery inner, IAccessScopeSource sourc
 
         scope.Demand(AccessNeed.Scoped);
         scope.CheckReads(search.Filter);
+        using var restricted = RestrictedReads.Enter();
         return scope.Strip(await inner.SearchAsync(search with { Filter = scope.RestrictEvents(search.Filter) }, cancellationToken));
     }
 
@@ -118,6 +119,7 @@ public sealed class ScopedEventQuery(IEventQuery inner, IAccessScopeSource sourc
         // The query's where is its filter, on the events before any stage (and each joined query's, on the events it reads):
         // the scope's own properties, parsed apart, are never a piped query's field of the same name.
         var query = aggregation.Query.WithEventFilter(scope.RestrictEvents);
+        using var restricted = RestrictedReads.Enter();
         return await inner.AggregateAsync(aggregation with { Query = query }, cancellationToken);
     }
 
@@ -171,6 +173,7 @@ public sealed class ScopedTraceQuery(ITraceQuery inner, IAccessScopeSource sourc
 
         scope.Demand(AccessNeed.Scoped);
         scope.CheckReads(filter);
+        using var restricted = RestrictedReads.Enter();
         return scope.Strip(await inner.GetTraceAsync(traceId, limit, scope.RestrictSpans(filter), cancellationToken));
     }
 
@@ -186,6 +189,7 @@ public sealed class ScopedTraceQuery(ITraceQuery inner, IAccessScopeSource sourc
         scope.Demand(AccessNeed.Scoped);
         scope.CheckReads(search.Filter);
         scope.CheckReads(search.Scope);
+        using var restricted = RestrictedReads.Enter();
         return await inner.ListTracesAsync(search with { Scope = scope.RestrictSpans(search.Scope) }, cancellationToken);
     }
 
@@ -201,6 +205,7 @@ public sealed class ScopedTraceQuery(ITraceQuery inner, IAccessScopeSource sourc
         // What a call is to is shown as is: it can't be stripped of a hidden attribute it is named by.
         scope.Demand(AccessNeed.Scoped, ServiceMapAttributes);
         scope.CheckReads(query.Scope);
+        using var restricted = RestrictedReads.Enter();
         return await inner.GetServiceMapAsync(query with { Scope = scope.RestrictSpans(query.Scope) }, cancellationToken);
     }
 }
@@ -219,7 +224,9 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
     public async Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
-        var scope = Scope(await source.GetAsync(cancellationToken), query.Scope);
+        var caller = await source.GetAsync(cancellationToken);
+        var scope = Scope(caller, query.Scope);
+        using var restricted = RestrictedReads.EnterFor(caller);
         return await inner.ListMetricsAsync(query with { Scope = scope }, cancellationToken);
     }
 
@@ -228,7 +235,12 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
         ArgumentNullException.ThrowIfNull(query);
         var caller = await source.GetAsync(cancellationToken);
         var scope = Scope(caller, query.Scope);
-        var found = await inner.ListMetricAttributesAsync(query with { Scope = scope }, cancellationToken);
+        MetricAttributes found;
+        using (RestrictedReads.EnterFor(caller))
+        {
+            found = await inner.ListMetricAttributesAsync(query with { Scope = scope }, cancellationToken);
+        }
+
         // HiddenSeries leaves out the series carrying a hidden key; the names are taken out too, should one slip through.
         return caller.HiddenAttributes.Count == 0 && caller.HiddenResources.Count == 0 ? found : new MetricAttributes(
             [.. found.Attributes.Where(a => !caller.HiddenAttributes.Contains(a))],
@@ -246,6 +258,7 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
 
         Check(caller, aggregation.Query);
         var query = aggregation.Query with { Where = caller.RestrictMetrics(aggregation.Query.Where) };
+        using var restricted = RestrictedReads.Enter();
         return await inner.QueryMetricAsync(aggregation with { Query = query }, cancellationToken);
     }
 
@@ -293,36 +306,39 @@ public sealed class ScopedProfileQuery(IProfileQuery inner, IAccessScopeSource s
     public async Task<IReadOnlyList<ProfileTypeInfo>> ListProfileTypesAsync(ProfileTypeQuery query, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
-        var scope = await ScopeAsync(query.Scope, cancellationToken);
+        var (caller, scope) = await ScopeAsync(query.Scope, cancellationToken);
+        using var restricted = RestrictedReads.EnterFor(caller);
         return await inner.ListProfileTypesAsync(query with { Scope = scope }, cancellationToken);
     }
 
     public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(filter);
-        var scope = await ScopeAsync(filter.Scope, cancellationToken);
+        var (caller, scope) = await ScopeAsync(filter.Scope, cancellationToken);
+        using var restricted = RestrictedReads.EnterFor(caller);
         return await inner.ReadStacksAsync(filter with { Scope = scope }, maxStacks, maxSize, cancellationToken);
     }
 
     public async Task<IReadOnlyList<ProfilePoint>> ReadSeriesAsync(ProfileFilter filter, TimeSpan step, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(filter);
-        var scope = await ScopeAsync(filter.Scope, cancellationToken);
+        var (caller, scope) = await ScopeAsync(filter.Scope, cancellationToken);
+        using var restricted = RestrictedReads.EnterFor(caller);
         return await inner.ReadSeriesAsync(filter with { Scope = scope }, step, cancellationToken);
     }
 
     // The read's scope narrowed to the caller's: refused when their row filter reads more than where samples were sent from.
-    private async Task<Predicate?> ScopeAsync(Predicate? scope, CancellationToken cancellationToken)
+    private async Task<(AccessScope Caller, Predicate? Scope)> ScopeAsync(Predicate? scope, CancellationToken cancellationToken)
     {
         var caller = await source.GetAsync(cancellationToken);
         if (!caller.IsRestricted)
         {
-            return scope;
+            return (caller, scope);
         }
 
         caller.Demand(AccessNeed.Resources);
         caller.CheckReads(scope);
-        return caller.ResourceFilter is { } filter ? scope is null ? filter : new AndPredicate(filter, scope, scope.Span) : scope;
+        return (caller, caller.ResourceFilter is { } filter ? scope is null ? filter : new AndPredicate(filter, scope, scope.Span) : scope);
     }
 }
 
@@ -333,32 +349,48 @@ public sealed class ScopedProfileQuery(IProfileQuery inner, IAccessScopeSource s
 /// </summary>
 public sealed class ScopedServicePerformanceQuery(IServicePerformanceQuery inner, IAccessScopeSource source) : IServicePerformanceQuery
 {
-    public async Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
-        await inner.GetServicesAsync(await ScopeAsync(query, cancellationToken), cancellationToken);
+    public async Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default)
+    {
+        var (caller, scoped) = await ScopeAsync(query, cancellationToken);
+        using var restricted = RestrictedReads.EnterFor(caller);
+        return await inner.GetServicesAsync(scoped, cancellationToken);
+    }
 
-    public async Task<ServiceOperationStats> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
-        await inner.GetOperationsAsync(await ScopeAsync(query, cancellationToken), cancellationToken);
+    public async Task<ServiceOperationStats> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default)
+    {
+        var (caller, scoped) = await ScopeAsync(query, cancellationToken);
+        using var restricted = RestrictedReads.EnterFor(caller);
+        return await inner.GetOperationsAsync(scoped, cancellationToken);
+    }
 
-    public async Task<IReadOnlyList<LatencyBucket>> GetLatencyHistogramAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
-        await inner.GetLatencyHistogramAsync(await ScopeAsync(query, cancellationToken), cancellationToken);
+    public async Task<IReadOnlyList<LatencyBucket>> GetLatencyHistogramAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default)
+    {
+        var (caller, scoped) = await ScopeAsync(query, cancellationToken);
+        using var restricted = RestrictedReads.EnterFor(caller);
+        return await inner.GetLatencyHistogramAsync(scoped, cancellationToken);
+    }
 
     public async Task<IReadOnlyList<RequestStatsPoint>> GetRequestSeriesAsync(
-        ServicePerformanceQuery query, TimeSpan step, CancellationToken cancellationToken = default) =>
-        await inner.GetRequestSeriesAsync(await ScopeAsync(query, cancellationToken), step, cancellationToken);
+        ServicePerformanceQuery query, TimeSpan step, CancellationToken cancellationToken = default)
+    {
+        var (caller, scoped) = await ScopeAsync(query, cancellationToken);
+        using var restricted = RestrictedReads.EnterFor(caller);
+        return await inner.GetRequestSeriesAsync(scoped, step, cancellationToken);
+    }
 
     // The query narrowed to the requests the caller may read.
-    private async Task<ServicePerformanceQuery> ScopeAsync(ServicePerformanceQuery query, CancellationToken cancellationToken)
+    private async Task<(AccessScope Caller, ServicePerformanceQuery Query)> ScopeAsync(ServicePerformanceQuery query, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(query);
         var scope = await source.GetAsync(cancellationToken);
         if (!scope.IsRestricted)
         {
-            return query;
+            return (scope, query);
         }
 
         scope.Demand(AccessNeed.Scoped);
         scope.CheckReads(query.Scope);
-        return query with { Scope = scope.RestrictSpans(query.Scope) };
+        return (scope, query with { Scope = scope.RestrictSpans(query.Scope) });
     }
 }
 
@@ -383,6 +415,7 @@ public sealed class ScopedErrorGroupQuery(IErrorGroupQuery inner, IAccessScopeSo
             search = search with { EventScope = scope.RestrictEvents(search.EventScope), SpanScope = scope.RestrictSpans(search.SpanScope) };
         }
 
+        using var restricted = RestrictedReads.EnterFor(scope);
         return await inner.ListErrorGroupsAsync(search, cancellationToken);
     }
 
@@ -398,6 +431,7 @@ public sealed class ScopedErrorGroupQuery(IErrorGroupQuery inner, IAccessScopeSo
             query = query with { EventScope = scope.RestrictEvents(query.EventScope), SpanScope = scope.RestrictSpans(query.SpanScope) };
         }
 
+        using var restricted = RestrictedReads.EnterFor(scope);
         return await inner.ErrorGroupTrendAsync(query, cancellationToken);
     }
 }

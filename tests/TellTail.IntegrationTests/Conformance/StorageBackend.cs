@@ -498,6 +498,9 @@ public sealed class ArchivedEmbeddedBackend : EmbeddedBackend
                 ["Storage:Archive:Bucket"] = "conformance",
                 // Queries read past the tiny cache: MaxQueryBytes, unset, is at least 10 GiB whatever the cache's size.
                 ["Storage:Archive:CacheBytes"] = "1",
+                // So the access tests read through a caller's scope over archived segments too (by default such a caller
+                // reads none: ArchiveAccessStoreTests).
+                ["Storage:Archive:RestrictedReads"] = "true",
             },
             s =>
             {

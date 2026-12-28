@@ -98,7 +98,8 @@ function baselineText(rule: AlertRule): string | undefined {
     case 'none':
       return 'The query has no history to learn from yet'
     case 'error':
-      return `Couldn’t learn it: ${baseline.error ?? 'unknown error'}`
+      // Without its own full stop: the details add one.
+      return `Couldn’t learn it: ${(baseline.error ?? 'unknown error').replace(/\.$/, '')}`
   }
 }
 
@@ -410,7 +411,12 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
               <>
                 <dt className="text-muted-foreground">Baseline</dt>
                 <dd className={rule.anomaly.baseline.status === 'error' ? 'text-destructive' : undefined}>
-                  {baselineText(rule)}. Needs {rule.anomaly.minHistory} of history to fire.
+                  {baselineText(rule)}.
+                  {/* After an error, what it would need says nothing. */}
+                  {rule.anomaly.baseline.status !== 'error' &&
+                    ` Needs ${rule.anomaly.baseline.needs ?? rule.anomaly.minHistory} of history to fire${
+                      rule.anomaly.baseline.needs ? ` (of the ${rule.anomaly.minHistory} set: no more can be read)` : ''
+                    }.`}
                 </dd>
                 {!grouped && state.lastExpected != null && (
                   <>

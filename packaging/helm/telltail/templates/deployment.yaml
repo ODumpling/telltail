@@ -113,6 +113,8 @@ spec:
             - name: Storage__Archive__MaxQueryBytes
               value: {{ .Values.archive.maxQueryBytes | int64 | quote }}
             {{- end }}
+            - name: Storage__Archive__RestrictedReads
+              value: {{ .Values.archive.restrictedReads | quote }}
             {{- with .Values.archive.existingSecret }}
             - name: Storage__Archive__AccessKeyId
               valueFrom: { secretKeyRef: { name: {{ . }}, key: access-key-id } }
