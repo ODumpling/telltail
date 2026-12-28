@@ -166,26 +166,62 @@ public sealed class ScopedTraceQuery(ITraceQuery inner, IAccessScopeSource sourc
     }
 }
 
-/// <summary>Metrics through a caller's <see cref="AccessScope"/>: refused to any restricted caller (data points aren't events or spans).</summary>
+/// <summary>
+/// Metrics through a caller's <see cref="AccessScope"/> (#399): narrowed by its row filter when that reads only what is
+/// fixed per series (<see cref="AccessScope.SeriesFilter"/>: service, environment, resource attributes), refused when it
+/// reads anything else. The series carrying a hidden attribute or resource attribute are left out
+/// (<see cref="AccessScope.HiddenSeries"/>), a query reading one is refused, and hidden names are never listed. The
+/// stores apply the scope to the points read, before anything else of the query (<see cref="MetricListQuery.Scope"/>,
+/// <see cref="MetricAttributeQuery.Scope"/>, the query's <c>where</c>).
+/// </summary>
 public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource source) : IMetricQuery
 {
     public async Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default)
     {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unrestricted);
-        return await inner.ListMetricsAsync(query, cancellationToken);
+        ArgumentNullException.ThrowIfNull(query);
+        var scope = await ScopeAsync(query.Scope, cancellationToken);
+        return await inner.ListMetricsAsync(query with { Scope = scope }, cancellationToken);
     }
 
-    public async Task<MetricAttributes> ListMetricAttributesAsync(
-        string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default)
+    public async Task<MetricAttributes> ListMetricAttributesAsync(MetricAttributeQuery query, CancellationToken cancellationToken = default)
     {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unrestricted);
-        return await inner.ListMetricAttributesAsync(name, from, to, cancellationToken);
+        ArgumentNullException.ThrowIfNull(query);
+        var caller = await source.GetAsync(cancellationToken);
+        var scope = await ScopeAsync(query.Scope, cancellationToken);
+        var found = await inner.ListMetricAttributesAsync(query with { Scope = scope }, cancellationToken);
+        // A key whose value is null isn't left out by HiddenSeries (has() is false for it): its name still never shows.
+        return caller.HiddenAttributes.Count == 0 && caller.HiddenResources.Count == 0 ? found : new MetricAttributes(
+            [.. found.Attributes.Where(a => !caller.HiddenAttributes.Contains(a))],
+            [.. found.Resource.Where(r => !caller.HiddenResources.Contains(r))]);
     }
 
     public async Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default)
     {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unrestricted);
-        return await inner.QueryMetricAsync(aggregation, cancellationToken);
+        ArgumentNullException.ThrowIfNull(aggregation);
+        var caller = await source.GetAsync(cancellationToken);
+        if (!caller.IsRestricted)
+        {
+            return await inner.QueryMetricAsync(aggregation, cancellationToken);
+        }
+
+        caller.Demand(AccessNeed.Series);
+        caller.CheckReads(aggregation.Query);
+        var query = aggregation.Query with { Where = caller.RestrictMetrics(aggregation.Query.Where) };
+        return await inner.QueryMetricAsync(aggregation with { Query = query }, cancellationToken);
+    }
+
+    // A read's scope narrowed to the caller's: refused when their row filter reads more than what is fixed per series.
+    private async Task<Predicate?> ScopeAsync(Predicate? scope, CancellationToken cancellationToken)
+    {
+        var caller = await source.GetAsync(cancellationToken);
+        if (!caller.IsRestricted)
+        {
+            return scope;
+        }
+
+        caller.Demand(AccessNeed.Series);
+        caller.CheckReads(scope);
+        return caller.RestrictMetrics(scope);
     }
 }
 

@@ -149,6 +149,7 @@ public static class TqlTree
         Conditional c => [c.Condition, c.Then, c.Else],
         FunctionCall f => f.Arguments,
         AggregateQuery q => [.. q.Aggregates, .. Optional(q.Where), .. q.GroupBy, .. Optional(q.Having), .. q.OrderBy, .. Optional(q.Pipeline)],
+        MetricQuery q => [.. Optional(q.Where), .. q.GroupBy],
 
         // What runs: the conditions, lookups, joins (each its query and keys), later stats' aggregates and keys, the sorts
         // run (each part's last before a limit, and the result's) and the columns; the first stats' aggregates and keys are the

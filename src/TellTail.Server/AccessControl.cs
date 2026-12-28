@@ -31,8 +31,12 @@ public enum DataAccess
     /// <summary>Reads what a row filter can't narrow (storage totals, HTTP checks): refused (403) to a caller whose policy filters rows.</summary>
     Unfiltered,
 
-    /// <summary>Reads what no access policy applies to (metrics): refused to any caller a policy restricts.</summary>
-    Unrestricted,
+    /// <summary>
+    /// Reads data a row filter narrows only by whole series (metrics): narrowed by a filter that reads only service,
+    /// environment and resource attributes (<see cref="AccessScope.SeriesFilter"/>), without the series carrying a hidden
+    /// name, refused (403) to a caller whose filter reads anything else.
+    /// </summary>
+    Series,
 
     /// <summary>Returns no stored telemetry: settings, definitions (signals, dashboards, alert rules' text), the caller's own things.</summary>
     None,
@@ -66,7 +70,7 @@ public static class AccessControl
         ("profiles", AccessNeed.Resources, []),
         ("httpChecks", AccessNeed.Unfiltered, HttpCheckRunner.EventAttributes),
         ("storage", AccessNeed.Unfiltered, []),
-        ("metrics", AccessNeed.Unrestricted, []),
+        ("metrics", AccessNeed.Series, []),
     ];
 
     /// <summary>The <see cref="NamedReads"/> <paramref name="scope"/> refuses, by name.</summary>
@@ -109,8 +113,8 @@ public static class AccessControl
     }
 
     /// <summary>
-    /// Refuses (403) a request to an <see cref="DataAccess.Unfiltered"/> or <see cref="DataAccess.Unrestricted"/>
-    /// endpoint the caller's scope can't be applied to, or to one made from an attribute the scope hides (its
+    /// Refuses (403) a request to a <see cref="DataAccess.Resources"/>, <see cref="DataAccess.Series"/> or
+    /// <see cref="DataAccess.Unfiltered"/> endpoint the caller's scope can't be applied to, or to one made from an attribute the scope hides (its
     /// <see cref="DataAccessMetadata.Sources"/>, <see cref="DataAccess.Scoped"/> ones too), before it runs; answers a
     /// read a scoped service refused (<see cref="AccessDeniedException"/>) with a 403, and a query a read refused
     /// (<see cref="TqlException"/>: a hidden attribute) with a 400 saying where. After authorization: the caller is known.
@@ -122,14 +126,14 @@ public static class AccessControl
             var metadata = http.GetEndpoint()?.Metadata.GetMetadata<DataAccessMetadata>();
             try
             {
-                if (metadata?.Access is DataAccess.Resources or DataAccess.Unfiltered or DataAccess.Unrestricted || metadata is { Access: DataAccess.Scoped, Sources.Count: > 0 })
+                if (metadata?.Access is DataAccess.Resources or DataAccess.Series or DataAccess.Unfiltered || metadata is { Access: DataAccess.Scoped, Sources.Count: > 0 })
                 {
                     var scope = await http.RequestServices.GetRequiredService<RequestAccessScope>().GetAsync(http.RequestAborted);
                     var need = metadata.Access switch
                     {
                         DataAccess.Resources => AccessNeed.Resources,
                         DataAccess.Unfiltered => AccessNeed.Unfiltered,
-                        DataAccess.Unrestricted => AccessNeed.Unrestricted,
+                        DataAccess.Series => AccessNeed.Series,
                         _ => AccessNeed.Scoped,
                     };
                     scope.Demand(need, metadata.Sources ?? []);

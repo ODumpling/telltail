@@ -25,9 +25,9 @@ public sealed record AccessRule(int Id, string Name, string? Filter, IReadOnlyLi
 /// </summary>
 /// <remarks>
 /// Reads go through the scoped read services (<see cref="ScopedEventQuery"/> and its siblings), which apply the scope
-/// whoever calls them. Data that a row filter can't narrow (storage totals, metrics; profiles unless the filter reads only
-/// where they were sent from: <see cref="ResourceFilter"/>) is refused to a caller with one (<see cref="Demand"/>): an
-/// <see cref="AccessDeniedException"/>.
+/// whoever calls them. Data that a row filter can't narrow (storage totals; profiles unless the filter reads only where
+/// they were sent from: <see cref="ResourceFilter"/>; metrics unless it reads only what is fixed per series:
+/// <see cref="SeriesFilter"/>) is refused to a caller with one (<see cref="Demand"/>): an <see cref="AccessDeniedException"/>.
 /// A policy that no longer parses refuses everything (<see cref="Problem"/>) rather than being skipped.
 /// </remarks>
 public sealed class AccessScope
@@ -49,6 +49,49 @@ public sealed class AccessScope
         ResourceFilter = events is not null && events.Properties().All(r => r.Property
             is ResourceProperty
             or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment or BuiltIn.Timestamp }) ? events : null;
+        SeriesFilter = problem is null && events is not null && events.Properties().All(r => r.Property
+            is ResourceProperty
+            or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment }) ? ParseSeriesFilter(rules) : null;
+        HiddenSeries = HiddenSeriesOf(attributes, resources);
+    }
+
+    // The policies' filters parsed for data points, ANDed; null when one doesn't parse for them (metrics stay refused).
+    private static Predicate? ParseSeriesFilter(IReadOnlyList<AccessRule> rules)
+    {
+        Predicate? filter = null;
+        try
+        {
+            foreach (var rule in rules.Where(r => !string.IsNullOrWhiteSpace(r.Filter)))
+            {
+                filter = And(filter, ParseFilter(rule.Filter!, TqlTarget.Metrics));
+            }
+        }
+        catch (TqlException)
+        {
+            return null;
+        }
+
+        // Parsed for data points, it must still read only what it read for events: never a property of another meaning.
+        return filter is not null && filter.Properties().All(r => r.Property
+            is ResourceProperty
+            or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment }) ? filter : null;
+    }
+
+    // not has(key) for each hidden attribute and resource attribute (ordinal, for one result whatever the set's order).
+    private static Predicate? HiddenSeriesOf(FrozenSet<string> attributes, FrozenSet<string> resources)
+    {
+        Predicate? excluded = null;
+        foreach (var key in attributes.Order(StringComparer.Ordinal))
+        {
+            excluded = And(excluded, new NotPredicate(new HasPredicate(new AttributeProperty([key], default), default), default));
+        }
+
+        foreach (var key in resources.Order(StringComparer.Ordinal))
+        {
+            excluded = And(excluded, new NotPredicate(new HasPredicate(new ResourceProperty(key, default), default), default));
+        }
+
+        return excluded;
     }
 
     /// <summary>Length of a restricted scope's <see cref="Key"/>: 32 hex digits.</summary>
@@ -126,6 +169,25 @@ public sealed class AccessScope
     /// A new one reading anything else must be refused here.
     /// </remarks>
     public Predicate? ResourceFilter { get; }
+
+    /// <summary>
+    /// The row filter parsed for metric data points (<see cref="TqlTarget.Metrics"/>), when it reads only what is fixed
+    /// for a whole series: <c>@Service</c>, <c>@Environment</c> and <c>@Resource.&lt;key&gt;</c> (ingest derives the first
+    /// two from the resource, which a series is told apart by). Such a filter keeps or drops whole series, so an increase
+    /// is never taken between a point it allows and one it doesn't. Null when a filter reads anything else (an attribute,
+    /// which a data point may have of another meaning; <c>@Timestamp</c>, as a cumulative point holds what happened
+    /// before it), or doesn't parse for data points, or there is none: then a scope that <see cref="FiltersRows"/> refuses
+    /// metrics (<see cref="AccessNeed.Series"/>).
+    /// </summary>
+    public Predicate? SeriesFilter { get; }
+
+    /// <summary>
+    /// The data points left out for the hidden names: <c>not has(key)</c> for each hidden attribute and resource attribute
+    /// (null when none is hidden). Attributes tell series apart, so a hidden one can't be stripped from what metrics show
+    /// (counting a gauge's points or summing each series' last value would tell how many values it has): the series that
+    /// carry one aren't read at all. Fixed per series, as <see cref="SeriesFilter"/> is.
+    /// </summary>
+    public Predicate? HiddenSeries { get; }
 
     /// <summary>Top-level attribute keys never returned (ordinal: attribute names are case-sensitive).</summary>
     public IReadOnlySet<string> HiddenAttributes { get; }
@@ -317,6 +379,21 @@ public sealed class AccessScope
     public Predicate? RestrictSpans(Predicate? filter) => And(SpanFilter, filter);
 
     /// <summary>
+    /// <paramref name="filter"/> (on metric data points) narrowed to the series the scope allows: its
+    /// <see cref="SeriesFilter"/> and <see cref="HiddenSeries"/> first. Only for a scope that permits
+    /// <see cref="AccessNeed.Series"/>.
+    /// </summary>
+    public Predicate? RestrictMetrics(Predicate? filter)
+    {
+        if (!Permits(AccessNeed.Series, []))
+        {
+            throw new AccessDeniedException(Problem ?? DeniedMessage);
+        }
+
+        return And(And(SeriesFilter, HiddenSeries), filter);
+    }
+
+    /// <summary>
     /// Refuses a query (filter, expression, aggregate or piped query, for events or spans) that reads a hidden attribute or
     /// resource attribute, directly or through a computed field or a piped query's field, with a <see cref="TqlException"/>
     /// pointing at it. Treating it as missing instead would still let the query tell values apart (through
@@ -356,7 +433,9 @@ public sealed class AccessScope
     /// Refuses (<see cref="AccessDeniedException"/>) what the scope can't be applied to: anything when a policy is
     /// broken (<see cref="Problem"/>); <see cref="AccessNeed.Unfiltered"/> data when rows are filtered;
     /// <see cref="AccessNeed.Resources"/> data when rows are filtered other than by where they were sent from
-    /// (<see cref="ResourceFilter"/> is null); <see cref="AccessNeed.Unrestricted"/> data when any policy applies.
+    /// (<see cref="ResourceFilter"/> is null); <see cref="AccessNeed.Series"/> data when rows are filtered other than by
+    /// what is fixed per series (<see cref="SeriesFilter"/> is null); <see cref="AccessNeed.Unrestricted"/> data when any
+    /// policy applies.
     /// </summary>
     public void Demand(AccessNeed need) => Demand(need, []);
 
@@ -382,6 +461,7 @@ public sealed class AccessScope
         return Problem is null
             && !(need == AccessNeed.Unfiltered && FiltersRows)
             && !(need == AccessNeed.Resources && FiltersRows && ResourceFilter is null)
+            && !(need == AccessNeed.Series && FiltersRows && SeriesFilter is null)
             && !(need == AccessNeed.Unrestricted && IsRestricted)
             && !(HiddenAttributes.Count > 0 && sources.Any(HiddenAttributes.Contains));
     }
@@ -509,10 +589,17 @@ public enum AccessNeed
     /// </summary>
     Resources,
 
+    /// <summary>
+    /// Data a row filter narrows only by whole series (metrics): refused when the scope filters rows on anything but
+    /// <c>@Service</c>, <c>@Environment</c> and <c>@Resource.&lt;key&gt;</c> (<see cref="AccessScope.SeriesFilter"/> is null).
+    /// The series carrying a hidden name are left out (<see cref="AccessScope.HiddenSeries"/>).
+    /// </summary>
+    Series,
+
     /// <summary>Data a row filter can't narrow (storage totals, HTTP checks): refused when the scope filters rows.</summary>
     Unfiltered,
 
-    /// <summary>Data neither a row filter nor hidden attributes can be applied to (metrics): refused when any policy applies.</summary>
+    /// <summary>Data neither a row filter nor hidden attributes can be applied to (storage usage): refused when any policy applies.</summary>
     Unrestricted,
 }
 

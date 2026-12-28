@@ -324,6 +324,30 @@ describe('Alerts', () => {
     expect(within(form).getByLabelText('Query')).toHaveAttribute('aria-invalid', 'true')
   })
 
+  it('says when an access policy keeps metric rules from the user', async () => {
+    const actor = userEvent.setup()
+    const access = (refused: string[]) => () =>
+      Response.json({
+        enabled: true,
+        setupRequired: false,
+        user: { userName: 'ed', role: 'Editor', access: { policies: ['P'], filtersRows: true, hidden: [], refused, problem: null } },
+      })
+    const denied = 'Metric rules aren’t available to you: an access policy filters on more than where data was sent from'
+    for (const [refused, shown] of [
+      [['metrics'], true],
+      [[], false],
+    ] as const) {
+      stubApi('Editor', { 'GET /api/alerts': () => Response.json([]), 'GET /api/auth/state': access([...refused]) })
+      const { unmount } = renderApp('/alerts')
+      await actor.click(await screen.findByRole('button', { name: 'New rule' }))
+      const form = screen.getByRole('form', { name: 'New alert rule' })
+      await actor.clear(within(form).getByLabelText('Query'))
+      await actor.type(within(form).getByLabelText('Query'), 'metric sum(cpu)')
+      expect({ refused, shown: within(form).queryByText(denied, { exact: false }) !== null }).toEqual({ refused, shown })
+      unmount()
+    }
+  })
+
   it('edits, mutes and test-sends a rule', async () => {
     const actor = userEvent.setup()
     let current = rule()

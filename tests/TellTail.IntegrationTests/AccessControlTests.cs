@@ -431,7 +431,8 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         var policies = new (string Filter, string Hidden, bool Broken)[]
         {
             ("Tenant = 'a'", "Email", false), ("", "`peer.service`", false), ("", "`exception.type`", false), ("", "CheckName", false),
-            ("", "Email", false), ("@Service = 'web'", "Email", false), ("Tenant = 'a'", "Email", true),
+            ("", "Email", false), ("@Service = 'web'", "Email", false),
+            ("@Resource.host.name = 'h1' and @Environment = 'prod'", "Tenant", false), ("@Service = 'web' and @Timestamp >= '2026-01-01T00:00:00Z'", "Email", false), ("Tenant = 'a'", "Email", true),
         };
         for (var i = 0; i < policies.Length; i++)
         {
@@ -472,7 +473,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task A_policy_that_only_hides_attributes_keeps_unfiltered_reads_but_not_metrics()
+    public async Task A_policy_that_only_hides_attributes_keeps_unfiltered_reads_and_metrics()
     {
         await SeedAsync();
         await PolicyAsync(new { name = "No emails", hiddenAttributes = new[] { "Email" }, roles = new[] { Role.Viewer } });
@@ -483,7 +484,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/traces/services", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/admin/storage", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/http-checks", Ct)).StatusCode);
-        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync("/api/metrics", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/metrics", Ct)).StatusCode);
     }
 
     [Fact]
@@ -1192,16 +1193,16 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         var (ed, edAccess) = await SignInWithAnswerAsync("ed");
         Assert.Equal(["Tenant A"], edAccess.GetProperty("policies").EnumerateArray().Select(p => p.GetString()));
         Assert.True(edAccess.GetProperty("filtersRows").GetBoolean());
-        // What a row filter can't narrow, and metrics; not error groups, service performance or the service map, which it narrows.
+        // What a row filter on an attribute can't narrow; not error groups, service performance or the service map, which it narrows.
         Assert.Equal(
             ["profiles", "httpChecks", "storage", "metrics"],
             edAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
 
-        // A policy that only hides an attribute the service map is made from: the map is refused (and metrics, as to anyone
-        // restricted), not other unfiltered reads.
+        // A policy that only hides an attribute the service map is made from: the map is refused, not other unfiltered reads
+        // (nor metrics, read without the series that carry a hidden name).
         var (vic, vicAccess) = await SignInWithAnswerAsync("vic");
         Assert.False(vicAccess.GetProperty("filtersRows").GetBoolean());
-        Assert.Equal(["serviceMap", "metrics"], vicAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
+        Assert.Equal(["serviceMap"], vicAccess.GetProperty("refused").EnumerateArray().Select(p => p.GetString()));
         Assert.Equal(HttpStatusCode.Forbidden, (await vic.GetAsync("/api/traces/service-map", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await vic.GetAsync("/api/traces/services", Ct)).StatusCode);
 

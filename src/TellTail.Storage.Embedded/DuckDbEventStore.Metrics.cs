@@ -156,15 +156,17 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var source = await MetricSourceAsync(connection, "name, type, unit, description, temporality, monotonic, timestamp", query.From, query.To, cancellationToken);
+        var source = await MetricSourceAsync(
+            connection, "name, type, unit, description, temporality, monotonic, timestamp" + MetricScopeColumns(query.Scope), query.From, query.To, cancellationToken);
 
+        await using var command = connection.CreateCommand();
         var conditions = TimeConditions(query.From, query.To);
         if (query.Name is not null)
         {
             conditions.Add("name = $name");
         }
 
-        await using var command = connection.CreateCommand();
+        conditions.AddRange(MetricScope(command, query.Scope));
         command.CommandText =
             $"SELECT name, type, max(unit), max(description), arg_max(temporality, timestamp), arg_max(monotonic, timestamp), count(*), max(timestamp) FROM ({source})"
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
@@ -194,21 +196,22 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
         return metrics;
     }
 
-    public Task<MetricAttributes> ListMetricAttributesAsync(
-        string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default) =>
-        RetryScanRaceAsync(() => ListMetricAttributesOnceAsync(name, from, to, cancellationToken), cancellationToken);
+    public Task<MetricAttributes> ListMetricAttributesAsync(MetricAttributeQuery query, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListMetricAttributesOnceAsync(query, cancellationToken), cancellationToken);
 
-    private async Task<MetricAttributes> ListMetricAttributesOnceAsync(
-        string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken)
+    private async Task<MetricAttributes> ListMetricAttributesOnceAsync(MetricAttributeQuery query, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(query);
+        var (name, from, to) = (query.Name, query.From, query.To);
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var source = await MetricSourceAsync(connection, "name, timestamp, attributes, resource", from, to, cancellationToken);
+        var source = await MetricSourceAsync(
+            connection, "name, timestamp, attributes, resource" + (query.Scope is null ? "" : ", service, environment"), from, to, cancellationToken);
+        await using var command = connection.CreateCommand();
         var conditions = TimeConditions(from, to);
         conditions.Add("name = $name");
-
-        await using var command = connection.CreateCommand();
+        conditions.AddRange(MetricScope(command, query.Scope));
         command.CommandText =
             $"SELECT CAST(attributes AS VARCHAR), map_keys(resource) FROM ({source}) WHERE {string.Join(" AND ", conditions)} ORDER BY timestamp DESC LIMIT $limit";
         command.Parameters.Add(new DuckDBParameter("name", name));
@@ -319,6 +322,27 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
             ? $"SELECT {columns} FROM metric_points"
             : $"SELECT {columns} FROM metric_points UNION ALL SELECT {columns} FROM read_parquet([{string.Join(", ", segments.Select(s => Literal(FullPath(s.Path))))}])";
     }
+
+    // A read's scope (MetricListQuery.Scope, MetricAttributeQuery.Scope: a caller's access scope) on the points read, its
+    // parameters added to the command.
+    private static IEnumerable<string> MetricScope(DuckDBCommand command, Predicate? scope)
+    {
+        if (scope is null)
+        {
+            return [];
+        }
+
+        var translated = SqlTranslator.Translate(scope, DuckDbDialect.Instance, "scope", TqlTarget.Metrics);
+        foreach (var parameter in translated.Parameters)
+        {
+            command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+        }
+
+        return [$"({translated.Sql})"];
+    }
+
+    // The columns a scope may read besides those a list reads: service, environment, attributes and resource.
+    private static string MetricScopeColumns(Predicate? scope) => scope is null ? "" : ", service, environment, attributes, resource";
 
     private static List<string> TimeConditions(DateTimeOffset? from, DateTimeOffset? to)
     {

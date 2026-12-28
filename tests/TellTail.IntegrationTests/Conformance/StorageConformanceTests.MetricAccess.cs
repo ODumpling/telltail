@@ -1,0 +1,278 @@
+using System.Globalization;
+using System.Text.Json;
+using TellTail.Core.Access;
+using TellTail.Core.Events;
+using TellTail.Core.Metrics;
+using TellTail.Query;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Metrics through an access scope (#399), as every request reads them: narrowed by a row filter reading only what is
+/// fixed per series (service, environment, resource attributes), without the series that carry a hidden attribute or
+/// resource attribute, and refused for any other filter. Part of <c>StorageConformanceTests.Access</c>.
+/// </summary>
+public abstract partial class StorageConformanceTests<TBackend>
+{
+    private static readonly DateTimeOffset MA0 = DateTimeOffset.Parse("2026-12-03T14:00:00Z");
+
+    // The api service in eu, without email or the host resource attribute.
+    private static readonly AccessScope ApiInEu =
+        AccessScope.Of([new AccessRule(1, "API in EU", "@Service = 'api' and @Resource.region = 'eu'", ["email", "@Resource.host"])]);
+
+    private static IMetricQuery ScopedMetrics(Dataset data, AccessScope scope) => new ScopedMetricQuery(data.Metrics, new FixedAccessScope(scope));
+
+    private static async Task<string> RunMetricAsync(IMetricQuery metrics, string query)
+    {
+        var result = await metrics.RunAsync(TqlParser.ParseMetric(query), MA0.AddHours(-1), MA0.AddHours(1), MA0.AddHours(1), 100, Ct);
+        return string.Join("; ", result.Rows.Select(r => string.Join(" ", r.Select(c => c switch
+        {
+            null => "null",
+            DateTimeOffset t => t.ToUniversalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+            double d => Math.Round(d, 6).ToString(CultureInfo.InvariantCulture),
+            _ => Convert.ToString(c, CultureInfo.InvariantCulture),
+        }))).Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    // Cumulative sums: only the api/eu series without a hidden name (10 → 40); everything else is 100 + 1000 + 7 + 9 more.
+    [InlineData("metric increase(requests)", "30", "1146")]
+    [InlineData("metric increase(requests) group by route", "/a 30", "/a 1146")]
+    [InlineData("metric rate(requests) group by time(1m)", "14:00:00 null; 14:01:00 0.5", "14:00:00 null; 14:01:00 19.1")]
+    [InlineData("metric sum(requests)", "50", "1166")]
+    // The caller's own or can't widen what the scope allows.
+    [InlineData("metric increase(requests) where @Resource.region = 'us' or route = '/a'", "30", "1146")]
+    [InlineData("metric increase(requests) where @Service = 'web'", "null", "1000")]
+    // Gauges: count, avg and each series' last value, of the allowed series only.
+    [InlineData("metric count(cpu)", "2", "7")]
+    [InlineData("metric avg(cpu)", "3", "29.857143")]
+    [InlineData("metric last(cpu)", "4", "200")]
+    // A cumulative histogram: 2 → 6 observations in eu, 0 → 100 in us.
+    [InlineData("metric increase(latency)", "4", "104")]
+    [InlineData("metric percentile(latency, 50)", "55", "11.730769")]
+    public async Task Scoped_metric_queries_count_only_allowed_series(string query, string allowed, string everything)
+    {
+        var data = await MetricAccessAsync();
+
+        Assert.Equal(allowed, await RunMetricAsync(ScopedMetrics(data, ApiInEu), query));
+        Assert.Equal(everything, await RunMetricAsync(data.Metrics, query));
+    }
+
+    [Fact]
+    public async Task Scoped_metric_lists_show_only_allowed_series_without_hidden_names()
+    {
+        var data = await MetricAccessAsync();
+        var metrics = ScopedMetrics(data, ApiInEu);
+        var range = new MetricListQuery { From = MA0.AddHours(-1), To = MA0.AddHours(1) };
+
+        // Counted from the allowed points: web's own metric and the one only series with a hidden name have aren't listed.
+        Assert.Equal(
+            ["cpu gauge 2", "latency histogram 2", "nullmail gauge 1", "requests sum 2"],
+            (await metrics.ListMetricsAsync(range, Ct)).Select(m => $"{m.Name} {m.Type.ToString().ToLowerInvariant()} {m.Points}"));
+        Assert.Equal(
+            ["cpu", "emails.sent", "latency", "nullmail", "requests", "web.only"],
+            (await data.Metrics.ListMetricsAsync(range, Ct)).Select(m => m.Name));
+
+        // Names from the allowed points; email (null on nullmail, which has() doesn't see) and host never.
+        var requests = await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("requests", MA0.AddHours(-1), MA0.AddHours(1)), Ct);
+        Assert.Equal(["route"], requests.Attributes);
+        Assert.Equal(["region", "service.name"], requests.Resource);
+        var nullmail = await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("nullmail"), Ct);
+        Assert.Equal(["route"], nullmail.Attributes);
+        Assert.Empty((await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("emails.sent"), Ct)).Attributes);
+        Assert.Contains("email", (await data.Metrics.ListMetricAttributesAsync(new MetricAttributeQuery("requests"), Ct)).Attributes);
+    }
+
+    /// <summary>
+    /// A restricted caller reaches no series, attribute name or label value outside their scope, whatever they group by
+    /// or filter on: every group key they can name gives only the allowed series' values.
+    /// </summary>
+    [Fact]
+    public async Task A_restricted_caller_reaches_no_hidden_series_attribute_or_label_value()
+    {
+        var data = await MetricAccessAsync();
+        var metrics = ScopedMetrics(data, ApiInEu);
+
+        foreach (var name in new[] { "requests", "cpu", "latency", "nullmail", "emails.sent", "web.only" })
+        {
+            var rows = await RunMetricAsync(
+                metrics, $"metric count({new StringLiteral(name, default)}) group by @Service, @Environment, @Resource.region, @Resource.service.name, route, kind");
+            Assert.All(rows.Split("; ", StringSplitOptions.RemoveEmptyEntries), row => Assert.StartsWith("api prod eu api ", row, StringComparison.Ordinal));
+            Assert.DoesNotContain("secret", rows, StringComparison.Ordinal);
+            Assert.DoesNotContain("/web", rows, StringComparison.Ordinal);
+        }
+
+        // Unrestricted, the same groups have the other series' values: the test data has them to hide.
+        Assert.Contains("us", await RunMetricAsync(data.Metrics, "metric count(cpu) group by @Resource.region"), StringComparison.Ordinal);
+        Assert.Contains("secret", await RunMetricAsync(data.Metrics, "metric count(cpu) group by kind"), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("metric count(cpu) group by email")]
+    [InlineData("metric count(cpu) where has(email)")]
+    [InlineData("metric count(cpu) where email = 'a@example.com'")]
+    [InlineData("metric count(cpu) group by @Resource.host")]
+    [InlineData("metric count(cpu) where @Resource.host = 'h1'")]
+    [InlineData("metric count(cpu) where starts_with(email, 'a')")]
+    public async Task Scoped_metric_queries_refuse_reading_hidden_names(string query)
+    {
+        var data = await MetricAccessAsync();
+        var metrics = ScopedMetrics(data, ApiInEu);
+
+        var refused = await Assert.ThrowsAsync<TqlException>(() => RunMetricAsync(metrics, query));
+        Assert.Contains("hidden from you by an access policy", refused.Message, StringComparison.Ordinal);
+        if (TqlParser.ParseMetric(query).Where is { } where)
+        {
+            await Assert.ThrowsAsync<TqlException>(() => metrics.ListMetricsAsync(new MetricListQuery { Scope = where }, Ct));
+            await Assert.ThrowsAsync<TqlException>(() => metrics.ListMetricAttributesAsync(new MetricAttributeQuery("cpu", Scope: where), Ct));
+        }
+    }
+
+    [Theory]
+    [InlineData("tenant = 'a'")]
+    [InlineData("@Service = 'api' and @Timestamp >= '2026-01-01T00:00:00Z'")]
+    [InlineData("hour_of_day(@Timestamp) < 12")]
+    [InlineData("@Service = 'api' or @TraceId = '0123456789abcdef0123456789abcdef'")]
+    public async Task Metrics_are_refused_to_a_filter_on_more_than_the_series(string filter)
+    {
+        var data = await MetricAccessAsync();
+        var scope = AccessScope.Of([new AccessRule(1, "Scope", filter, [])]);
+        Assert.Null(scope.Problem);
+        var metrics = ScopedMetrics(data, scope);
+
+        await Assert.ThrowsAsync<AccessDeniedException>(() => metrics.ListMetricsAsync(new MetricListQuery(), Ct));
+        await Assert.ThrowsAsync<AccessDeniedException>(() => metrics.ListMetricAttributesAsync(new MetricAttributeQuery("cpu"), Ct));
+        await Assert.ThrowsAsync<AccessDeniedException>(() => metrics.QueryMetricAsync(
+            new MetricAggregation { Query = TqlParser.ParseMetric("metric count(cpu)"), Type = MetricType.Gauge }, Ct));
+    }
+
+    [Fact]
+    public async Task A_scope_hiding_only_attributes_reads_every_series_without_them()
+    {
+        var data = await MetricAccessAsync();
+        var metrics = ScopedMetrics(data, AccessScope.Of([new AccessRule(2, "No email", null, ["email"])]));
+
+        // Everything but the series with an email (7): the host one counts, as host isn't hidden here.
+        Assert.Equal("1139", await RunMetricAsync(metrics, "metric increase(requests)"));
+        Assert.Equal("us 1; eu 4", string.Join("; ", (await RunMetricAsync(metrics, "metric count(cpu) group by @Resource.region")).Split("; ").OrderDescending(StringComparer.Ordinal)));
+        Assert.DoesNotContain("emails.sent", (await metrics.ListMetricsAsync(new MetricListQuery(), Ct)).Select(m => m.Name));
+    }
+
+    [Fact]
+    public async Task Scoped_metric_filters_compare_as_event_filters_do()
+    {
+        var data = await MetricAccessAsync();
+        IMetricQuery Scoped(string filter) => ScopedMetrics(data, AccessScope.Of([new AccessRule(1, "Scope", filter, [])]));
+
+        Assert.Equal("30", await RunMetricAsync(Scoped("@Service in ['api'] and @Resource.region = 'eu' and @Environment = 'prod' and not has(@Resource.host)"), "metric increase(requests) where not has(email)"));
+        Assert.Equal("146", await RunMetricAsync(Scoped("@Service ci_contains 'API'"), "metric increase(requests)"));
+        Assert.Equal("1000", await RunMetricAsync(Scoped("@Resource.region like 'e%' and not (@Service = 'api')"), "metric increase(requests)"));
+        Assert.Equal("", await RunMetricAsync(Scoped("@Service = 'nobody'"), "metric increase(requests)"));
+        // Two policies: both filters.
+        var both = AccessScope.Of([new AccessRule(1, "API", "@Service = 'api'", []), new AccessRule(2, "US", "@Resource.region = 'us'", [])]);
+        Assert.Equal("100", await RunMetricAsync(ScopedMetrics(data, both), "metric increase(requests)"));
+    }
+
+    // Each series twice: at MA0 (sealed) and a minute later (hot), cumulative ones from a start before the range.
+    private Task<Dataset> MetricAccessAsync()
+    {
+        var points = MetricAccessPoints();
+        return Backend.DatasetAsync("metric-access", points.Where(p => p.Timestamp <= MA0).ToArray(), points.Where(p => p.Timestamp > MA0).ToArray());
+    }
+
+    private static MetricPoint[] MetricAccessPoints()
+    {
+        var start = MA0.AddHours(-2);
+        Dictionary<string, string> Resource(string service, string region, string? host = null)
+        {
+            var resource = new Dictionary<string, string> { ["service.name"] = service, ["region"] = region };
+            if (host is not null)
+            {
+                resource["host"] = host;
+            }
+
+            return resource;
+        }
+
+        MetricPoint Point(string name, MetricType type, int seconds, string service, Dictionary<string, string> resource, Dictionary<string, JsonElement> attributes) => new()
+        {
+            Name = name,
+            Unit = "1",
+            Type = type,
+            Temporality = type == MetricType.Gauge ? MetricTemporalities.Unspecified : MetricTemporalities.Cumulative,
+            Monotonic = type == MetricType.Sum,
+            Timestamp = MA0.AddSeconds(seconds),
+            StartTime = type == MetricType.Gauge ? DateTimeOffset.UnixEpoch : start,
+            Service = service,
+            Environment = "prod",
+            Resource = resource,
+            Attributes = attributes,
+            IngestedAt = MA0,
+        };
+
+        MetricPoint Requests(int seconds, double value, string service, Dictionary<string, string> resource, string? email = null) =>
+            Point("requests", MetricType.Sum, seconds, service, resource, email is null ? Attributes(("route", "/a")) : Attributes(("route", "/a"), ("email", email))) with
+            {
+                Value = value,
+            };
+
+        MetricPoint Cpu(int seconds, double value, string service, Dictionary<string, string> resource, string kind, string? email = null) =>
+            Point("cpu", MetricType.Gauge, seconds, service, resource, email is null ? Attributes(("route", "/a"), ("kind", kind)) : Attributes(("route", "/a"), ("kind", kind), ("email", email))) with
+            {
+                Value = value,
+            };
+
+        MetricPoint Latency(int seconds, long count, long[] buckets, string region) =>
+            Point("latency", MetricType.Histogram, seconds, "api", Resource("api", region), Attributes(("route", "/a"))) with
+            {
+                Count = count,
+                Sum = count * 10,
+                Min = 1,
+                Max = 500,
+                Bounds = [10, 100],
+                BucketCounts = buckets,
+            };
+
+        var nullEmail = new Dictionary<string, JsonElement>
+        {
+            ["route"] = JsonSerializer.SerializeToElement("/n"),
+            ["email"] = JsonSerializer.SerializeToElement<string?>(null),
+        };
+
+        return
+        [
+            // requests: api/eu (allowed) 10 → 40; api/us 0 → 100; web/eu 0 → 1000; api/eu with an email 0 → 7; api/eu on host h1 0 → 9.
+            Requests(0, 10, "api", Resource("api", "eu")),
+            Requests(60, 40, "api", Resource("api", "eu")),
+            Requests(0, 0, "api", Resource("api", "us")),
+            Requests(60, 100, "api", Resource("api", "us")),
+            Requests(0, 0, "web", Resource("web", "eu")),
+            Requests(60, 1000, "web", Resource("web", "eu")),
+            Requests(0, 0, "api", Resource("api", "eu"), email: "a@example.com"),
+            Requests(60, 7, "api", Resource("api", "eu"), email: "a@example.com"),
+            Requests(0, 0, "api", Resource("api", "eu", host: "h1")),
+            Requests(60, 9, "api", Resource("api", "eu", host: "h1")),
+
+            // cpu: api/eu (allowed) 2, 4; api/us 50; web/eu 100 (kind secret); api/eu with an email 7, 9; api/eu on h1 37.
+            Cpu(0, 2, "api", Resource("api", "eu"), "plain"),
+            Cpu(10, 4, "api", Resource("api", "eu"), "plain"),
+            Cpu(0, 50, "api", Resource("api", "us"), "plain"),
+            Cpu(0, 100, "web", Resource("web", "eu"), "secret"),
+            Cpu(0, 7, "api", Resource("api", "eu"), "secret", email: "a@example.com"),
+            Cpu(10, 9, "api", Resource("api", "eu"), "secret", email: "a@example.com"),
+            Cpu(10, 37, "api", Resource("api", "eu", host: "h1"), "secret"),
+
+            Latency(0, 2, [1, 1, 0], "eu"),
+            Latency(60, 6, [2, 3, 1], "eu"),
+            Latency(0, 0, [0, 0, 0], "us"),
+            Latency(60, 100, [50, 50, 0], "us"),
+
+            // A metric whose only series carries a null email (has() doesn't see it): readable, but the name never shows.
+            Point("nullmail", MetricType.Gauge, 0, "api", Resource("api", "eu"), nullEmail) with { Value = 1 },
+
+            // Metrics whose only series are outside the scope.
+            Point("emails.sent", MetricType.Gauge, 0, "api", Resource("api", "eu"), Attributes(("email", "b@example.com"))) with { Value = 1 },
+            Point("web.only", MetricType.Gauge, 0, "web", Resource("web", "eu"), Attributes(("route", "/web"))) with { Value = 1 },
+        ];
+    }
+}
