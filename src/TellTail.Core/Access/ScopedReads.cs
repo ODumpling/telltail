@@ -263,7 +263,9 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
         // Any cumulative point (or sum or histogram of unspecified temporality, let through only as one), not the newest
         // point's temporality: a list picks that among points of one time as it finds them, so two of the same time, one
         // cumulative, would answer either way; and a delta it can't let through would tell when its interval ends.
-        var cumulative = new CumulativePoint(default);
+        // And only one the policies don't let through (as when a branch lets its whole series through whatever the time):
+        // else a point ingested since the query found nothing, or one a time-free branch allows, would be refused for.
+        var cumulative = new AndPredicate(new CumulativePoint(default), new NotPredicate(caller.RestrictMetrics(null)!, default), default);
         var allowed = caller.RestrictMetricsAtTheirTime();
         var there = await inner.ListMetricsAsync(
             new MetricListQuery

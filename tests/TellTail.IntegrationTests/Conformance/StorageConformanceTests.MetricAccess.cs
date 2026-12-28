@@ -914,6 +914,18 @@ public abstract partial class StorageConformanceTests<TBackend>
         var clock = await Assert.ThrowsAsync<AccessDeniedException>(
             () => RunTimeAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(total) where @Timestamp >= now() - 10m"));
         Assert.Equal(AccessScope.CumulativeRefused, clock.Message);
+        // The check reads only what the caller may: not a series a hidden name leaves out, nor a tenant another policy does
+        // (council r3), so those are no data, as the same with no point would be.
+        await Assert.ThrowsAsync<AccessDeniedException>(() => RunTimeAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(secretive)"));
+        var hiding = AccessScope.Of([new AccessRule(1, "P", "Tenant = 'a'", ["secret"], Before)]);
+        Assert.Equal("", await RunTimeAsync(ScopedMetrics(data, hiding), "metric increase(secretive)"));
+        Assert.Equal("", await RunTimeAsync(ScopedMetrics(data, TimeScope(Before, "tenant = 'b'")), "metric increase(total)"));
+        // Nor a cumulative point the policies let through whole (a branch that holds whatever the time): refusing for one
+        // ingested since the query found nothing would be wrong (council r3).
+        var whole = ScopedMetrics(data, TimeScope("tenant = 'a' and (@Timestamp < '2026-12-03T12:00:00Z' or @Name = 'total')"));
+        await whole.ExplainNoneAsync(TqlParser.ParseMetric("metric increase(total)"), B.AddDays(-2), B.AddDays(2), Ct);
+        await Assert.ThrowsAsync<AccessDeniedException>(
+            () => ScopedMetrics(data, TimeScope(Before)).ExplainNoneAsync(TqlParser.ParseMetric("metric increase(total)"), B.AddDays(-2), B.AddDays(2), Ct));
         // A filter without a time condition reads cumulative metrics as before (#428).
         Assert.Equal("507", await RunTimeAsync(ScopedMetrics(data, TimeScope("tenant = 'a'")), "metric increase(total)"));
     }
@@ -1044,6 +1056,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             Point("total", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:59:00", "b") with { Value = 90000000 },
 
             Point("loose", MetricType.Sum, MetricTemporalities.Unspecified, "11:10:00", "11:20:00", "a") with { Value = 3 },
+            Point("secretive", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:59:00", "a", ("secret", "x")) with { Value = 5 },
             Point("tie.a", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "12:01:00", "a") with { Value = 10 },
             Point("tie.a", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },
             Point("tie.b", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },

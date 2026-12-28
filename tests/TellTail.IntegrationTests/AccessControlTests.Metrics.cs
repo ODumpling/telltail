@@ -348,6 +348,8 @@ public sealed partial class AccessControlTests
             ("@Timestamp >= '2026-12-03T12:00:00.00000004Z'", 14),
             ("@Timestamp < '2026-12-03T12:00:00.00000096Z'", 13),
             ("@Timestamp >= '2026-12-03T12:00:00.000000001Z'", 14),
+            // However the time is written (council r3).
+            ("@Timestamp >= '2026-12-03 1:02:03.00000004Z'", 14),
             // Outside what ClickHouse's times hold (council r2).
             ("@Timestamp < '2500-01-01T00:00:00Z'", 13),
             ("@Timestamp > '1899-12-31T00:00:00Z'", 13),
