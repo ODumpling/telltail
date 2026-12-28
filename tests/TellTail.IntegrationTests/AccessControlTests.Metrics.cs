@@ -56,7 +56,7 @@ public sealed partial class AccessControlTests
         var hiding = AccessScope.Of([new AccessRule(1, "No emails", null, ["Email", "@Resource.host.name"])]);
         Assert.Null(hiding.SeriesFilter);
         Assert.True(hiding.Permits(AccessNeed.Series, []));
-        Assert.Equal("((typeof(Email) = null) and (not has(@Resource.host.name)))", hiding.RestrictMetrics(null)!.ToString());
+        Assert.Equal("(((not has(Email)) and (typeof(Email) = null)) and (not has(@Resource.host.name)))", hiding.RestrictMetrics(null)!.ToString());
         // A policy that can't be applied reads nothing.
         Assert.False(AccessScope.Refused("Sign in again.").Permits(AccessNeed.Series, []));
     }
@@ -149,6 +149,33 @@ public sealed partial class AccessControlTests
         var chart = await editor.GetAsync($"/api/alerts/{id}/anomaly", Ct);
         Assert.Equal(HttpStatusCode.Forbidden, chart.StatusCode);
         Assert.Equal(AccessControl.DeniedCode, (await chart.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("code").GetString());
+    }
+
+    // Council r4: an event rule's chart too, once its user's policy hides an attribute its query reads: a 400 naming it.
+    [Fact]
+    public async Task An_event_anomaly_chart_is_refused_once_a_policy_hides_what_it_reads()
+    {
+        var policy = await PolicyAsync(new { name = "No owners", hiddenAttributes = new[] { "Owner" }, roles = new[] { Role.Editor } });
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var id = await CreateAlertAsync(editor, new
+        {
+            title = "Tenant a",
+            query = "select count(*) where Tenant = 'a'",
+            window = "1h",
+            interval = "1m",
+            suppressFor = "0s",
+            channelIds = Array.Empty<int>(),
+            anomaly = new { sensitivity = 3, direction = "both", minHistory = "1d" },
+        });
+        Assert.Equal(HttpStatusCode.OK, (await editor.GetAsync($"/api/alerts/{id}/anomaly", Ct)).StatusCode);
+
+        var updated = await _admin.PutAsJsonAsync(
+            $"/api/access-policies/{policy}", new { name = "No owners", hiddenAttributes = new[] { "Owner", "Tenant" }, roles = new[] { Role.Editor }, version = 1 }, Ct);
+        Assert.True(updated.IsSuccessStatusCode, await updated.Content.ReadAsStringAsync(Ct));
+
+        var chart = await editor.GetAsync($"/api/alerts/{id}/anomaly", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, chart.StatusCode);
+        Assert.Contains("Tenant is hidden from you by an access policy", await chart.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
     }
 
     private static async Task<string> MetricRowsAsync(HttpClient client, string query)

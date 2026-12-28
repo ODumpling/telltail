@@ -287,6 +287,21 @@ describe('Access policies for a restricted user', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Storage totals count everything stored, including what an access policy keeps from you')
   })
 
+  it.each(['/metrics', '/profiles', '/settings/storage'])('explain %s refused by a policy that can’t be applied with its problem', async (path) => {
+    const problem = 'The access policy “Tenant A” can’t be applied, so nothing can be read for now: an Admin must fix it.'
+    stubApi({}, () =>
+      Response.json({
+        enabled: true,
+        setupRequired: false,
+        user: { userName: 'vic', role: 'Viewer', access: { policies: ['Tenant A'], filtersRows: true, hidden: [], refused: rowFiltered, problem } },
+      }),
+    )
+
+    renderApp(path)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(problem)
+  })
+
   it('keep metrics for a row filter only on service, environment and resource attributes', async () => {
     stubApi({}, restricted(true, ['httpChecks', 'storage']))
 
