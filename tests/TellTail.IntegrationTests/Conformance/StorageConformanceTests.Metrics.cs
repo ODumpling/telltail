@@ -242,6 +242,50 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Null(Assert.Single(Assert.Single(late.Rows)));
     }
 
+    // Series whose resource or attributes, joined with the separators series ids were hashed from, read the same (#438):
+    // a resource value holding U+0001 and a key holding it, an attribute key holding U+0001 and U+0000 and two
+    // attributes. Each pair is two counters: one goes 0 → 10 → 20, the other, exported between them, 100 → 105. As one
+    // series, every point after the first would count as a reset or a jump (225); as two, the increases are 20 and 5.
+    [Theory]
+    [InlineData("metric increase(collide_resource)", "25")]
+    [InlineData("metric increase(collide_attributes)", "25")]
+    [InlineData("metric last(collide_resource)", "125")]
+    [InlineData("metric last(collide_attributes)", "125")]
+    [InlineData("metric increase(collide_attributes) group by x", "1 5; null 20")]
+    public async Task Series_whose_maps_join_to_the_same_text_stay_apart(string query, string expected)
+    {
+        MetricPoint Point(string name, int seconds, double value, Dictionary<string, string> resource, Dictionary<string, JsonElement> attributes) => new()
+        {
+            Name = name,
+            Type = MetricType.Sum,
+            Temporality = MetricTemporalities.Cumulative,
+            Monotonic = true,
+            Timestamp = M0.AddSeconds(seconds),
+            Value = value,
+            Resource = resource,
+            Attributes = attributes,
+            IngestedAt = M0,
+        };
+        IEnumerable<MetricPoint> Pair(string name, Dictionary<string, string> oneResource, Dictionary<string, JsonElement> oneAttributes, Dictionary<string, string> otherResource, Dictionary<string, JsonElement> otherAttributes) =>
+        [
+            Point(name, 0, 0, oneResource, oneAttributes),
+            Point(name, 30, 100, otherResource, otherAttributes),
+            Point(name, 60, 10, oneResource, oneAttributes),
+            Point(name, 90, 105, otherResource, otherAttributes),
+            Point(name, 120, 20, oneResource, oneAttributes),
+        ];
+        var points = Pair("collide_resource", new() { ["a"] = "b\u0001c" }, [], new() { ["a\u0001b"] = "c" }, [])
+            .Concat(Pair("collide_attributes", [], Attributes(("x\u00011\0y", 2)), [], Attributes(("x", 1), ("y", 2))))
+            .ToArray();
+        var data = await Backend.DatasetAsync("metric-collisions", points.Where(p => p.Timestamp < M0.AddSeconds(60)).ToArray(), points.Where(p => p.Timestamp >= M0.AddSeconds(60)).ToArray());
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query, from = M0.AddHours(-1), to = M0.AddHours(1) }, Ct);
+
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(Ct));
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal(expected, string.Join("; ", result.GetProperty("rows").EnumerateArray().Select(r => string.Join(" ", r.EnumerateArray().Select(Cell)))));
+    }
+
     [Fact]
     public async Task Percentiles_of_bucket_counts_past_64_bits_are_computed()
     {
