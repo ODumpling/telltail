@@ -1008,7 +1008,6 @@ public sealed record TimestampLiteral(DateTimeOffset Value, TextSpan Span) : Lit
     /// <summary>Whether the string had a nonzero digit past the 100 ns <see cref="Value"/> holds, so Value is rounded.</summary>
     public bool Rounded { get; init; }
 
-
     public override string ToString() => $"'{Value.UtcDateTime:O}'";
 }
 
