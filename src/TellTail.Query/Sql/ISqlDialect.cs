@@ -82,6 +82,14 @@ public interface ISqlDialect
     string JsonIsNull(string column, string path);
 
     /// <summary>
+    /// SQL condition: the JSON object in <paramref name="column"/> has none of the top-level <paramref name="keys"/>
+    /// (placeholders, each bound to a <see cref="SqlType.String"/> key: never inlined), whatever their values, a JSON null
+    /// too; true when it has none of them. One read of the object's keys per row, however many keys
+    /// (<see cref="AttributesAbsent"/>). Keys compare ordinally, as the object's unescaped member names.
+    /// </summary>
+    string JsonHasNoKey(string column, IReadOnlyList<string> keys);
+
+    /// <summary>
     /// The value to bind for a TQL <c>like</c> pattern, in which <c>%</c> matches any run of characters and every
     /// other character only itself (so this escapes the backend's other wildcard and escape characters).
     /// </summary>

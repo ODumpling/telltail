@@ -327,6 +327,93 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(["service.name"], names.Resource);
     }
 
+    // Hidden keys for the key-set test (#431): dotted, case-folded and prefix look-alikes, and characters JSON or a JSON
+    // path escape (quotes, backslash, ', <, &, non-ASCII, a JSON Pointer's / and ~, a path's $ [ ] * and spaces).
+    private static readonly string[] OddKeys =
+        ["user.email", "a.b.c", "Email", "we\"ird", "back\\slash", "it's", "<b>&amp;", "é", "🙂", "a b", "$.x", "[0]", "a/b~1c", "*", "x\ty"];
+
+    /// <summary>
+    /// The series an access scope's hidden attributes leave out (one test of each point's set of keys since #431) are
+    /// exactly those the per-key tests before it left out (<c>not has(key) and typeof(key) = null</c> for each,
+    /// <see cref="AttributesAbsent.Expanded"/>), and those the in-memory twin leaves out: every point carrying a hidden key,
+    /// whatever its value (a JSON null, false, 0, '', an empty object or array, a number too long for 64 bits), and none
+    /// carrying only a look-alike (another case, a longer or shorter name, the dotted path's nested object). With no hidden
+    /// key, nothing is left out.
+    /// </summary>
+    [Fact]
+    public async Task Hidden_attribute_keys_leave_out_exactly_the_points_carrying_one()
+    {
+        var values = new[] { "\"x\"", "null", "0", "false", "\"\"", "{}", "[]", "123456789012345678901234567890", "{\"email\":1}" };
+        var attributes = new List<Dictionary<string, JsonElement>> { new() };
+        foreach (var key in new[] { "email", "emails", "mail", "user" }.Concat(OddKeys))
+        {
+            attributes.AddRange(values.Select(v => new Dictionary<string, JsonElement> { [key] = JsonDocument.Parse(v).RootElement.Clone() }));
+        }
+
+        // Two keys on one point, and a hidden key beside others.
+        attributes.Add(new() { ["user.email"] = JsonSerializer.SerializeToElement("x"), ["email"] = JsonSerializer.SerializeToElement<string?>(null) });
+        attributes.Add(new() { ["route"] = JsonSerializer.SerializeToElement("/a"), ["é"] = JsonSerializer.SerializeToElement(1), ["kind"] = JsonSerializer.SerializeToElement("k") });
+
+        var points = attributes.Select((a, i) => new MetricPoint
+        {
+            Name = "keys",
+            Unit = "1",
+            Type = MetricType.Gauge,
+            Temporality = MetricTemporalities.Unspecified,
+            Timestamp = MA0.AddSeconds(i % 2 == 0 ? 0 : 30),
+            StartTime = DateTimeOffset.UnixEpoch,
+            Service = "api",
+            Environment = "prod",
+            Resource = new Dictionary<string, string> { ["service.name"] = "api" },
+            Attributes = new Dictionary<string, JsonElement>(a) { ["id"] = JsonSerializer.SerializeToElement($"p{i}") },
+            IngestedAt = MA0,
+            Value = 1,
+        }).ToArray();
+        var data = await Backend.DatasetAsync("metric-hidden-keys", points.Where(p => p.Timestamp <= MA0).ToArray(), points.Where(p => p.Timestamp > MA0).ToArray());
+        var byId = TqlParser.ParseMetric("metric count(keys) group by id");
+
+        async Task<string> IdsAsync(IMetricQuery metrics, Predicate? where)
+        {
+            var result = await metrics.RunAsync(byId with { Where = where }, MA0.AddHours(-1), MA0.AddHours(1), MA0.AddHours(1), 1000, Ct);
+            return string.Join(" ", result.Rows.Select(r => Convert.ToString(r[0], CultureInfo.InvariantCulture)).Order(StringComparer.Ordinal));
+        }
+
+        string[][] hiddenSets = [[], ["email"], ["email", "user.email", "é"], OddKeys, .. OddKeys.Select(k => new[] { k })];
+        foreach (var hidden in hiddenSets)
+        {
+            var scope = AccessScope.Of([new AccessRule(1, "Keys", null, [.. hidden.Select(TqlNames.Name)])]);
+            Assert.Null(scope.Problem);
+            Assert.Equal(hidden.Order(StringComparer.Ordinal), scope.HiddenAttributes.Order(StringComparer.Ordinal));
+            var expected = string.Join(" ", points.Where(p => !hidden.Any(p.Attributes.ContainsKey)).Select(p => p.Attributes["id"].GetString()).Order(StringComparer.Ordinal));
+            var label = string.Join(", ", hidden);
+
+            // The scope's own test, the per-key tests it stands for, and the in-memory twin: the same points.
+            Assert.True(expected == await IdsAsync(ScopedMetrics(data, scope), null), label);
+            var absent = new AttributesAbsent(hidden, default);
+            Assert.True(expected == await IdsAsync(data.Metrics, absent.Expanded()), label);
+            Assert.True(expected == await IdsAsync(data.Metrics, absent), label);
+            Assert.Equal(
+                points.Select(p => absent.Expanded() is not { } tests || EventPredicate.Compile(tests)(AsEvent(p))),
+                points.Select(p => EventPredicate.Compile(absent)(AsEvent(p))));
+        }
+
+        // A scope hiding nothing reads every point; one hiding a key no point has, all of them too.
+        Assert.Equal(points.Length, (await IdsAsync(data.Metrics, null)).Split(' ').Length);
+        Assert.Equal(points.Length, (await IdsAsync(data.Metrics, new AttributesAbsent(["nobody"], default))).Split(' ').Length);
+    }
+
+    private static LogEvent AsEvent(MetricPoint point) => new()
+    {
+        Id = Guid.Empty,
+        Timestamp = point.Timestamp,
+        IngestedAt = point.IngestedAt,
+        Level = "Information",
+        MessageTemplate = "",
+        Message = "",
+        TemplateHash = 0,
+        Attributes = point.Attributes,
+    };
+
     // Each series twice: at MA0 (sealed) and a minute later (hot), cumulative ones from a start before the range.
     private Task<Dataset> MetricAccessAsync()
     {

@@ -140,6 +140,7 @@ public static class TqlTree
         InList l => [l.Property, .. l.Values],
         ValueComparison v => [v.Left, v.Right],
         HasPredicate h => [h.Property],
+        AttributesAbsent a => a.Properties,
         ArrayMatch m => [m.Array, m.Condition],
         TextTest t => [t.Text, t.Affix],
         ElementProperty e => [e.Array],

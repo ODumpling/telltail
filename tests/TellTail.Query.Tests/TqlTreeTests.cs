@@ -71,4 +71,16 @@ public sealed class TqlTreeTests
         Assert.Equal(3, TqlParser.Parse($"@Message = '{new string('x', 4000)}'").Size());
         Assert.Equal(300 * 4 - 1, TqlParser.Parse(string.Join(" or ", Enumerable.Range(0, 300).Select(i => $"a{i} = {i}"))).Size());
     }
+
+    // Absent keys (#431) read each key as a whole attribute, and print as the per-key tests they stand for, which parse back.
+    [Fact]
+    public void Absent_attribute_keys_read_and_print_as_the_tests_they_stand_for()
+    {
+        var absent = new AttributesAbsent(["email", "user.email"], default);
+
+        Assert.Equal(["email", "user.email"], absent.Properties().Select(r => Assert.IsType<AttributeProperty>(r.Property).Path.Single()).Order(StringComparer.Ordinal));
+        Assert.Equal("(((not has(email)) and (typeof(email) = null)) and ((not has(`user.email`)) and (typeof(`user.email`) = null)))", absent.ToString());
+        Assert.Equal(absent.Expanded()!.ToString(), TqlParser.Parse(absent.ToString(), TqlTarget.Metrics).ToString());
+        Assert.Null(new AttributesAbsent([], default).Expanded());
+    }
 }

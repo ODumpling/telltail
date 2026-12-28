@@ -242,6 +242,11 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string JsonIsNull(string column, string path) =>
         ReadOnce(column, path, r => $"JSONType({r}) = 'Null' AND NOT match({r}, '^-?[0-9]+$')");
 
+    // JSONExtractKeys gives the object's member names unescaped ([] for text that isn't a JSON object).
+    public string JsonHasNoKey(string column, IReadOnlyList<string> keys) => keys.Count == 0
+        ? "true"
+        : $"NOT hasAny(JSONExtractKeys({column}), [{string.Join(", ", keys)}])";
+
     public string LikePattern(string pattern) => string.Join('%', pattern.Split('%').Select(EscapeLike));
 
     public SqlFragment Like(SqlFragment expression, string pattern) => $"{expression} LIKE {pattern}";
