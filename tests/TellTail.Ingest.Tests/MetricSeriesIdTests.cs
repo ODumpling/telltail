@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using TellTail.Core.Metrics;
 using TellTail.Query;
@@ -68,6 +71,7 @@ public sealed class MetricSeriesIdTests
     public void A_series_without_separators_keeps_the_id_stored_before(string series, MetricPoint point, ulong id)
     {
         Assert.True(id == point.SeriesId, $"{series}: {point.SeriesId}");
+        Assert.Equal(JoinedHash(point), point.SeriesId);
     }
 
     // Pairs whose fields joined with the separators read the same (#438): a value running into the next key, a value
@@ -100,7 +104,19 @@ public sealed class MetricSeriesIdTests
     {
         Assert.True(Joined(one) == Joined(other), $"{pair}: not a pair the joined text mixed up");
         Assert.True(one.SeriesId != other.SeriesId, pair);
+        foreach (var point in new[] { one, other }.Where(p => !HoldsSeparator(p)))
+        {
+            Assert.Equal(JoinedHash(point), point.SeriesId);
+        }
     }
+
+    private static bool HoldsSeparator(MetricPoint p) =>
+        new[] { p.Name, p.ScopeName ?? "", p.ScopeVersion ?? "" }.Concat(p.Resource.Keys).Concat(p.Resource.Values).Concat(p.Attributes.Keys)
+            .Any(text => text.AsSpan().IndexOfAny('\0', '\u0001', '\u0002') >= 0);
+
+    // The id stored before #438: the first 8 bytes (little-endian) of the SHA-256 of the joined text.
+    private static ulong JoinedHash(MetricPoint p) =>
+        BinaryPrimitives.ReadUInt64LittleEndian(SHA256.HashData(Encoding.UTF8.GetBytes(Joined(p))));
 
     // The text hashed before #438.
     private static string Joined(MetricPoint p) =>
