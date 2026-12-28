@@ -327,6 +327,186 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(["service.name"], names.Resource);
     }
 
+    // #428: a policy whose filter reads an attribute (so not carried over), with a metric filter on the data points'
+    // tenant and the metric's name, hiding email.
+    private static readonly AccessScope MetricTenantA = AccessScope.Of(
+        [new AccessRule(1, "Tenant A", "Tenant = 'a'", ["email"], "tenant = 'a' and @Name != 'secret.ops'")]);
+
+    [Theory]
+    // Cumulative sums: tenant a's api (10 → 40) and web (0 → 1000) series; not b's (0 → 100), a's with an email (0 → 7),
+    // a's in upper case (0 → 5) or the one without a tenant (0 → 9).
+    [InlineData("metric increase(requests)", "1030")]
+    [InlineData("metric increase(requests) group by tenant", "a 1030")]
+    [InlineData("metric increase(requests) group by @Service", "api 30; web 1000")]
+    [InlineData("metric rate(requests) group by time(1m)", "14:00:00 null; 14:01:00 17.166667")]
+    [InlineData("metric sum(requests)", "1050")]
+    // The caller's own or can't widen what the metric filter allows.
+    [InlineData("metric increase(requests) where tenant = 'b' or tenant = 'A' or not has(tenant)", "null")]
+    [InlineData("metric increase(requests) where tenant = 'b' or @Service = 'web'", "1000")]
+    // Gauges: a's series only.
+    [InlineData("metric count(cpu)", "2")]
+    [InlineData("metric avg(cpu)", "3")]
+    [InlineData("metric last(cpu)", "4")]
+    // A cumulative histogram: a's 2 → 6 observations, not b's 0 → 100.
+    [InlineData("metric increase(latency)", "4")]
+    [InlineData("metric percentile(latency, 50)", "55")]
+    // The metric filter's name condition: tenant a's own series of secret.ops aren't read.
+    [InlineData("metric count(\"secret.ops\")", "")]
+    public async Task A_metric_filter_counts_only_the_series_it_allows(string query, string allowed)
+    {
+        var data = await MetricFilterAsync();
+
+        Assert.Equal(allowed, await RunMetricAsync(ScopedMetrics(data, MetricTenantA), query));
+        // Unrestricted, the other series count: the test data has them to leave out.
+        Assert.NotEqual(allowed, await RunMetricAsync(data.Metrics, query));
+    }
+
+    [Fact]
+    public async Task A_metric_filter_lists_only_allowed_series_and_names()
+    {
+        var data = await MetricFilterAsync();
+        var metrics = ScopedMetrics(data, MetricTenantA);
+        var range = new MetricListQuery { From = MA0.AddHours(-1), To = MA0.AddHours(1) };
+
+        Assert.Equal(
+            ["cpu gauge 2", "latency histogram 2", "requests sum 4", "team gauge 2"],
+            (await metrics.ListMetricsAsync(range, Ct)).Select(m => $"{m.Name} {m.Type.ToString().ToLowerInvariant()} {m.Points}"));
+        Assert.Equal(
+            ["b.only", "cpu", "latency", "requests", "secret.ops", "team"],
+            (await data.Metrics.ListMetricsAsync(range, Ct)).Select(m => m.Name));
+
+        // Attribute names from the allowed points: not email (hidden), nor what only b's series have (region).
+        var requests = await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("requests", MA0.AddHours(-1), MA0.AddHours(1)), Ct);
+        Assert.Equal(["route", "tenant"], requests.Attributes);
+        Assert.Equal(["service.name"], requests.Resource);
+        var everything = await data.Metrics.ListMetricAttributesAsync(new MetricAttributeQuery("requests", MA0.AddHours(-1), MA0.AddHours(1)), Ct);
+        Assert.Equal(["email", "region", "route", "tenant"], everything.Attributes);
+        Assert.Empty((await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("secret.ops"), Ct)).Attributes);
+        Assert.Empty((await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("b.only"), Ct)).Attributes);
+    }
+
+    /// <summary>
+    /// Through a metric filter, a restricted caller reaches no series, metric, attribute name or label value outside it,
+    /// whatever they group by or filter on.
+    /// </summary>
+    [Fact]
+    public async Task Through_a_metric_filter_a_caller_reaches_no_other_series_or_label_value()
+    {
+        var data = await MetricFilterAsync();
+        var metrics = ScopedMetrics(data, MetricTenantA);
+
+        foreach (var name in new[] { "requests", "cpu", "latency", "team", "secret.ops", "b.only" })
+        {
+            var rows = await RunMetricAsync(
+                metrics, $"metric count({new StringLiteral(name, default)}) group by tenant, @Service, route, region, kind, `team.name`");
+            Assert.All(rows.Split("; ", StringSplitOptions.RemoveEmptyEntries), row => Assert.StartsWith("a ", row, StringComparison.Ordinal));
+            foreach (var outside in new[] { " b ", " A ", "secret", "/b", " us " })
+            {
+                Assert.DoesNotContain(outside, rows, StringComparison.Ordinal);
+            }
+        }
+
+        Assert.Contains("secret", await RunMetricAsync(data.Metrics, "metric count(cpu) group by kind"), StringComparison.Ordinal);
+        var refused = await Assert.ThrowsAsync<TqlException>(() => RunMetricAsync(metrics, "metric count(requests) group by email"));
+        Assert.Contains("hidden from you by an access policy", refused.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Metric_filters_and_carried_over_filters_and_together()
+    {
+        var data = await MetricFilterAsync();
+        IMetricQuery Scoped(params AccessRule[] rules) => ScopedMetrics(data, AccessScope.Of(rules));
+
+        // A metric filter with a filter carried over (#399): both (a's api series, its email one too: nothing is hidden here).
+        Assert.Equal("37", await RunMetricAsync(
+            Scoped(new AccessRule(1, "A", "Tenant = 'a'", [], "tenant = 'a'"), new AccessRule(2, "API", "@Service = 'api'", [])), "metric increase(requests)"));
+        // Two metric filters: both.
+        Assert.Equal("1000", await RunMetricAsync(
+            Scoped(new AccessRule(1, "A", null, [], "tenant = 'a'"), new AccessRule(2, "Web", null, [], "@Service = 'web'")), "metric increase(requests)"));
+        // A metric filter on a name with dots, quoted.
+        Assert.Equal("5", await RunMetricAsync(Scoped(new AccessRule(1, "X", null, [], "`team.name` = 'x'")), "metric sum(team)"));
+        // A metric filter and one policy that keeps metrics from the caller: refused, not narrowed.
+        var refusing = ScopedMetrics(data, AccessScope.Of([new AccessRule(1, "A", null, [], "tenant = 'a'"), new AccessRule(2, "B", "Tenant = 'b'", [])]));
+        await Assert.ThrowsAsync<AccessDeniedException>(() => refusing.ListMetricsAsync(new MetricListQuery(), Ct));
+        await Assert.ThrowsAsync<AccessDeniedException>(() => RunMetricAsync(refusing, "metric increase(requests)"));
+    }
+
+    // Tenant-tagged series at MA0 (sealed) and a minute later (hot), cumulative ones from a start before the range.
+    private Task<Dataset> MetricFilterAsync()
+    {
+        var points = MetricFilterPoints();
+        return Backend.DatasetAsync("metric-filter", points.Where(p => p.Timestamp <= MA0).ToArray(), points.Where(p => p.Timestamp > MA0).ToArray());
+    }
+
+    private static MetricPoint[] MetricFilterPoints()
+    {
+        MetricPoint Point(string name, MetricType type, int seconds, string service, params (string Key, object Value)[] attributes) => new()
+        {
+            Name = name,
+            Unit = "1",
+            Type = type,
+            Temporality = type == MetricType.Gauge ? MetricTemporalities.Unspecified : MetricTemporalities.Cumulative,
+            Monotonic = type == MetricType.Sum,
+            Timestamp = MA0.AddSeconds(seconds),
+            StartTime = type == MetricType.Gauge ? DateTimeOffset.UnixEpoch : MA0.AddHours(-2),
+            Service = service,
+            Environment = "prod",
+            Resource = new Dictionary<string, string> { ["service.name"] = service },
+            Attributes = Attributes(attributes),
+            IngestedAt = MA0,
+        };
+
+        MetricPoint Requests(int seconds, double value, string service, params (string Key, object Value)[] attributes) =>
+            Point("requests", MetricType.Sum, seconds, service, [("route", "/a"), .. attributes]) with { Value = value };
+
+        MetricPoint Latency(int seconds, long count, long[] buckets, string tenant) =>
+            Point("latency", MetricType.Histogram, seconds, "api", ("route", "/a"), ("tenant", tenant)) with
+            {
+                Count = count,
+                Sum = count * 10,
+                Min = 1,
+                Max = 500,
+                Bounds = [10, 100],
+                BucketCounts = buckets,
+            };
+
+        return
+        [
+            // requests: a/api 10 → 40, a/web 0 → 1000 (allowed); b 0 → 100 (in region us); a with an email 0 → 7; A 0 → 5; no tenant 0 → 9.
+            Requests(0, 10, "api", ("tenant", "a")),
+            Requests(60, 40, "api", ("tenant", "a")),
+            Requests(0, 0, "web", ("tenant", "a")),
+            Requests(60, 1000, "web", ("tenant", "a")),
+            Requests(0, 0, "api", ("tenant", "b"), ("region", "us")),
+            Requests(60, 100, "api", ("tenant", "b"), ("region", "us")),
+            Requests(0, 0, "api", ("tenant", "a"), ("email", "a@example.com")),
+            Requests(60, 7, "api", ("tenant", "a"), ("email", "a@example.com")),
+            Requests(0, 0, "api", ("tenant", "A")),
+            Requests(60, 5, "api", ("tenant", "A")),
+            Requests(0, 0, "api"),
+            Requests(60, 9, "api"),
+
+            // cpu: a 2, 4 (allowed); b 50 (kind secret); a with an email 7.
+            Point("cpu", MetricType.Gauge, 0, "api", ("tenant", "a"), ("kind", "plain")) with { Value = 2 },
+            Point("cpu", MetricType.Gauge, 10, "api", ("tenant", "a"), ("kind", "plain")) with { Value = 4 },
+            Point("cpu", MetricType.Gauge, 0, "api", ("tenant", "b"), ("kind", "secret")) with { Value = 50 },
+            Point("cpu", MetricType.Gauge, 0, "api", ("tenant", "a"), ("kind", "plain"), ("email", "a@example.com")) with { Value = 7 },
+
+            Latency(0, 2, [1, 1, 0], "a"),
+            Latency(60, 6, [2, 3, 1], "a"),
+            Latency(0, 0, [0, 0, 0], "b"),
+            Latency(60, 100, [50, 50, 0], "b"),
+
+            // A name with dots: team.name x 5, y 6 (both tenant a).
+            Point("team", MetricType.Gauge, 0, "api", ("tenant", "a"), ("team.name", "x")) with { Value = 5 },
+            Point("team", MetricType.Gauge, 0, "api", ("tenant", "a"), ("team.name", "y")) with { Value = 6 },
+
+            // Tenant a's series of a metric the metric filter leaves out by name, and a metric only tenant b sends.
+            Point("secret.ops", MetricType.Gauge, 0, "api", ("tenant", "a"), ("kind", "secret")) with { Value = 1 },
+            Point("b.only", MetricType.Gauge, 0, "api", ("tenant", "b"), ("route", "/b")) with { Value = 1 },
+        ];
+    }
+
     // Each series twice: at MA0 (sealed) and a minute later (hot), cumulative ones from a start before the range.
     private Task<Dataset> MetricAccessAsync()
     {

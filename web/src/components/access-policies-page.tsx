@@ -176,6 +176,18 @@ function PolicyRow({
         ) : (
           <span className="text-sm text-muted-foreground">Every row</span>
         )}
+        {policy.metricFilter && (
+          <p className="mt-1 text-sm whitespace-normal">
+            <span className="text-muted-foreground">Metrics: </span>
+            <code className="font-mono break-all">{policy.metricFilter}</code>
+          </p>
+        )}
+        {policy.metricsRefused && (
+          <p className="mt-1 max-w-sm text-sm whitespace-normal text-muted-foreground">
+            Metrics aren’t available to its users and keys: the filter reads more than service, environment and resource
+            attributes. Add a metric filter to allow them.
+          </p>
+        )}
       </TableCell>
       <TableCell className="max-w-xs align-top">
         {policy.hiddenAttributes.length > 0 ? (
@@ -217,6 +229,7 @@ type FormState = {
   name: string
   description: string
   filter: string
+  metricFilter: string
   hidden: string
   roles: Role[]
   groups: string[]
@@ -349,6 +362,7 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
     name: policy?.name ?? '',
     description: policy?.description ?? '',
     filter: policy?.filter ?? '',
+    metricFilter: policy?.metricFilter ?? '',
     hidden: policy?.hiddenAttributes.join('\n') ?? '',
     roles: policy?.roles ?? [],
     groups: policy?.groups ?? [],
@@ -392,6 +406,7 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
       name: form.name.trim(),
       description: form.description.trim() || null,
       filter: form.filter.trim() || null,
+      metricFilter: form.metricFilter.trim() || null,
       hiddenAttributes: parseHidden(form.hidden),
       roles: form.roles,
       groups: withGroups(form.groups, form.groupText),
@@ -494,6 +509,28 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
         <>
           A TQL filter on events and spans alike, so it can use attributes, <code className="font-mono">@Service</code>,{' '}
           <code className="font-mono">@Environment</code> and <code className="font-mono">@Resource.key</code>. Empty: every row.
+        </>,
+      )}
+      {field(
+        'metricFilter',
+        'Metric filter (optional)',
+        <Input
+          id={`${id}-metricFilter`}
+          value={form.metricFilter}
+          onChange={(e) => set('metricFilter', e.target.value)}
+          placeholder="tenant = 'a'"
+          className="font-mono"
+          autoComplete="off"
+          spellCheck={false}
+          aria-invalid={!!errors.metricFilter}
+          aria-describedby={describedBy('metricFilter', true)}
+        />,
+        <>
+          A TQL filter on metric data points: their attributes, <code className="font-mono">@Name</code>,{' '}
+          <code className="font-mono">@Service</code>, <code className="font-mono">@Environment</code> and{' '}
+          <code className="font-mono">@Resource.key</code> (not the time). Empty: the filter applies to metrics when it reads only{' '}
+          <code className="font-mono">@Service</code>, <code className="font-mono">@Environment</code> and{' '}
+          <code className="font-mono">@Resource.key</code>; otherwise metrics aren’t available to those it applies to.
         </>,
       )}
       {field(

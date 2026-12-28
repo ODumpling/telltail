@@ -428,22 +428,34 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.Equal(routes.Keys.Order(StringComparer.Ordinal), AccessControl.NamedReads.Select(r => r.Name).Order(StringComparer.Ordinal));
 
         // The last can't be applied (its filter no longer parses, as an upgrade could leave one): everything is refused.
-        var policies = new (string Filter, string Hidden, bool Broken)[]
+        // #428: a metric filter serves metrics whatever the filter reads, and a broken one refuses everything.
+        var policies = new (string Filter, string Hidden, bool Broken, string? Metric)[]
         {
-            ("Tenant = 'a'", "Email", false), ("", "`peer.service`", false), ("", "`exception.type`", false), ("", "CheckName", false),
-            ("", "Email", false), ("@Service = 'web'", "Email", false),
-            ("@Resource.host.name = 'h1' and @Environment = 'prod'", "Tenant", false), ("@Service = 'web' and @Timestamp >= '2026-01-01T00:00:00Z'", "Email", false), ("Tenant = 'a'", "Email", true),
+            ("Tenant = 'a'", "Email", false, null), ("", "`peer.service`", false, null), ("", "`exception.type`", false, null), ("", "CheckName", false, null),
+            ("", "Email", false, null), ("@Service = 'web'", "Email", false, null),
+            ("@Resource.host.name = 'h1' and @Environment = 'prod'", "Tenant", false, null), ("@Service = 'web' and @Timestamp >= '2026-01-01T00:00:00Z'", "Email", false, null),
+            ("Tenant = 'a'", "Email", false, "tenant = 'a'"), ("", "Email", false, "@Name like 'http.%'"), ("Tenant = 'a'", "Email", true, null), ("", "Email", true, "tenant = 'a'"),
         };
         for (var i = 0; i < policies.Length; i++)
         {
             var user = await CreateUserAsync($"user{i}", Role.Viewer);
-            var (filter, hidden, broken) = policies[i];
-            var id = await PolicyAsync(new { name = $"Policy {i}", filter, hiddenAttributes = new[] { hidden }, roles = Array.Empty<string>(), userIds = new[] { user } });
+            var (filter, hidden, broken, metric) = policies[i];
+            var id = await PolicyAsync(new { name = $"Policy {i}", filter, metricFilter = metric, hiddenAttributes = new[] { hidden }, roles = Array.Empty<string>(), userIds = new[] { user } });
             if (broken)
             {
                 await using var scope = _server.Services.CreateAsyncScope();
                 var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-                (await db.AccessPolicies.SingleAsync(p => p.Id == id, Ct)).Filter = "Tenant = ";
+                var stored = await db.AccessPolicies.SingleAsync(p => p.Id == id, Ct);
+                if (metric is null)
+                {
+                    stored.Filter = "Tenant = ";
+                }
+                else
+                {
+                    // A metric filter that reads the time can't be saved; one written into the store is a broken policy.
+                    stored.MetricFilter = "tenant = 'a' and hour_of_day(@Timestamp) < 12";
+                }
+
                 await db.SaveChangesAsync(Ct);
             }
 

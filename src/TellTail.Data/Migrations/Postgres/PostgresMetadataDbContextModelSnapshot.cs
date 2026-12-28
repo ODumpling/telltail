@@ -280,6 +280,10 @@ namespace TellTail.Data.Migrations.Postgres
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("MetricFilter")
+                        .HasMaxLength(4096)
+                        .HasColumnType("character varying(4096)");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(100)

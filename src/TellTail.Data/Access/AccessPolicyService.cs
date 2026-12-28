@@ -20,7 +20,8 @@ public sealed record AccessPolicyInput(
     IReadOnlyList<int>? ApiKeyIds = null,
     int? Version = null,
     IReadOnlyList<string>? Groups = null,
-    bool? LookUpGroupsAgain = null);
+    bool? LookUpGroupsAgain = null,
+    string? MetricFilter = null);
 
 /// <summary>
 /// Validates and stores access policies (<see cref="AccessPolicy"/>), and works out the <see cref="AccessScope"/> a
@@ -324,6 +325,19 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
             }
         }
 
+        var metricFilter = string.IsNullOrWhiteSpace(input.MetricFilter) ? null : input.MetricFilter.Trim();
+        if (metricFilter is not null)
+        {
+            try
+            {
+                _ = AccessScope.ParseMetricFilter(metricFilter);
+            }
+            catch (TqlException ex)
+            {
+                errors["metricFilter"] = [ex.Message];
+            }
+        }
+
         var hidden = new List<string>();
         var hiddenErrors = new List<string>();
         foreach (var entry in input.HiddenAttributes ?? [])
@@ -423,6 +437,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
         policy.Name = name;
         policy.Description = description;
         policy.Filter = filter;
+        policy.MetricFilter = metricFilter;
         policy.HiddenAttributes = hidden;
         policy.Roles = [.. RestrictableRoles.Where(roles.Contains)];
         policy.UserIds = userIds;
@@ -489,7 +504,8 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
     }
 
     /// <summary>
-    /// Why a stored policy can't be applied (its filter or a hidden name no longer parses, after an upgrade): then the
+    /// Why a stored policy can't be applied (its filter, its metric filter or a hidden name no longer parses, after an
+    /// upgrade; a metric filter that reads the time, written into the store by hand): then the
     /// callers it applies to read nothing (<see cref="AccessScope.Problem"/>). Null when it can.
     /// </summary>
     public static string? Problem(AccessPolicy policy)
@@ -505,6 +521,18 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
             catch (TqlException ex)
             {
                 return "Its filter no longer parses: " + ex.Message;
+            }
+        }
+
+        if (policy.MetricFilter is { } metricFilter)
+        {
+            try
+            {
+                _ = AccessScope.ParseMetricFilter(metricFilter);
+            }
+            catch (TqlException ex)
+            {
+                return "Its metric filter no longer parses: " + ex.Message;
             }
         }
 
@@ -525,6 +553,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
         Name = p.Name,
         Description = p.Description,
         Filter = p.Filter,
+        MetricFilter = p.MetricFilter,
         HiddenAttributes = [.. p.HiddenAttributes],
         Roles = [.. p.Roles],
         UserIds = [.. p.UserIds],

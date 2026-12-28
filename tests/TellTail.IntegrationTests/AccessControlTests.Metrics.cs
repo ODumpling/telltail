@@ -6,6 +6,7 @@ using TellTail.Alerts;
 using TellTail.Alerts.Anomaly;
 using TellTail.Core.Access;
 using TellTail.Core.Metrics;
+using TellTail.Data.Audit;
 using TellTail.Data.Users;
 using TellTail.Query;
 using TellTail.Server;
@@ -243,6 +244,137 @@ public sealed partial class AccessControlTests
         var chart = await editor.GetAsync($"/api/alerts/{id}/anomaly", Ct);
         Assert.Equal(HttpStatusCode.BadRequest, chart.StatusCode);
         Assert.Contains("Tenant is hidden from you by an access policy", await chart.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A metric filter (#428) reads only what is fixed for a whole series (attributes, <c>@Name</c>, <c>@Service</c>,
+    /// <c>@Environment</c>, resource attributes), never the time, and alone decides what its policy lets through of
+    /// metrics; policies AND, and one with a filter on more than the series and no metric filter refuses them.
+    /// </summary>
+    [Fact]
+    public void A_metric_filter_reads_only_what_is_fixed_per_series_and_replaces_the_filter_for_metrics()
+    {
+        foreach (var allowed in new[]
+        {
+            "tenant = 'a'", "`http.route` like '/api/%'", "@Name like 'http.%'", "@Service = 'api' and @Environment = 'prod'",
+            "has(@Resource.k8s.pod) or tenant in ['a', 'b'] or lower(tenant) = 'c'", "typeof(code) = 'number' and code >= 500",
+        })
+        {
+            Assert.NotNull(AccessScope.ParseMetricFilter(allowed));
+        }
+
+        foreach (var time in new[] { "@Timestamp >= '2026-01-01T00:00:00Z'", "hour_of_day(@Timestamp) < 12", "tenant = 'a' or day_of_week(@Timestamp) = 1" })
+        {
+            Assert.Equal(AccessScope.MetricFilterTimeRefused, Assert.Throws<TqlException>(() => AccessScope.ParseMetricFilter(time)).Message);
+        }
+
+        foreach (var refused in new[] { "@TraceId = 'x'", "@Level = 'Error'", "@Timestamp > now()", "metric sum(cpu)", "select count(*)", "tenant = " })
+        {
+            Assert.Throws<TqlException>(() => AccessScope.ParseMetricFilter(refused));
+        }
+
+        AccessScope Of(params (string? Filter, string? Metric)[] policies) =>
+            AccessScope.Of([.. policies.Select((p, i) => new AccessRule(i + 1, $"P{i}", p.Filter, [], p.Metric))]);
+
+        // Alone: the policy's filter isn't carried over, whatever it reads.
+        Assert.Equal("(tenant = 'a')", Of(("Tenant = 'b' and @Timestamp >= '2026-01-01T00:00:00Z'", "tenant = 'a'")).SeriesFilter!.ToString());
+        Assert.Equal("(tenant = 'a')", Of(("@Service = 'web'", "tenant = 'a'")).SeriesFilter!.ToString());
+        Assert.True(Of(("Tenant = 'b'", "tenant = 'a'")).Permits(AccessNeed.Series, []));
+        Assert.Equal("(tenant = 'a')", Of((null, "tenant = 'a'")).RestrictMetrics(null)!.ToString());
+        // Several policies AND: a metric filter with a filter carried over, and with another metric filter.
+        Assert.Equal("((@Service = 'api') and (tenant = 'a'))", Of(("@Service = 'api'", null), ("Tenant = 'b'", "tenant = 'a'")).SeriesFilter!.ToString());
+        Assert.Equal("((tenant = 'a') and (@Name = 'cpu'))", Of((null, "tenant = 'a'"), (null, "@Name = 'cpu'")).SeriesFilter!.ToString());
+        // One policy with a filter on more than the series and no metric filter refuses metrics, whatever the others say.
+        var refusing = Of((null, "tenant = 'a'"), ("Tenant = 'b'", null));
+        Assert.True(refusing.RefusesSeries);
+        Assert.Null(refusing.SeriesFilter);
+        Assert.False(refusing.Permits(AccessNeed.Series, []));
+        Assert.Throws<AccessDeniedException>(() => refusing.RestrictMetrics(null));
+        // A metric filter isn't a row filter: HTTP checks and profiles still go by the filter (none here).
+        Assert.True(Of((null, "tenant = 'a'")).Permits(AccessNeed.Unfiltered, []));
+        // One stored that reads the time (or no longer parses) can't be applied: everything is refused.
+        var broken = Of((null, "hour_of_day(@Timestamp) < 12"));
+        Assert.NotNull(broken.Problem);
+        Assert.False(broken.Permits(AccessNeed.Scoped, []));
+
+        // A policy without a metric filter keeps the key it had before metric filters: what was read through it (alert
+        // rules' groups and history) stays shown. One with a metric filter has another, and a change of it another again.
+        var before = AccessScope.Of([new AccessRule(7, "P", "tenant = 'a'", ["Email"])]);
+        Assert.Equal("4563a4a6a6a3e99db8c0367873cdee29", before.Key);
+        Assert.Equal(before.Key, AccessScope.Of([new AccessRule(7, "P", "tenant = 'a'", ["Email"], "  ")]).Key);
+        var withMetrics = AccessScope.Of([new AccessRule(7, "P", "tenant = 'a'", ["Email"], "tenant = 'a'")]);
+        Assert.NotEqual(before.Key, withMetrics.Key);
+        Assert.NotEqual(withMetrics.Key, AccessScope.Of([new AccessRule(7, "P", "tenant = 'a'", ["Email"], "tenant = 'b'")]).Key);
+        Assert.NotEqual(before.PolicyKeys.Single(), withMetrics.PolicyKeys.Single());
+    }
+
+    [Fact]
+    public async Task Metrics_are_read_through_a_metric_filter_when_the_filter_reads_attributes()
+    {
+        await AppendMetricsAsync();
+        var id = await PolicyAsync(new
+        {
+            name = "Host a",
+            filter = "Tenant = 'a'",
+            metricFilter = "host = 'a'",
+            hiddenAttributes = new[] { "Email" },
+            roles = new[] { Role.Viewer, Role.Editor },
+        });
+        var refusing = await PolicyAsync(new { name = "Tenant b", filter = "Tenant = 'b'", userIds = new[] { await CreateUserAsync("other", Role.Viewer) } });
+        var policies = await _admin.GetFromJsonAsync<JsonElement>("/api/access-policies", Ct);
+        var dto = policies.EnumerateArray().Single(p => p.GetProperty("id").GetInt32() == id);
+        Assert.Equal("host = 'a'", dto.GetProperty("metricFilter").GetString());
+        Assert.False(dto.GetProperty("metricsRefused").GetBoolean());
+        var other = policies.EnumerateArray().Single(p => p.GetProperty("id").GetInt32() == refusing);
+        Assert.Equal(JsonValueKind.Null, other.GetProperty("metricFilter").ValueKind);
+        Assert.True(other.GetProperty("metricsRefused").GetBoolean());
+
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        var state = await viewer.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct);
+        Assert.DoesNotContain("metrics", state.GetProperty("user").GetProperty("access").GetProperty("refused").EnumerateArray().Select(r => r.GetString()));
+
+        // Only the series with host a, without the one carrying an Email: web's cpu (host b) and web.only (no host) aren't.
+        var listed = await viewer.GetFromJsonAsync<JsonElement>($"/api/metrics?{Range}", Ct);
+        Assert.Equal(["cpu 1"], listed.GetProperty("metrics").EnumerateArray().Select(m => $"{m.GetProperty("name").GetString()} {m.GetProperty("points").GetInt64()}"));
+        Assert.Equal("[[2]]", await MetricRowsAsync(viewer, "metric sum(cpu)"));
+        Assert.Equal("[[null]]", await MetricRowsAsync(viewer, "metric sum(cpu) where host = 'b' or @Service = 'web'"));
+        Assert.Equal("[[2]]", await MetricRowsAsync(viewer, "metric sum(cpu) where host = 'a' or @Service = 'web'"));
+        Assert.Equal("[[\"a\",2]]", await MetricRowsAsync(viewer, "metric sum(cpu) group by host"));
+        Assert.Equal("[]", await MetricRowsAsync(viewer, "metric sum('web.only')"));
+        Assert.Equal("[[152]]", await MetricRowsAsync(_admin, "metric sum(cpu)"));
+
+        // A metric alert rule saves and reads what its Editor may.
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var rule = new { title = "CPU", query = "metric sum(cpu)", @operator = ">", threshold = 0, window = "1m", interval = "10s", suppressFor = "5m", channelIds = Array.Empty<int>() };
+        var alert = await CreateAlertAsync(editor, rule);
+        await _server.Services.GetRequiredService<AlertRunner>().EvaluateAsync(alert, T0.AddSeconds(30), Ct);
+        Assert.Equal(2, (await AlertStateAsync(_admin, alert)).GetProperty("lastValue").GetDouble());
+
+        // Without the metric filter, the attribute filter keeps metrics from them again.
+        var updated = await _admin.PutAsJsonAsync(
+            $"/api/access-policies/{id}", new { name = "Host a", filter = "Tenant = 'a'", hiddenAttributes = new[] { "Email" }, roles = new[] { Role.Viewer, Role.Editor } }, Ct);
+        Assert.True(updated.IsSuccessStatusCode, await updated.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync($"/api/metrics?{Range}", Ct)).StatusCode);
+        await AssertAlertRefusedAsync(editor, rule, AlertRuleService.MetricsDenied);
+
+        var audit = (await _admin.GetFromJsonAsync<JsonElement>($"/api/audit?action={AuditActions.AccessPolicyUpdate}", Ct)).GetProperty("entries")[0];
+        Assert.Contains("Changed metric filter", audit.GetProperty("details").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("host = 'a'", audit.GetRawText(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_metric_filter_that_reads_the_time_or_more_than_the_series_is_refused()
+    {
+        foreach (var time in new[] { "@Timestamp >= '2026-01-01T00:00:00Z'", "hour_of_day(@Timestamp) < 12", "day_of_week(@Timestamp) = 1" })
+        {
+            await AssertInvalidAsync(new { name = "Time", metricFilter = time }, "metricFilter", AccessScope.MetricFilterTimeRefused);
+        }
+
+        await AssertInvalidAsync(new { name = "Level", metricFilter = "@Level = 'Error'" }, "metricFilter");
+        await AssertInvalidAsync(new { name = "Now", metricFilter = "@Timestamp > now()" }, "metricFilter");
+        await AssertInvalidAsync(new { name = "Query", metricFilter = "metric sum(cpu)" }, "metricFilter", "not a select, piped or metric query");
+        await AssertInvalidAsync(new { name = "Broken", metricFilter = "tenant = " }, "metricFilter");
+        await PolicyAsync(new { name = "Fine", metricFilter = "  `http.route` like '/api/%' and @Name = 'requests'  " });
     }
 
     private static async Task<string> MetricRowsAsync(HttpClient client, string query)
