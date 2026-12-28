@@ -265,16 +265,23 @@ public static class AnomalyHistory
         if (series.Count == 0 && query.Metric is { } metric)
         {
             // Nothing read (so the whole lookback was, and no row cap applied): refused, as a query of the lookback would be,
-            // when cumulative points a caller's time condition can't narrow are why (#433), so the rule's preview and
-            // baseline say why, not that there is no history (council r6). Checked once, after the ranges are read, so it
-            // never keeps older deltas from being read; past the timeout, no history is the answer.
+            // when cumulative points a caller's time condition can't narrow are why (#433), so the rule's preview, baseline
+            // and chart say why, not that there is no history (council r6). As there, only when the caller may read no point
+            // of the metric in the lookback: one the query's own where (or a chart's group) leaves out is no history, not a
+            // refusal (council r7). Checked once, after the ranges are read, so it never keeps older deltas from being read;
+            // past the timeout, no history is the answer.
             try
             {
                 await QueryTimeout.RunAsync(
                     timeout,
                     async ct =>
                     {
-                        await metrics.ExplainNoneAsync(metric, cursor, end, ct);
+                        var listed = await metrics.ListMetricsAsync(new MetricListQuery { Name = metric.Metric, From = cursor, To = end, Limit = 1 }, ct);
+                        if (listed.Count == 0)
+                        {
+                            await metrics.ExplainNoneAsync(metric, cursor, end, ct);
+                        }
+
                         return true;
                     },
                     cancellationToken);

@@ -118,7 +118,7 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
 
     /// <summary>
     /// A history with nothing read for a caller, because its only points are cumulative ones their time condition leaves
-    /// out, is refused with the reason, as a query of the lookback is, so the rule's preview and baseline say why rather
+    /// out, is refused with the reason, as a query of the lookback is, so the rule's preview, baseline and chart say why rather
     /// than that there is no history (council r6); with no data at all, or a check past the timeout, it is just empty.
     /// </summary>
     [Fact]
@@ -137,6 +137,14 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
         Assert.Equal(AccessScope.CumulativeRefused, refused.Message);
         Assert.Empty((await ReadAsync(metrics, "metric increase(other)", TimeSpan.FromSeconds(30))).Series);
         Assert.Empty((await ReadAsync(new NeverExplained(metrics), "metric increase(jobs)", TimeSpan.FromSeconds(1))).Series);
+        // The query's own where is no reason, as with a query of the lookback: refused while the caller may read no point.
+        await Assert.ThrowsAsync<CumulativeRefusedException>(() => ReadAsync(metrics, "metric increase(jobs) where @Service = 'checkout'", TimeSpan.FromSeconds(30)));
+
+        // Once the caller may read a delta of the metric, a where (or a chart's group) that finds none of its points is no
+        // history, not a refusal (council r7).
+        await store.AppendAsync([Jobs("a", MetricTemporalities.Delta, Now.AddHours(-6), Now.AddHours(-5), 3)], Ct);
+        Assert.Empty((await ReadAsync(metrics, "metric increase(jobs) where @Service = 'checkout'", TimeSpan.FromSeconds(30))).Series);
+        Assert.Equal([3d], Assert.Single((await ReadAsync(metrics, "metric increase(jobs)", TimeSpan.FromSeconds(30))).Series).Values.Select(v => v.Value));
     }
 
     // A caller's reads whose check of why a query found none never ends (it would run past the range's timeout).
