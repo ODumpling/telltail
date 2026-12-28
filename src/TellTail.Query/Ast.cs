@@ -181,6 +181,84 @@ public sealed record HasPredicate(Property Property, TextSpan Span) : Predicate(
 }
 
 /// <summary>
+/// None of the top-level attribute keys <see cref="Keys"/> is on the row, whatever its value: false for a row with one of
+/// them (a JSON null or a value of any type), true for a row with none. Exactly <see cref="Expanded"/>,
+/// <c>not has(key) and typeof(key) = null</c> for each key, but tested once per row on the set of its keys
+/// (<see cref="Sql.ISqlDialect.JsonHasNoKey"/>) rather than with two reads per key (#431). Never parsed: an access
+/// scope's hidden attributes build it, for the series they leave out (<c>AccessScope.HiddenSeries</c>). Keys compare
+/// ordinally, as attribute names do.
+/// </summary>
+public sealed record AttributesAbsent : Predicate
+{
+    /// <exception cref="ArgumentException">No keys (no test: leave the predicate out instead), or a null key.</exception>
+    public AttributesAbsent(IReadOnlyList<string> keys, TextSpan span)
+        : base(span)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        // A copy, so what runs (Keys) and what is checked and printed (KeyProperties) can't come apart.
+        Keys = Array.AsReadOnly(keys.ToArray());
+        if (Keys.Count == 0)
+        {
+            throw new ArgumentException("Absent keys need at least one key.", nameof(keys));
+        }
+
+        // A null key would bind SQL NULL, which a list test skips (DuckDB keeps every row): never a key.
+        if (Keys.Any(k => k is null))
+        {
+            throw new ArgumentException("An absent key can't be null.", nameof(keys));
+        }
+
+        KeyProperties = [.. Keys.Select(k => new AttributeProperty([k], span))];
+    }
+
+    /// <summary>The keys, each a whole top-level name (dots and all), never a path.</summary>
+    public IReadOnlyList<string> Keys { get; }
+
+    /// <summary>Each key as the attribute it reads: what the predicate reads (<see cref="TqlTree.Properties"/>).</summary>
+    public IReadOnlyList<AttributeProperty> KeyProperties { get; }
+
+    /// <summary>The same condition written with <c>has()</c> and <c>typeof()</c>.</summary>
+    public Predicate Expanded() => Expanded(0, KeyProperties.Count);
+
+    // The keys from start (count of them), and-ed as a balanced tree: as deep as the log of the keys, so a policy's many
+    // keys print within the parser's nesting limit.
+    private Predicate Expanded(int start, int count)
+    {
+        if (count == 1)
+        {
+            var property = KeyProperties[start];
+            return new AndPredicate(
+                new NotPredicate(new HasPredicate(property, Span), Span),
+                new ValueComparison(new FunctionCall(TqlFunction.TypeOf, [property], Span), ComparisonOperator.Equal, new NullLiteral(Span), Span),
+                Span);
+        }
+
+        var left = count / 2;
+        return new AndPredicate(Expanded(start, left), Expanded(start + left, count - left), Span);
+    }
+
+    // Equal for the same keys in the same order (the lists compared by content, not by reference).
+    public bool Equals(AttributesAbsent? other) =>
+        other is not null && base.Equals(other) && Keys.SequenceEqual(other.Keys, StringComparer.Ordinal);
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(base.GetHashCode());
+        foreach (var key in Keys)
+        {
+            hash.Add(key, StringComparer.Ordinal);
+        }
+
+        return hash.ToHashCode();
+    }
+
+    // As what it stands for, so text printed from it reads as the same filter (and parses as it, within the parser's length
+    // limit: a policy's many keys can print longer).
+    public override string ToString() => Expanded().ToString()!;
+}
+
+/// <summary>
 /// A condition on the elements of an array: true when <see cref="Condition"/> holds for any element
 /// (<see cref="Quantifier.Any"/>, <c>Tags[?] = 'beta'</c>) or for every element (<see cref="Quantifier.Every"/>,
 /// <c>Items[*].Qty &gt; 0</c>), where the condition's <see cref="ElementProperty"/> is that element. The parser builds

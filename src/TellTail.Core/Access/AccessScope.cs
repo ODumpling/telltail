@@ -82,21 +82,12 @@ public sealed class AccessScope
             : null;
     }
 
-    // For each hidden attribute, the key is absent: not has(key) (false for a value of any type, one typeof doesn't name
-    // too) and typeof(key) = null (false for a JSON null), so a present key keeps its series out whatever its value; and
-    // not has(@Resource.key) for each hidden resource attribute (its values are text, never null). Ordinal, for one
-    // result whatever the set's order.
+    // No hidden attribute's key is there, whatever its value (AttributesAbsent: one test of the point's set of keys, the same
+    // as not has(key) and typeof(key) = null for each, #431); and not has(@Resource.key) for each hidden resource attribute
+    // (its values are text, never null). Ordinal, for one result whatever the set's order.
     private static Predicate? HiddenSeriesOf(FrozenSet<string> attributes, FrozenSet<string> resources)
     {
-        Predicate? excluded = null;
-        foreach (var key in attributes.Order(StringComparer.Ordinal))
-        {
-            var property = new AttributeProperty([key], default);
-            excluded = And(excluded, new NotPredicate(new HasPredicate(property, default), default));
-            excluded = And(excluded, new ValueComparison(
-                new FunctionCall(TqlFunction.TypeOf, [property], default), ComparisonOperator.Equal, new NullLiteral(default), default));
-        }
-
+        Predicate? excluded = attributes.Count == 0 ? null : new AttributesAbsent([.. attributes.Order(StringComparer.Ordinal)], default);
         foreach (var key in resources.Order(StringComparer.Ordinal))
         {
             excluded = And(excluded, new NotPredicate(new HasPredicate(new ResourceProperty(key, default), default), default));
@@ -195,8 +186,9 @@ public sealed class AccessScope
     public Predicate? SeriesFilter { get; }
 
     /// <summary>
-    /// The data points left out for the hidden names: <c>not has(key) and typeof(key) = null</c> (absent: not a JSON null,
-    /// nor a value of any type) for each hidden attribute and <c>not has(@Resource.key)</c> for each hidden resource
+    /// The data points left out for the hidden names: no hidden attribute's key at all (<see cref="AttributesAbsent"/>, the
+    /// same as <c>not has(key) and typeof(key) = null</c> for each: not a JSON null, nor a value of any type, tested once on
+    /// the point's set of keys) and <c>not has(@Resource.key)</c> for each hidden resource
     /// attribute (null when none is hidden). Attributes tell series apart, so a hidden one can't be stripped from what
     /// metrics show (counting a gauge's points or summing each series' last value would tell how many values it has): the series that
     /// carry one aren't read at all. Fixed per series, as <see cref="SeriesFilter"/> is.

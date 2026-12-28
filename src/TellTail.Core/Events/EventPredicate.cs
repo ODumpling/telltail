@@ -161,6 +161,25 @@ public sealed partial class EventPredicate
                     return e => !isNull(e);
                 }
 
+            case AttributesAbsent absent:
+                {
+                    // A key that is there, whatever its value (a JSON null too), makes it false.
+                    var keys = absent.Keys.ToArray();
+                    return e =>
+                    {
+                        var attributes = e.Event.Attributes;
+                        foreach (var key in keys)
+                        {
+                            if (attributes.ContainsKey(key))
+                            {
+                                return false;
+                            }
+                        }
+
+                        return true;
+                    };
+                }
+
             case TextMatch m:
                 return TextMatch(m);
             case ValueComparison { Operator: ComparisonOperator.NotEqual } c:
