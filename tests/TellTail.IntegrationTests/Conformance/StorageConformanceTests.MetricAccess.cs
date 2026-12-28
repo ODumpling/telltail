@@ -836,6 +836,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("tenant = 'a' and hour_of_day(@Timestamp) != 12", "metric min(wait)", "1")]
     // Not on Thursday: only Friday's 5; Wednesday to Friday holds Thursday (both its ends are allowed).
     [InlineData("tenant = 'a' and day_of_week(@Timestamp) != 4", "metric increase(sent)", "5")]
+    // A day and a microsecond is past the bound, whatever its ends; exactly a day isn't (council r10).
+    [InlineData("day_of_week(@Timestamp) != 4", "metric increase(daily)", "10")]
     // Branches: a before noon, b from noon (b's straddling 70000 and earlier 800000 aren't).
     [InlineData("(tenant = 'a' and @Timestamp < '2026-12-03T12:00:00Z') or (tenant = 'b' and @Timestamp >= '2026-12-03T12:00:00Z')", "metric increase(sent)", "303")]
     [InlineData("(tenant = 'a' and @Timestamp < '2026-12-03T12:00:00Z') or (tenant = 'b' and @Timestamp >= '2026-12-03T12:00:00Z')", "metric increase(sent) group by tenant", "a 3; b 300")]
@@ -968,6 +970,42 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Empty((await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("later.only", B.AddDays(-2), B.AddDays(2)), Ct)).Attributes);
     }
 
+    /// <summary>
+    /// A metric's attribute names under a time condition come from deltas it covers whole, sampled after the scope: a
+    /// full sample of newer deltas that straddle its cutoff (their ends allowed, their starts not) shows none of theirs
+    /// (council r10).
+    /// </summary>
+    [Fact]
+    public async Task A_time_conditions_attribute_names_are_sampled_from_deltas_it_covers_whole()
+    {
+        MetricPoint Delta(DateTimeOffset start, DateTimeOffset at, string attribute) => new()
+        {
+            Name = "jobs.sampled",
+            Type = MetricType.Sum,
+            Temporality = MetricTemporalities.Delta,
+            Monotonic = true,
+            Timestamp = at,
+            StartTime = start,
+            Value = 1,
+            Service = "api",
+            Resource = new Dictionary<string, string> { ["service.name"] = "api" },
+            Attributes = Attributes((attribute, "x")),
+            IngestedAt = at,
+        };
+
+        MetricPoint[] points =
+        [
+            Delta(B, B.AddMinutes(1), "visible"),
+            .. Enumerable.Range(0, MetricAttributes.SampleSize).Select(i => Delta(B.AddMinutes(-1), B.AddMinutes(2).AddMilliseconds(i), "excluded")),
+        ];
+        var data = await Backend.DatasetAsync("metric-time-sample", points);
+        var metrics = ScopedMetrics(data, TimeScope("@Timestamp >= '2026-12-03T12:00:00Z'"));
+        var query = new MetricAttributeQuery("jobs.sampled", B.AddHours(-1), B.AddHours(1));
+
+        Assert.Equal(["visible"], (await metrics.ListMetricAttributesAsync(query, Ct)).Attributes);
+        Assert.Equal(["excluded"], (await data.Metrics.ListMetricAttributesAsync(query, Ct)).Attributes);
+    }
+
     [Fact]
     public async Task A_time_condition_ands_with_other_policies_and_the_callers_own_where()
     {
@@ -1083,6 +1121,11 @@ public abstract partial class StorageConformanceTests<TBackend>
             Point("tie.a", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },
             Point("tie.b", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },
             Point("tie.b", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "12:01:00", "a") with { Value = 10 },
+
+            // A day's bound (council r10): Wednesday's last microsecond to Friday, all of Thursday between ends of other
+            // days; and Friday to Saturday, exactly a day.
+            Point("daily", MetricType.Sum, MetricTemporalities.Delta, "2026-12-02T23:59:59.999999Z", "2026-12-04T00:00:00Z", "c") with { Value = 1 },
+            Point("daily", MetricType.Sum, MetricTemporalities.Delta, "2026-12-04T00:00:00Z", "2026-12-05T00:00:00Z", "c") with { Value = 10 },
 
             // An hour read inside an array match (council r7): of hours = [12], a delta across noon and one after it.
             Point("hours", MetricType.Sum, MetricTemporalities.Delta, "11:59:30", "12:00:30", "c", ("hours", new[] { 12 })) with { Value = 1 },
