@@ -33,7 +33,7 @@ function refusal(need: AccessNeed, problem: string | null, filtersRows: boolean)
   }
   switch (need) {
     case 'metrics':
-      return 'An access policy filters on more than where data was sent from (service, environment, resource attributes), so metrics aren’t available to you.'
+      return 'An access policy filters on more than where data was sent from (service, environment, resource attributes) and has no metric filter, so metrics aren’t available to you.'
     case 'profiles':
       return 'An access policy filters on more than where data was sent from (service, environment, resource attributes, time), so profiles aren’t available to you.'
     case 'storage':

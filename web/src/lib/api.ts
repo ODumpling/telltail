@@ -2152,6 +2152,10 @@ export type AccessPolicy = {
   updatedAt: string
   version: number
   problem: string | null
+  /** What it lets through of metric data points (attributes, `@Name`, `@Service`, ...); null for none. */
+  metricFilter?: string | null
+  /** Whether it keeps metrics from its users and keys: its filter reads more than service, environment and resource attributes, and it has no metric filter. */
+  metricsRefused?: boolean
 }
 
 /** `version`: the one read, so saving over someone else's change is refused (409). */
@@ -2159,6 +2163,7 @@ export type AccessPolicyInput = {
   name: string
   description: string | null
   filter: string | null
+  metricFilter: string | null
   hiddenAttributes: string[]
   roles: Role[]
   groups: string[]

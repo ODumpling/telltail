@@ -167,9 +167,10 @@ public sealed class ScopedTraceQuery(ITraceQuery inner, IAccessScopeSource sourc
 }
 
 /// <summary>
-/// Metrics through a caller's <see cref="AccessScope"/> (#399): narrowed by its row filter when that reads only what is
-/// fixed per series (<see cref="AccessScope.SeriesFilter"/>: service, environment, resource attributes), refused when it
-/// reads anything else. The series carrying a hidden attribute or resource attribute are left out
+/// Metrics through a caller's <see cref="AccessScope"/> (#399, #428): narrowed by what its policies let through of data
+/// points (<see cref="AccessScope.SeriesFilter"/>: a policy's metric filter, else its row filter when that reads only
+/// service, environment and resource attributes), refused when a row filter reads anything else and its policy has no
+/// metric filter. The series carrying a hidden attribute or resource attribute are left out
 /// (<see cref="AccessScope.HiddenSeries"/>), a query reading one is refused, and hidden names are never listed. The
 /// stores apply the scope to the points read, before anything else of the query (<see cref="MetricListQuery.Scope"/>,
 /// <see cref="MetricAttributeQuery.Scope"/>, the query's <c>where</c>).

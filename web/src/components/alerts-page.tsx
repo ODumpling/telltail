@@ -1068,7 +1068,7 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
               <span className="mt-1 block text-destructive">
                 {auth?.user?.access?.problem
                   ? auth.user.access.problem
-                  : 'Metric rules aren’t available to you: an access policy filters on more than where data was sent from (service, environment, resource attributes).'}
+                  : 'Metric rules aren’t available to you: an access policy filters on more than where data was sent from (service, environment, resource attributes) and has no metric filter.'}
               </span>
             )}
           </>,
