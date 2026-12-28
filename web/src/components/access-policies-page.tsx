@@ -185,7 +185,8 @@ function PolicyRow({
         {policy.metricsRefused && (
           <p className="mt-1 max-w-sm text-sm whitespace-normal text-muted-foreground">
             Metrics aren’t available to its users and keys: the filter reads more than service, environment and resource
-            attributes. Add a metric filter to allow them.
+            attributes. Add a metric filter to allow them; it can’t keep a time condition of the filter, so it lets through
+            each series’ whole history.
           </p>
         )}
       </TableCell>
@@ -531,7 +532,8 @@ function PolicyForm({ policy, users, keys, onDone }: { policy: AccessPolicy | nu
           <code className="font-mono">@Resource.key</code> (not the time). Empty: the filter applies to metrics when it reads only{' '}
           <code className="font-mono">@Service</code>, <code className="font-mono">@Environment</code> and{' '}
           <code className="font-mono">@Resource.key</code>; otherwise metrics aren’t available to those it applies to. A metric filter replaces
-          the filter for metrics, so it can let through series the filter alone would keep out.
+          the filter for metrics, so it can let through series the filter alone would keep out, and a time condition of the
+          filter doesn’t limit metrics then: each series’ whole history is let through.
         </>,
       )}
       {field(

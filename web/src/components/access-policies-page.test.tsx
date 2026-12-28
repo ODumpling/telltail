@@ -161,7 +161,7 @@ describe('Settings > Access policies', () => {
 
     renderApp('/settings/access-policies')
     const rows = await screen.findAllByRole('row')
-    expect(rows[1]).toHaveTextContent('Metrics aren’t available to its users and keys: the filter reads more than service, environment and resource attributes. Add a metric filter to allow them.')
+    expect(rows[1]).toHaveTextContent('Metrics aren’t available to its users and keys: the filter reads more than service, environment and resource attributes. Add a metric filter to allow them; it can’t keep a time condition of the filter, so it lets through each series’ whole history.')
     expect(within(rows[2]).getByText("host = 'a'")).toBeInTheDocument()
     expect(rows[2]).not.toHaveTextContent('Metrics aren’t available')
 
