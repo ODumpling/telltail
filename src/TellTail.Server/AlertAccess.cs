@@ -121,13 +121,19 @@ public sealed class AlertAccess(
     }
 
     /// <summary>
-    /// Reads how the store changes case for the rules this request shows (in 5 s), when the caller is restricted: for a
-    /// change that shows them in a metadata transaction, which doesn't wait for it (<see cref="KeyAsync"/>), so a store
-    /// that hasn't said yet doesn't make the group or rule changed look gone.
+    /// Reads how the store changes case for rule <paramref name="ruleId"/> (in 5 s), when a restricted caller is shown it
+    /// through a scope whose filters change case: for a change that shows it in a metadata transaction, which doesn't
+    /// wait for it (<see cref="KeyAsync"/>), so a store that hasn't said yet doesn't make the rule's group look gone.
     /// </summary>
-    public async Task ReadyAsync(CancellationToken cancellationToken)
+    public async Task ReadyAsync(int ruleId, CancellationToken cancellationToken)
     {
-        if ((await CallerAsync(cancellationToken)).IsRestricted)
+        if (!(await CallerAsync(cancellationToken)).IsRestricted)
+        {
+            return;
+        }
+
+        var runAs = await db.AlertRules.AsNoTracking().Where(r => r.Id == ruleId).Select(r => r.RunAsUserId).FirstOrDefaultAsync(cancellationToken);
+        if (runAs is not null && (await RunnersAsync([runAs], cancellationToken)).TryGetValue(runAs, out var scope) && scope.IsRestricted && scope.ChangesCase)
         {
             await CaseMappingAsync(cancellationToken);
         }
