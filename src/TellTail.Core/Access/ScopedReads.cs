@@ -258,6 +258,8 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
         }
 
         Check(caller, query);
+        // Read as the caller's other reads are (#430: no archived segments, unless the archive lets restricted reads have them).
+        using var restricted = RestrictedReads.Enter();
         var there = await inner.ListMetricsAsync(
             new MetricListQuery { Name = query.Metric, From = from, To = to, Scope = caller.RestrictMetricsAtTheirTime() }, cancellationToken);
         if (there.MaxBy(m => m.LastSeen) is { Temporality: MetricTemporalities.Cumulative })

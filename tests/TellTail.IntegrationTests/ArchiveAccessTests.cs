@@ -236,6 +236,45 @@ public sealed class ArchiveAccessStoreTests : IDisposable
     /// Per signal, an archived segment 30 days old holding the hidden service's rows and one of the caller's (service
     /// <c>api</c>), and a recent local segment with one row of each service.
     /// </summary>
+    /// <summary>
+    /// What tells a caller whose metric filter reads the time that cumulative points are why their query found none (#433)
+    /// reads as their other reads do: by default no archived segment, so it neither refuses for archived points nor tells
+    /// them apart from none; with RestrictedReads, those too, uncharged.
+    /// </summary>
+    [Fact]
+    public async Task A_time_conditions_cumulative_check_reads_archived_segments_as_the_callers_reads_do()
+    {
+        using (var writer = Open())
+        {
+            await writer.AppendAsync([Jobs(Old, 1), Jobs(Old.AddMinutes(1), 2)], Ct);
+            await writer.SealMetricsAsync(Ct);
+            Assert.Equal(1, (await writer.ArchiveAsync(Now.AddDays(-7), RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
+        }
+
+        var before = AccessScope.Of([new AccessRule(1, "Before", null, [], "@Timestamp < '2026-12-04T00:00:00Z'")]);
+        using (var store = Open(maxQueryBytes: 1))
+        {
+            Assert.Equal("", await MetricAsync(Scoped(store, before).Metrics, "metric increase(jobs)"));
+            Assert.Equal(0, _archive.Downloads);
+        }
+
+        using (var store = Open(maxQueryBytes: 1, restrictedReads: true))
+        {
+            var refused = await Assert.ThrowsAsync<AccessDeniedException>(() => MetricAsync(Scoped(store, before).Metrics, "metric increase(jobs)"));
+            Assert.Equal(AccessScope.CumulativeRefused, refused.Message);
+        }
+
+        static MetricPoint Jobs(DateTimeOffset at, double value) => Point(at, "api") with
+        {
+            Name = "jobs",
+            Type = MetricType.Sum,
+            Temporality = MetricTemporalities.Cumulative,
+            Monotonic = true,
+            StartTime = Old.AddHours(-1),
+            Value = value,
+        };
+    }
+
     private async Task ArchiveAsync()
     {
         using var store = Open();
