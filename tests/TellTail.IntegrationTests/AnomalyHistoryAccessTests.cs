@@ -168,6 +168,13 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
         Assert.Empty((await ReadAsync(new ScopedMetricQuery(counted, new FixedAccessScope(scope)), "metric increase(nothing)", TimeSpan.FromSeconds(30))).Series);
         Assert.Equal(1, counted.Checks);
         counted.Checks = 0;
+        // Nor with no range to read (its start and end in one bucket, council r10).
+        var none = await AnomalyHistory.ReadAsync(
+            null!, new ScopedMetricQuery(counted, new FixedAccessScope(scope)), new AnomalyQuery(null, TqlParser.ParseMetric("metric increase(nothing)")),
+            TimeSpan.FromHours(1), Now.AddMinutes(10), Now.AddMinutes(20), Now, queryRows: 8, maxRows: 10_000, seriesCap: 10, totalRows: 100_000,
+            TimeSpan.FromSeconds(30), groupsHint: 1, Ct);
+        Assert.Empty(none.Series);
+        Assert.Equal(0, counted.Checks);
         var untimed = AccessScope.Of([new AccessRule(1, "Jobs", null, [], "@Name = 'jobs'")]);
         Assert.Empty((await ReadAsync(new ScopedMetricQuery(counted, new FixedAccessScope(untimed)), "metric increase(jobs) where @Service = 'checkout'", TimeSpan.FromSeconds(30))).Series);
         Assert.Empty((await ReadAsync(counted, "metric increase(jobs) where @Service = 'checkout'", TimeSpan.FromSeconds(30))).Series);
