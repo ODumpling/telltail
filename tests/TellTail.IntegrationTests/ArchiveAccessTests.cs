@@ -193,7 +193,8 @@ public sealed class ArchiveAccessStoreTests : IDisposable
             Archive = new ArchiveOptions { Enabled = enabled, Bucket = "bucket", After = TimeSpan.FromDays(3), RestrictedReads = restrictedReads },
         };
         Assert.Equal(days is { } d ? TimeSpan.FromDays(d) : null, options.RestrictedHistory());
-        Assert.Null(new StorageOptions { Archive = new ArchiveOptions { Enabled = false, After = TimeSpan.FromDays(3) } }.RestrictedHistory());
+        // No bucket: nothing is archived (startup refuses archiving on without one).
+        Assert.Null(new StorageOptions { Archive = new ArchiveOptions { Enabled = true, After = TimeSpan.FromDays(3) } }.RestrictedHistory());
     }
 
     [Fact]
