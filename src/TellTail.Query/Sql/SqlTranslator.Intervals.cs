@@ -30,7 +30,8 @@ public static partial class SqlTranslator
         // The condition over [start_time, timestamp]: never true unless it holds at every instant of it (IntervalConditions).
         private SqlFragment Over(Predicate atom, bool negated)
         {
-            switch (IntervalConditions.Classify(atom))
+            var read = IntervalConditions.Classify(atom);
+            switch (read)
             {
                 case TimeRead.None:
                     return Negated(atom, negated);
@@ -38,7 +39,7 @@ public static partial class SqlTranslator
                     {
                         // A function of the hour and the day (and of what is fixed): within an hour (a day), only the hours
                         // (days) of the two ends.
-                        var length = IntervalConditions.Classify(atom) == TimeRead.Hourly ? IntervalConditions.Hour : IntervalConditions.Day;
+                        var length = read == TimeRead.Hourly ? IntervalConditions.Hour : IntervalConditions.Day;
                         return $"({Negated(atom, negated)} AND {AtStart(() => Negated(atom, negated))} AND {dialect.IntervalAtMost("start_time", "timestamp", length)})";
                     }
 

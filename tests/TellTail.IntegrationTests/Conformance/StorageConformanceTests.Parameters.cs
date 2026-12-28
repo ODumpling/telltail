@@ -577,19 +577,40 @@ public abstract partial class StorageConformanceTests<TBackend>
                 Value = i,
                 Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(500) },
                 IngestedAt = t0,
-            })).ToArray();
+            }))
+            // Either side of the filter's cutoff, a microsecond before t0 (council r5: packed, it keeps its fraction).
+            .Concat(
+            [
+                Edge("cpu", MetricType.Gauge, null, t0.AddTicks(-20), 1), Edge("cpu", MetricType.Gauge, null, t0.AddTicks(-10), 1),
+                Edge("load", MetricType.Sum, t0.AddTicks(-20), t0.AddSeconds(30), 100), Edge("load", MetricType.Sum, t0.AddTicks(-10), t0.AddSeconds(30), 1),
+            ]).ToArray();
         var data = await Backend.DatasetAsync("metric-scope-fields", points);
-        var filter = $"@Timestamp >= '2026-01-01T00:00:00Z' and ({FourLists()})";
+        var filter = $"@Timestamp >= '2026-12-03T09:59:59.999999Z' and ({FourLists()})";
         Assert.True(filter.Length <= TqlParser.MaxLength, $"{filter.Length} characters");
         var metrics = new ScopedMetricQuery(
             data.Metrics, new FixedAccessScope(AccessScope.Of([new AccessRule(1, "P", null, [], filter)])));
 
-        Assert.Equal("7", await RunMetricAsync(metrics, "metric count(cpu)", t0.AddMinutes(-1), t0.AddMinutes(1)));
-        Assert.Equal(["cpu 7"], (await metrics.ListMetricsAsync(new MetricListQuery { From = t0.AddMinutes(-1), To = t0.AddMinutes(1) }, Ct)).Select(m => $"{m.Name} {m.Points}"));
+        Assert.Equal("1", await RunMetricAsync(metrics, "metric increase(load)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+        Assert.Equal("8", await RunMetricAsync(metrics, "metric count(cpu)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+        Assert.Equal(["cpu 8", "load 1"], (await metrics.ListMetricsAsync(new MetricListQuery { From = t0.AddMinutes(-1), To = t0.AddMinutes(1) }, Ct)).Select(m => $"{m.Name} {m.Points}"));
         Assert.Equal("", await RunMetricAsync(metrics, "metric count(nothing)", t0.AddMinutes(-1), t0.AddMinutes(1)));
         // A cumulative metric of a value in the lists: refused for it, the check's scope packed too (council r5).
         await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunMetricAsync(metrics, "metric increase(jobs)", t0.AddMinutes(-1), t0.AddMinutes(1)));
     }
+
+    // A point of n = 0 (#433's test of a policy's metric filter of a thousand values): a gauge at its time, or a delta.
+    private static MetricPoint Edge(string name, MetricType type, DateTimeOffset? start, DateTimeOffset at, double value) => new()
+    {
+        Name = name,
+        Type = type,
+        Temporality = type == MetricType.Gauge ? MetricTemporalities.Unspecified : MetricTemporalities.Delta,
+        Monotonic = type != MetricType.Gauge,
+        Timestamp = at,
+        StartTime = start ?? DateTimeOffset.UnixEpoch,
+        Value = value,
+        Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(0) },
+        IngestedAt = at,
+    };
 
     /// <summary>
     /// Where the server refuses a request for its fields (#327): measured with the driver as the store uses it, reported
