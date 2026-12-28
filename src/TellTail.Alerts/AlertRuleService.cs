@@ -367,7 +367,7 @@ public sealed class AlertRuleService(
 
     /// <summary>What a restricted user can't save a rule for: refused for a metric query when their scope refuses metrics.</summary>
     public const string MetricsDenied =
-        "Metric rules aren't available to you: an access policy filters on more than where data was sent from (service, environment, resource attributes).";
+        "Metric rules aren't available to you: an access policy filters on more than where data was sent from (service, environment, resource attributes) and has no metric filter.";
 
     /// <summary>
     /// Adds what a rule run as <paramref name="scope"/> can't read to <paramref name="errors"/>: an error-group rule with

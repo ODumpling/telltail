@@ -39,9 +39,10 @@ public enum DataAccess
     Unrestricted,
 
     /// <summary>
-    /// Reads data a row filter narrows only by whole series (metrics): narrowed by a filter that reads only service,
-    /// environment and resource attributes (<see cref="AccessScope.SeriesFilter"/>), without the series carrying a hidden
-    /// name, refused (403) to a caller whose filter reads anything else.
+    /// Reads data a row filter narrows only by whole series (metrics): narrowed by the policies' metric filters, or by a
+    /// filter that reads only service, environment and resource attributes (<see cref="AccessScope.SeriesFilter"/>),
+    /// without the series carrying a hidden name; refused (403) to a caller whose filter reads anything else and whose
+    /// policy has no metric filter.
     /// </summary>
     Series,
 

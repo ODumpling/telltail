@@ -1,5 +1,6 @@
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
+using TellTail.Core.Access;
 using TellTail.Data;
 using TellTail.Data.Access;
 using TellTail.Data.Audit;
@@ -113,10 +114,10 @@ public static class AccessPolicyEndpoints
     private static AuditTarget Target(AccessPolicy policy) =>
         new(AuditTargets.AccessPolicy, policy.Id.ToString(CultureInfo.InvariantCulture), policy.Name);
 
-    // What it does, for the audit log: whether it filters (not the filter: its values may be ones the log shouldn't hold,
+    // What it does, for the audit log: whether it filters, and has a metric filter (not the filters: its values may be ones the log shouldn't hold,
     // as with other filters), what it hides and whom it applies to (groups, users and keys by count).
     private static string Describe(AccessPolicy policy) =>
-        $"{(policy.Filter is null ? "No filter" : "Filtered")}; hidden: {(policy.HiddenAttributes.Count == 0 ? "(none)" : string.Join(", ", policy.HiddenAttributes))}; "
+        $"{(policy.Filter is null ? "No filter" : "Filtered")}; metric filter: {(policy.MetricFilter is null ? "none" : "set")}; hidden: {(policy.HiddenAttributes.Count == 0 ? "(none)" : string.Join(", ", policy.HiddenAttributes))}; "
         + $"roles: {(policy.Roles.Count == 0 ? "(none)" : string.Join(", ", policy.Roles))}; "
         + string.Create(CultureInfo.InvariantCulture, $"groups: {policy.Groups.Count}; users: {policy.UserIds.Count}; API keys: {policy.ApiKeyIds.Count}");
 
@@ -136,6 +137,11 @@ public static class AccessPolicyEndpoints
         if (before.Filter != after.Filter)
         {
             parts.Add("Changed filter");
+        }
+
+        if (before.MetricFilter != after.MetricFilter)
+        {
+            parts.Add("Changed metric filter");
         }
 
         List(parts, "Hid", after.HiddenAttributes.Except(before.HiddenAttributes, StringComparer.Ordinal));
@@ -190,25 +196,36 @@ public static class AccessPolicyEndpoints
         }
     }
 
-    private static AccessPolicyDto ToDto(AccessPolicy policy) => new(
-        policy.Id,
-        policy.Name,
-        policy.Description,
-        policy.Filter,
-        policy.HiddenAttributes,
-        policy.Roles,
-        policy.UserIds,
-        policy.ApiKeyIds,
-        policy.ListedGroups(),
-        policy.GroupSids(),
-        policy.CreatedAt,
-        policy.UpdatedAt,
-        policy.Version,
-        AccessPolicyService.Problem(policy));
+    private static AccessPolicyDto ToDto(AccessPolicy policy)
+    {
+        var problem = AccessPolicyService.Problem(policy);
+        return new(
+            policy.Id,
+            policy.Name,
+            policy.Description,
+            policy.Filter,
+            policy.HiddenAttributes,
+            policy.Roles,
+            policy.UserIds,
+            policy.ApiKeyIds,
+            policy.ListedGroups(),
+            policy.GroupSids(),
+            policy.CreatedAt,
+            policy.UpdatedAt,
+            policy.Version,
+            problem,
+            policy.MetricFilter,
+            problem is null && AccessScope.Of([policy.ToRule()]).RefusesSeries);
+    }
 
     /// <param name="Groups">As listed: a Windows group listed by <c>DOMAIN\Group</c> name as that name.</param>
     /// <param name="GroupSids">The SID each <c>DOMAIN\Group</c> name of <paramref name="Groups"/> was looked up as (and is matched by), by name.</param>
     /// <param name="Problem">Why it can't be applied (its callers then read nothing); null when it can.</param>
+    /// <param name="MetricFilter">What it lets through of metric data points (#428); null for none.</param>
+    /// <param name="MetricsRefused">
+    /// Whether it keeps metrics from its callers: its filter reads more than <c>@Service</c>, <c>@Environment</c> and
+    /// <c>@Resource.&lt;key&gt;</c> and it has no metric filter. False when it can't be applied (<paramref name="Problem"/>).
+    /// </param>
     public sealed record AccessPolicyDto(
         int Id,
         string Name,
@@ -223,5 +240,7 @@ public static class AccessPolicyEndpoints
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt,
         int Version,
-        string? Problem);
+        string? Problem,
+        string? MetricFilter,
+        bool MetricsRefused);
 }
