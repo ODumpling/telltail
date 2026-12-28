@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
+using TellTail.Alerts.Anomaly;
 using TellTail.Core.Access;
 using TellTail.Core.Metrics;
 using TellTail.Data.Users;
@@ -149,6 +150,72 @@ public sealed partial class AccessControlTests
         var chart = await editor.GetAsync($"/api/alerts/{id}/anomaly", Ct);
         Assert.Equal(HttpStatusCode.Forbidden, chart.StatusCode);
         Assert.Equal(AccessControl.DeniedCode, (await chart.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("code").GetString());
+    }
+
+    // Council r5: a metric anomaly rule learns its baseline, and charts its groups and values, from the allowed series only.
+    [Fact]
+    public async Task A_metric_anomaly_baseline_and_chart_hold_only_the_allowed_series()
+    {
+        // A week and a day of one point an hour: api 1, api with an Email 50, web 3.
+        var end = AnomalyHistory.Floor(DateTimeOffset.UtcNow, TimeSpan.FromHours(1)).AddHours(-1);
+        MetricPoint Cpu(DateTimeOffset at, string service, double value, params (string Key, string Value)[] attributes) => new()
+        {
+            Name = "cpu",
+            Type = MetricType.Gauge,
+            Timestamp = at,
+            Value = value,
+            Service = service,
+            Resource = new Dictionary<string, string> { ["service.name"] = service },
+            Attributes = attributes.ToDictionary(a => a.Key, a => JsonSerializer.SerializeToElement(a.Value)),
+            IngestedAt = at,
+        };
+        await _server.Services.GetRequiredService<IMetricStore>().AppendAsync(
+            [.. Enumerable.Range(1, 8 * 24).Select(h => end.AddHours(-h).AddMinutes(1)).SelectMany(at => new[]
+            {
+                Cpu(at, "api", 1, ("host", "a")),
+                Cpu(at, "api", 50, ("host", "a"), ("Email", "a@example.com")),
+                Cpu(at, "web", 3, ("host", "b")),
+            })],
+            Ct);
+        await PolicyAsync(new { name = "API", filter = "@Service = 'api'", hiddenAttributes = new[] { "Email" }, roles = new[] { Role.Editor } });
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        object Rule(string title) => new
+        {
+            title,
+            query = "metric sum(cpu) group by @Service",
+            window = "1h",
+            interval = "1m",
+            suppressFor = "0s",
+            channelIds = Array.Empty<int>(),
+            anomaly = new { sensitivity = 3, direction = "both", minHistory = "1d" },
+        };
+        var eds = await CreateAlertAsync(editor, Rule("Ed's"));
+        var admins = await CreateAlertAsync(_admin, Rule("Admin's"));
+        foreach (var id in new[] { eds, admins })
+        {
+            using var scope = _server.Services.CreateScope();
+            Assert.True(await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().RefreshAsync(id, end, Ct));
+        }
+
+        async Task<(List<string?> Groups, List<double> Values, List<double> Expected)> ChartAsync(HttpClient client, int id)
+        {
+            var chart = await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/anomaly?days=3", Ct);
+            List<double> Distinct(string series) =>
+            [
+                .. chart.GetProperty("points").GetProperty(series).EnumerateArray()
+                    .Where(v => v.ValueKind == JsonValueKind.Number && v.GetDouble() > 0).Select(v => Math.Round(v.GetDouble(), 6)).Distinct(),
+            ];
+            return ([.. chart.GetProperty("groups").EnumerateArray().Select(g => g.GetProperty("name").GetString())], Distinct("values"), Distinct("expected"));
+        }
+
+        var ed = await ChartAsync(editor, eds);
+        Assert.Equal(["@Service = api"], ed.Groups);
+        Assert.Equal([1], ed.Values);
+        Assert.Equal([1], ed.Expected);
+        // Read as the Admin, the same series: what the Admin's own rule reads isn't.
+        var admin = await ChartAsync(_admin, admins);
+        Assert.Equal(["@Service = api", "@Service = web"], admin.Groups);
+        Assert.Equal([51], admin.Values);
     }
 
     // Council r4: an event rule's chart too, once its user's policy hides an attribute its query reads: a 400 naming it.
