@@ -805,6 +805,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData(Before, "metric max(sent)", "2")]
     [InlineData(Before, "metric last(sent)", "2")]
     [InlineData(Before, "metric rate(sent) group by time(1m)", "11:58:00 0.016667; 11:59:00 0.033333")]
+    // A cutoff inside a bucket: a rate is of the bucket's whole minute, not the part of it the condition allows (council r9).
+    [InlineData("tenant = 'a' and @Timestamp < '2026-12-03T11:59:30Z'", "metric rate(sent) group by time(1m)", "11:58:00 0.016667; 11:59:00 0.033333")]
     [InlineData(Before, "metric increase(sent) group by tenant", "a 3")]
     // A delta histogram: the 2 observations (1 to 5) before noon, not the straddling 100 (0.5 to 900) or the later 50.
     [InlineData(Before, "metric count(wait)", "2")]
@@ -860,6 +862,10 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("tenant = 'a' and @Timestamp = '2026-12-03T11:59:00Z'", "metric sum(temp)", "2")]
     // A calendar read inside an if is read at both ends too: only deltas of tenant a from 12:00 on, within an hour.
     [InlineData("(if hour_of_day(@Timestamp) >= 12 then tenant else 'x') = 'a'", "metric increase(sent)", "2010009")]
+    // An or between conditions is tested branch by branch: 11:59:30 to 12:00:30 is in neither hour whole, so left out;
+    // inside one comparison the or is of the comparison's value, which holds at both ends of that delta (council r9).
+    [InlineData("tenant = 'a' and (hour_of_day(@Timestamp) = 11 or hour_of_day(@Timestamp) = 12)", "metric increase(sent)", "10008")]
+    [InlineData("tenant = 'a' and (if hour_of_day(@Timestamp) = 11 or hour_of_day(@Timestamp) = 12 then 1 else 0) = 1", "metric increase(sent)", "11008")]
     // Inside an array match too: the delta across noon starts at hour 11, which isn't in hours (council r7).
     [InlineData("hours[?] = hour_of_day(@Timestamp)", "metric increase(hours)", "10")]
     public async Task A_time_condition_counts_only_points_it_covers_whole(string metricFilter, string query, string allowed)
