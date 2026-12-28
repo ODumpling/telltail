@@ -389,12 +389,28 @@ public abstract partial class StorageConformanceTests<TBackend>
 
             // The scope's own test, the per-key tests it stands for, and the in-memory twin: the same points.
             Assert.True(expected == await IdsAsync(ScopedMetrics(data, scope), null), label);
+            if (hidden.Length == 0)
+            {
+                // Nothing hidden: no test at all.
+                Assert.Null(scope.HiddenSeries);
+                continue;
+            }
+
             var absent = new AttributesAbsent(hidden, default);
             Assert.True(expected == await IdsAsync(data.Metrics, absent.Expanded()), label);
             Assert.True(expected == await IdsAsync(data.Metrics, absent), label);
+            var (tests, set) = (EventPredicate.Compile(absent.Expanded()), EventPredicate.Compile(absent));
+            var allowed = points.Where(p => !hidden.Any(p.Attributes.ContainsKey)).ToList();
+            Assert.Equal(points.Select(p => allowed.Contains(p)), points.Select(p => set(AsEvent(p))));
+            Assert.Equal(points.Select(p => allowed.Contains(p)), points.Select(p => tests(AsEvent(p))));
+
+            // Lists translate a scope on their own: the allowed points, counted, and their names, as they are (the store's
+            // own list, before a caller's names are taken out).
+            var range = new MetricListQuery { From = MA0.AddHours(-1), To = MA0.AddHours(1), Scope = absent };
+            Assert.Equal((long)allowed.Count, (await data.Metrics.ListMetricsAsync(range, Ct)).Single(m => m.Name == "keys").Points);
             Assert.Equal(
-                points.Select(p => absent.Expanded() is not { } tests || EventPredicate.Compile(tests)(AsEvent(p))),
-                points.Select(p => EventPredicate.Compile(absent)(AsEvent(p))));
+                allowed.SelectMany(p => p.Attributes.Keys).Distinct().Order(StringComparer.Ordinal),
+                (await data.Metrics.ListMetricAttributesAsync(new MetricAttributeQuery("keys", MA0.AddHours(-1), MA0.AddHours(1), absent), Ct)).Attributes.Order(StringComparer.Ordinal));
         }
 
         // A scope hiding nothing reads every point; one hiding a key no point has, all of them too.

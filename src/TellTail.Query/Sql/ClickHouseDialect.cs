@@ -242,7 +242,10 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string JsonIsNull(string column, string path) =>
         ReadOnce(column, path, r => $"JSONType({r}) = 'Null' AND NOT match({r}, '^-?[0-9]+$')");
 
-    // JSONExtractKeys gives the object's member names unescaped ([] for text that isn't a JSON object).
+    // JSONExtractKeys gives the object's member names unescaped. It gives [] for text that isn't a JSON object, and (before
+    // 26.x) for one its parser can't read (a number beyond 64 bits or the double range, nesting past 1024), which keeps the
+    // row, as JSONExtractRaw's empty text kept it for has() and typeof() before #431: the store writes only text it reads
+    // (ClickHouseEventStore.AttributesJson rewrites such numbers; ingest caps nesting).
     public string JsonHasNoKey(string column, IReadOnlyList<string> keys) => keys.Count == 0
         ? "true"
         : $"NOT hasAny(JSONExtractKeys({column}), [{string.Join(", ", keys)}])";

@@ -165,7 +165,19 @@ public sealed partial class EventPredicate
                 {
                     // A key that is there, whatever its value (a JSON null too), makes it false.
                     var keys = absent.Keys.ToArray();
-                    return e => !Array.Exists(keys, e.Event.Attributes.ContainsKey);
+                    return e =>
+                    {
+                        var attributes = e.Event.Attributes;
+                        foreach (var key in keys)
+                        {
+                            if (attributes.ContainsKey(key))
+                            {
+                                return false;
+                            }
+                        }
+
+                        return true;
+                    };
                 }
 
             case TextMatch m:

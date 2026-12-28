@@ -166,7 +166,8 @@ public sealed class DuckDbTranslatorTests
 
         Assert.Equal("NOT coalesce(list_has_any(json_keys(attributes), [$tql0, $tql1, $tql2]), false)", result.Sql);
         Assert.Equal(["email", "user.email", "it's"], result.Parameters.Select(p => p.Value));
-        Assert.Equal("true", SqlTranslator.Translate(new AttributesAbsent([], default), DuckDbDialect.Instance).Sql);
+        Assert.Equal("true", DuckDbDialect.Instance.JsonHasNoKey("attributes", []));
+        Assert.Throws<ArgumentException>(() => new AttributesAbsent([], default));
     }
 
     [Fact]

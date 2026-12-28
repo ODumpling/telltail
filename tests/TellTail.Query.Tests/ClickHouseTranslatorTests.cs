@@ -160,7 +160,8 @@ public sealed class ClickHouseTranslatorTests
 
         Assert.Equal("NOT hasAny(JSONExtractKeys(attributes), [{tql0:String}, {tql1:String}, {tql2:String}])", result.Sql);
         Assert.Equal(["email", "user.email", "it's"], result.Parameters.Select(p => p.Value));
-        Assert.Equal("true", SqlTranslator.Translate(new AttributesAbsent([], default), ClickHouseDialect.Instance).Sql);
+        Assert.Equal("true", ClickHouseDialect.Instance.JsonHasNoKey("attributes", []));
+        Assert.Throws<ArgumentException>(() => new AttributesAbsent([], default));
     }
 
     [Fact]

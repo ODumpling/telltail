@@ -182,7 +182,7 @@ public sealed record HasPredicate(Property Property, TextSpan Span) : Predicate(
 
 /// <summary>
 /// None of the top-level attribute keys <see cref="Keys"/> is on the row, whatever its value: false for a row with one of
-/// them (a JSON null or a value of any type), true for a row with none (and for no keys). Exactly <see cref="Expanded"/>,
+/// them (a JSON null or a value of any type), true for a row with none. Exactly <see cref="Expanded"/>,
 /// <c>not has(key) and typeof(key) = null</c> for each key, but tested once per row on the set of its keys
 /// (<see cref="Sql.ISqlDialect.JsonHasNoKey"/>) rather than with two reads per key (#431). Never parsed: an access
 /// scope's hidden attributes build it, for the series they leave out (<c>AccessScope.HiddenSeries</c>). Keys compare
@@ -190,12 +190,19 @@ public sealed record HasPredicate(Property Property, TextSpan Span) : Predicate(
 /// </summary>
 public sealed record AttributesAbsent : Predicate
 {
+    /// <exception cref="ArgumentException">No keys (no test: leave the predicate out instead).</exception>
     public AttributesAbsent(IReadOnlyList<string> keys, TextSpan span)
         : base(span)
     {
         ArgumentNullException.ThrowIfNull(keys);
-        Keys = keys;
-        Properties = [.. keys.Select(k => new AttributeProperty([k], span))];
+        // A copy, so what runs (Keys) and what is checked and printed (Properties) can't come apart.
+        Keys = Array.AsReadOnly(keys.ToArray());
+        if (Keys.Count == 0)
+        {
+            throw new ArgumentException("Absent keys need at least one key.", nameof(keys));
+        }
+
+        Properties = [.. Keys.Select(k => new AttributeProperty([k], span))];
     }
 
     /// <summary>The keys, each a whole top-level name (dots and all), never a path.</summary>
@@ -204,8 +211,8 @@ public sealed record AttributesAbsent : Predicate
     /// <summary>Each key as the attribute it reads: what the predicate reads (<see cref="TqlTree.Properties"/>).</summary>
     public IReadOnlyList<AttributeProperty> Properties { get; }
 
-    /// <summary>The same condition written with <c>has()</c> and <c>typeof()</c> (null for no keys: always true).</summary>
-    public Predicate? Expanded()
+    /// <summary>The same condition written with <c>has()</c> and <c>typeof()</c>.</summary>
+    public Predicate Expanded()
     {
         Predicate? expanded = null;
         foreach (var property in Properties)
@@ -217,11 +224,28 @@ public sealed record AttributesAbsent : Predicate
             expanded = expanded is null ? absent : new AndPredicate(expanded, absent, Span);
         }
 
-        return expanded;
+        return expanded!;
     }
 
-    // As what it stands for, so text printed from it reads (and parses) as the same filter.
-    public override string ToString() => Expanded()?.ToString() ?? "true";
+    // Equal for the same keys in the same order (the lists compared by content, not by reference).
+    public bool Equals(AttributesAbsent? other) =>
+        other is not null && base.Equals(other) && Keys.SequenceEqual(other.Keys, StringComparer.Ordinal);
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(base.GetHashCode());
+        foreach (var key in Keys)
+        {
+            hash.Add(key, StringComparer.Ordinal);
+        }
+
+        return hash.ToHashCode();
+    }
+
+    // As what it stands for, so text printed from it reads as the same filter (and parses as it, within the parser's length
+    // limit: a policy's many keys can print longer).
+    public override string ToString() => Expanded().ToString()!;
 }
 
 /// <summary>
