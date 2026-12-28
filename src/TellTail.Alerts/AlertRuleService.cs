@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using TellTail.Alerts.Anomaly;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
+using TellTail.Core.Storage;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Computed;
@@ -61,7 +62,7 @@ public sealed record AlertRunAs(string UserId, AccessScope Scope);
 
 /// <summary>Validates, stores and lists alert rules and their history.</summary>
 public sealed class AlertRuleService(
-    MetadataDbContext db, TimeProvider time, IOptions<AlertOptions> options, IOptions<QueryLimitOptions> limits)
+    MetadataDbContext db, TimeProvider time, IOptions<AlertOptions> options, IOptions<QueryLimitOptions> limits, IOptions<StorageOptions> storage)
 {
     /// <summary>Most channels per rule.</summary>
     public const int MaxChannels = 20;
@@ -75,6 +76,17 @@ public sealed class AlertRuleService(
     /// <summary>An anomaly rule's window: 1m to 1h (its baseline has hourly slots, each learned from window-wide values).</summary>
     public static readonly TimeSpan MinAnomalyWindow = TimeSpan.FromMinutes(1);
     public static readonly TimeSpan MaxAnomalyWindow = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// How much history a rule run as a restricted user reads, when the embedded store's archive keeps the rest from them
+    /// (<c>Storage:Archive:RestrictedReads</c> off, #430): what stays local, <c>Storage:Archive:After</c>, less a day (the oldest local
+    /// events can be a little newer than that, until the next archive pass). Null otherwise.
+    /// </summary>
+    private TimeSpan? LocalHistory => storage.Value is { Archive: { RestrictedReads: false } archive } settings
+        && !string.IsNullOrWhiteSpace(archive.Bucket)
+        && settings.Provider.Equals(StorageOptions.EmbeddedProvider, StringComparison.OrdinalIgnoreCase)
+            ? archive.After - TimeSpan.FromDays(1)
+            : null;
 
     /// <summary>Least <see cref="AlertRule.AnomalyMinHistory"/>; at most <see cref="AnomalyBaselines.MaxMinHistory"/>.</summary>
     public static readonly TimeSpan MinAnomalyHistory = TimeSpan.FromDays(1);
@@ -536,6 +548,26 @@ public sealed class AlertRuleService(
             if (!double.IsFinite(minDeviation) || minDeviation < 0)
             {
                 errors["minDeviation"] = ["Enter 0 or more."];
+            }
+        }
+
+        // A restricted owner's rule reads no archived segment (#430): its baseline can't learn from more history than stays
+        // local, so it would stay learning for good. A default least history is cut to that; a longer one asked for is refused.
+        if (anomaly is not null && !errors.ContainsKey("minHistory") && runAs is { Scope.IsRestricted: true } && LocalHistory is { } local && minHistory > local)
+        {
+            if (anomaly.MinHistory is null && local >= MinAnomalyHistory)
+            {
+                minHistory = local;
+            }
+            else
+            {
+                var after = AlertDuration.Format(local + TimeSpan.FromDays(1));
+                errors["minHistory"] = [
+                    $"Your access policies keep data archived in object storage (older than {after}, Storage:Archive:After) from this rule, so "
+                    + (local >= MinAnomalyHistory
+                        ? $"its baseline learns from at most {AlertDuration.Format(local)} of history: set at most that"
+                        : "its baseline can't learn enough history")
+                    + ", or ask an Admin about Storage:Archive:RestrictedReads."];
             }
         }
 

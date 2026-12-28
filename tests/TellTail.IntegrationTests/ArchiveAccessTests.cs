@@ -32,6 +32,7 @@ public sealed class ArchiveAccessStoreTests : IDisposable
     private const string AllowedTrace = "4bf92f3577b34da6a3ce929d0e0e4736";
     private const string HiddenTrace = "0af7651916cd43dd8448eb211c80319c";
     private const string RecentTrace = "a3ce929d0e0e47364bf92f3577b34da6";
+    private const string Fingerprint = "0123456789abcdef";
 
     private static readonly AccessScope ApiOnly = AccessScope.Of([new AccessRule(1, "API only", "@Service = 'api'", [])]);
 
@@ -73,6 +74,14 @@ public sealed class ArchiveAccessStoreTests : IDisposable
 
         // Error groups (events and spans): the recent occurrence only.
         Assert.Equal([1L], (await reads.ErrorGroups.ListErrorGroupsAsync(Errors(From), Ct)).Groups.Select(g => g.Count));
+
+        // The other reads too (each would be refused at a limit of one byte were it charged, council r1).
+        Assert.Single((await reads.Traces.GetServiceMapAsync(new ServiceMapQuery { From = From, To = Now }, Ct)).Nodes);
+        Assert.Single(await new ScopedServicePerformanceQuery(store, new FixedAccessScope(ApiOnly)).GetServicesAsync(new ServicePerformanceQuery { From = From, To = Now }, Ct));
+        Assert.Equal(1, (await reads.Profiles.ReadSeriesAsync(Profile(From), TimeSpan.FromDays(1), Ct)).Sum(p => p.Value));
+        Assert.Empty((await reads.Metrics.ListMetricAttributesAsync(new MetricAttributeQuery("requests", From, Now), Ct)).Attributes);
+        Assert.Equal(1, (await reads.ErrorGroups.ErrorGroupTrendAsync(
+            new ErrorGroupTrendQuery { Fingerprints = [Fingerprint], From = From, To = Now, Bucket = TimeSpan.FromDays(1) }, Ct)).Sum(b => b.Count));
 
         Assert.Equal(0, _archive.Downloads);
 
@@ -274,7 +283,7 @@ public sealed class ArchiveAccessStoreTests : IDisposable
         Message = message,
         TemplateHash = 1,
         Service = service,
-        ErrorGroup = "0123456789abcdef",
+        ErrorGroup = Fingerprint,
     };
 
     private static Span Span(string traceId, string spanId, DateTimeOffset start, string service) => new()
@@ -370,7 +379,116 @@ public sealed class ArchiveAccessServerTests
 
         var counted = await viewer.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = old.AddDays(-1), to = old.AddDays(1) }, Ct);
         Assert.Equal(HttpStatusCode.OK, counted.StatusCode);
+        var count = (await counted.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").EnumerateArray().Single().EnumerateArray().Single();
+        Assert.Equal("0", count.ValueKind == JsonValueKind.String ? count.GetString() : count.GetRawText());
         // Without RestrictedReads nothing is downloaded; with it, the segment once (then from the cache).
         Assert.Equal(restrictedReads ? 1 : 0, archive.Downloads);
+    }
+
+    /// <summary>
+    /// What reads the store unscoped on a restricted caller's behalf reads as for them too (council r1): an Editor's status
+    /// change of a group without a row reads every occurrence over all time, which unmarked would be refused for the archived
+    /// data outside their scope. Neither it nor their pin (the whole event, by id) is refused or downloads anything.
+    /// </summary>
+    [Fact]
+    public async Task Reads_on_a_restricted_callers_behalf_are_never_refused_for_archived_data()
+    {
+        var archive = new FakeSegmentArchive();
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string>
+            {
+                ["Storage:Archive:Enabled"] = "true",
+                ["Storage:Archive:Bucket"] = "bucket",
+                ["Storage:Archive:After"] = "2.00:00:00",
+                ["Storage:Archive:MaxQueryBytes"] = "1",
+            },
+            s => s.AddSingleton<ISegmentArchive>(archive));
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PostAsJsonAsync("/api/access-policies", new { name = "API only", filter = "@Service = 'api'", roles = new[] { Role.Editor } }, Ct)).EnsureSuccessStatusCode();
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var old = DateTimeOffset.UtcNow.AddDays(-10);
+        LogEvent Event(Guid id, DateTimeOffset at, string service) => new()
+        {
+            Id = id, Timestamp = at, IngestedAt = at, Level = LogLevels.Error, MessageTemplate = "Boom", Message = "Boom", TemplateHash = 7, Service = service,
+            ErrorGroup = "0123456789abcdef",
+        };
+
+        // Archived, outside the scope: ids at both ends, so its id range covers any event's.
+        await store.AppendAsync([Event(Guid.Parse("00000000-0000-7000-8000-000000000000"), old, "secret"), Event(Guid.Parse("ffffffff-ffff-7fff-bfff-ffffffffffff"), old, "secret")], Ct);
+        await store.SealAsync(Ct);
+        await server.Services.GetRequiredService<TellTail.Server.SegmentArchiver>().RunAsync(Ct);
+        Assert.Single(archive.Objects);
+        var recent = Event(Guid.CreateVersion7(), DateTimeOffset.UtcNow.AddMinutes(-5), "api");
+        await store.AppendAsync([recent], Ct);
+
+        // As a check: unscoped, the group's whole history is refused at the limit.
+        await Assert.ThrowsAsync<ArchivedDataLimitException>(() => store.ListErrorGroupsAsync(
+            new TellTail.Core.Errors.ErrorGroupSearch { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow.AddDays(1), Fingerprints = ["0123456789abcdef"], Limit = 1 }, Ct));
+
+        var status = await editor.PutAsJsonAsync("/api/errors/0123456789abcdef/status", new { status = "resolved" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, status.StatusCode);
+        var pin = await editor.PostAsJsonAsync("/api/pins", new { eventId = recent.Id.ToString() }, Ct);
+        Assert.True(pin.IsSuccessStatusCode, $"{pin.StatusCode} {await pin.Content.ReadAsStringAsync(Ct)}");
+        Assert.Equal(0, archive.Downloads);
+    }
+
+    /// <summary>
+    /// An anomaly rule saved by a restricted user reads no archived data by default, so its baseline can learn from no more
+    /// than what stays local (council r1): a default least history is cut to <c>Storage:Archive:After</c> less a day, a
+    /// longer one asked for is refused. With RestrictedReads, or for a user no policy applies to, as before.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_restricted_users_anomaly_rule_learns_from_no_more_history_than_stays_local(bool restrictedReads)
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string>
+            {
+                ["Storage:Archive:Bucket"] = "bucket",
+                ["Storage:Archive:After"] = "8.00:00:00",
+                ["Storage:Archive:RestrictedReads"] = restrictedReads ? "true" : "false",
+                ["Alerts:Enabled"] = "false",
+            },
+            s => s.AddSingleton<ISegmentArchive>(new FakeSegmentArchive()));
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PostAsJsonAsync("/api/access-policies", new { name = "API only", filter = "@Service = 'api'", roles = new[] { Role.Editor } }, Ct)).EnsureSuccessStatusCode();
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        object Rule(string? minHistory) => new
+        {
+            title = "Requests",
+            query = "select count(*)",
+            window = "1h",
+            interval = "1m",
+            suppressFor = "0s",
+            anomaly = new { sensitivity = 3, direction = "both", minHistory },
+        };
+
+        async Task<TimeSpan> SavedAsync(HttpClient client, string? minHistory)
+        {
+            var response = await client.PostAsJsonAsync("/api/alerts", Rule(minHistory), Ct);
+            Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Ct));
+            var id = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            using var scope = server.Services.CreateScope();
+            return (await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().AlertRules.FindAsync([id], Ct))!.AnomalyMinHistory;
+        }
+
+        var fortnight = TimeSpan.FromDays(14);
+        Assert.Equal(fortnight, await SavedAsync(admin, null));
+        Assert.Equal(restrictedReads ? fortnight : TimeSpan.FromDays(7), await SavedAsync(editor, null));
+        Assert.Equal(TimeSpan.FromDays(7), await SavedAsync(editor, "7d"));
+        if (restrictedReads)
+        {
+            Assert.Equal(fortnight, await SavedAsync(editor, "14d"));
+        }
+        else
+        {
+            var refused = await editor.PostAsJsonAsync("/api/alerts", Rule("14d"), Ct);
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            var error = (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("minHistory")[0].GetString();
+            Assert.Contains("at most 7d of history", error, StringComparison.Ordinal);
+            Assert.Contains("Storage:Archive:RestrictedReads", error, StringComparison.Ordinal);
+        }
     }
 }
