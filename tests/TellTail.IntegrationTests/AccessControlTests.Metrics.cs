@@ -383,6 +383,9 @@ public sealed partial class AccessControlTests
         Assert.Equal("(@Name = 'cpu')", Assert.IsType<AndPredicate>(timed.SeriesFilter).Right.ToString());
         Assert.DoesNotContain("whole_interval", timed.RestrictMetricsAtTheirTime()!.ToString(), StringComparison.Ordinal);
         Assert.Contains("whole_interval", timed.RestrictMetrics(null)!.ToString(), StringComparison.Ordinal);
+        // What it lets through depends on the store's case mapping when its condition changes case, as any filter's (#432).
+        Assert.False(timed.ChangesCase);
+        Assert.True(Of((null, "lower(tenant) = 'a' and @Timestamp >= '2026-01-01T00:00:00Z'")).ChangesCase);
         // Several policies AND: a metric filter with a filter carried over, and with another metric filter.
         Assert.Equal("((@Service = 'api') and (tenant = 'a'))", Of(("@Service = 'api'", null), ("Tenant = 'b'", "tenant = 'a'")).SeriesFilter!.ToString());
         Assert.Equal("((tenant = 'a') and (@Name = 'cpu'))", Of((null, "tenant = 'a'"), (null, "@Name = 'cpu'")).SeriesFilter!.ToString());
