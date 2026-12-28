@@ -327,8 +327,8 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
             }
         }
 
-        // Left out (Undefined): the policy's own, none for a new one.
-        var metricFilter = policy.MetricFilter;
+        // Left out (Undefined): the policy's own (blank as none, as the scope reads it), none for a new one.
+        var metricFilter = string.IsNullOrWhiteSpace(policy.MetricFilter) ? null : policy.MetricFilter;
         switch (input.MetricFilter.ValueKind)
         {
             case System.Text.Json.JsonValueKind.Undefined:
@@ -337,7 +337,18 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
                 metricFilter = null;
                 break;
             case System.Text.Json.JsonValueKind.String:
-                var text = input.MetricFilter.GetString();
+                string? text;
+                try
+                {
+                    text = input.MetricFilter.GetString();
+                }
+                catch (InvalidOperationException)
+                {
+                    // Not text: a lone surrogate (\uD800) can't be decoded.
+                    errors["metricFilter"] = ["Enter a TQL filter, or null for none."];
+                    break;
+                }
+
                 metricFilter = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
                 break;
             default:

@@ -1,11 +1,14 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Alerts.Anomaly;
 using TellTail.Core.Access;
 using TellTail.Core.Metrics;
+using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
 using TellTail.Query;
@@ -436,6 +439,25 @@ public sealed partial class AccessControlTests
         await AssertInvalidAsync(new { name = "Query", metricFilter = "metric sum(cpu)" }, "metricFilter", "not a select, piped or metric query");
         await AssertInvalidAsync(new { name = "Broken", metricFilter = "tenant = " }, "metricFilter");
         await AssertInvalidAsync(new { name = "Number", metricFilter = 5 }, "metricFilter", "Enter a TQL filter, or null for none.");
+
+        // Text that can't be decoded (a lone surrogate) is a 400 on the field too (council r2, Sol).
+        var surrogate = await _admin.PostAsync(
+            "/api/access-policies", new StringContent("{\"name\":\"Surrogate\",\"metricFilter\":\"\\uD800\"}", Encoding.UTF8, "application/json"), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, surrogate.StatusCode);
+        Assert.True((await surrogate.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty("metricFilter", out _));
+
+        // A blank one in the store is none: an update that leaves the field out saves, and clears it (council r2, Sol).
+        var blank = await PolicyAsync(new { name = "Blank" });
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            (await db.AccessPolicies.SingleAsync(p => p.Id == blank, Ct)).MetricFilter = "  ";
+            await db.SaveChangesAsync(Ct);
+        }
+
+        var renamed = await _admin.PutAsJsonAsync($"/api/access-policies/{blank}", new { name = "Blank again" }, Ct);
+        Assert.True(renamed.IsSuccessStatusCode, await renamed.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(JsonValueKind.Null, (await renamed.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("metricFilter").ValueKind);
         await PolicyAsync(new { name = "Fine", metricFilter = "  `http.route` like '/api/%' and @Name = 'requests'  " });
         // It may read a name the policy hides: the series carrying it are left out anyway (council r1).
         await PolicyAsync(new { name = "Hidden", hiddenAttributes = new[] { "Email" }, metricFilter = "Email = 'x' or host = 'a'" });
