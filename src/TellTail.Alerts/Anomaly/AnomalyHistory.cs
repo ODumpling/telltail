@@ -1,4 +1,5 @@
 using System.Globalization;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
@@ -210,6 +211,10 @@ public static class AnomalyHistory
     /// <paramref name="maxRows"/>: most rows per series, for up to <paramref name="seriesCap"/> series, and
     /// <paramref name="totalRows"/> in all; twice <paramref name="seriesCap"/> series are kept at most.
     /// </summary>
+    /// <exception cref="CumulativeRefusedException">
+    /// Nothing read for a caller whose metric filter reads the time, because the metric's points there are cumulative ones it
+    /// leaves out (#433).
+    /// </exception>
     public static async Task<HistoryRead> ReadAsync(
         IEventQuery events,
         IMetricQuery metrics,
@@ -254,6 +259,28 @@ public static class AnomalyHistory
             if (result.Rows.Count < queryRows / 4 && bucketsPerQuery < int.MaxValue / 2)
             {
                 bucketsPerQuery *= 2;
+            }
+        }
+
+        if (series.Count == 0 && query.Metric is { } metric)
+        {
+            // Nothing read (so the whole lookback was, and no row cap applied): refused, as a query of the lookback would be,
+            // when cumulative points a caller's time condition can't narrow are why (#433), so the rule's preview and
+            // baseline say why, not that there is no history (council r6). Checked once, after the ranges are read, so it
+            // never keeps older deltas from being read; past the timeout, no history is the answer.
+            try
+            {
+                await QueryTimeout.RunAsync(
+                    timeout,
+                    async ct =>
+                    {
+                        await metrics.ExplainNoneAsync(metric, cursor, end, ct);
+                        return true;
+                    },
+                    cancellationToken);
+            }
+            catch (QueryTimeoutException)
+            {
             }
         }
 
@@ -364,8 +391,8 @@ public static class AnomalyHistory
         // A range in which a caller whose metric filter reads the time may read only cumulative points it leaves out (#433)
         // is none there for them, read on as any range without data is, so how the rest is read (and whether older deltas
         // they may read are reached) depends only on what they may read; nor is the range's time spent finding out why
-        // (council r6). The rule's evaluations say why (the refusal as their error); refusing here would keep a metric with
-        // delta and cumulative series from ever learning.
+        // (council r6). A history with nothing read says why (ReadAsync), as the rule's evaluations do; refusing a range here
+        // would keep a metric with delta and cumulative series from ever learning.
         var metric = query.Metric!;
         return metrics.RunAsync(
             metric with { GroupBy = [new TimeBucket(window, metric.Span), .. metric.GroupBy] }, from, to, now, limit, cancellationToken, explainNone: false);

@@ -116,6 +116,29 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
         Assert.Equal([4d], Assert.Single(history.Series).Values.Select(v => v.Value));
     }
 
+    /// <summary>
+    /// A history with nothing read for a caller, because its only points are cumulative ones their time condition leaves
+    /// out, is refused with the reason, as a query of the lookback is, so the rule's preview and baseline say why rather
+    /// than that there is no history (council r6); with no data at all, or a check past the timeout, it is just empty.
+    /// </summary>
+    [Fact]
+    public async Task A_history_of_nothing_but_cumulative_points_left_out_is_refused_with_the_reason()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await store.AppendAsync([Jobs("b", MetricTemporalities.Cumulative, Now.AddDays(-4), Now.AddHours(-2), 10)], Ct);
+        var scope = AccessScope.Of([new AccessRule(1, "This year", null, [], "@Timestamp >= '2026-01-01T00:00:00Z'")]);
+        var metrics = new ScopedMetricQuery(store, new FixedAccessScope(scope));
+
+        Task<HistoryRead> ReadAsync(IMetricQuery reads, string query, TimeSpan timeout) => AnomalyHistory.ReadAsync(
+            null!, reads, new AnomalyQuery(null, TqlParser.ParseMetric(query)), TimeSpan.FromHours(1), Now.AddDays(-1), Now, Now,
+            queryRows: 8, maxRows: 10_000, seriesCap: 10, totalRows: 100_000, timeout, groupsHint: 1, Ct);
+
+        var refused = await Assert.ThrowsAsync<CumulativeRefusedException>(() => ReadAsync(metrics, "metric increase(jobs)", TimeSpan.FromSeconds(30)));
+        Assert.Equal(AccessScope.CumulativeRefused, refused.Message);
+        Assert.Empty((await ReadAsync(metrics, "metric increase(other)", TimeSpan.FromSeconds(30))).Series);
+        Assert.Empty((await ReadAsync(new NeverExplained(metrics), "metric increase(jobs)", TimeSpan.FromSeconds(1))).Series);
+    }
+
     // A caller's reads whose check of why a query found none never ends (it would run past the range's timeout).
     private sealed class NeverExplained(IMetricQuery inner) : IMetricQuery
     {

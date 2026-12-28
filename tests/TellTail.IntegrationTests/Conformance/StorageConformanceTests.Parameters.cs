@@ -578,7 +578,7 @@ public abstract partial class StorageConformanceTests<TBackend>
                 Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(500) },
                 IngestedAt = t0,
             }))
-            // Either side of the filter's cutoff, a microsecond before t0 (council r5: packed, it keeps its fraction).
+            // Either side of the filter's cutoff, a microsecond before t0 (council r5: it keeps its fraction, packed or not).
             .Concat(
             [
                 Edge("cpu", MetricType.Gauge, null, t0.AddTicks(-20), 1), Edge("cpu", MetricType.Gauge, null, t0.AddTicks(-10), 1),
@@ -592,15 +592,24 @@ public abstract partial class StorageConformanceTests<TBackend>
         var metrics = new ScopedMetricQuery(
             data.Metrics, new FixedAccessScope(AccessScope.Of([new AccessRule(1, "P", null, [], filter)])));
 
-        Assert.Equal("1", await RunMetricAsync(metrics, "metric increase(load)", t0.AddMinutes(-1), t0.AddMinutes(1)));
-        Assert.Equal("8", await RunMetricAsync(metrics, "metric count(cpu)", t0.AddMinutes(-1), t0.AddMinutes(1)));
-        Assert.Equal(["cpu 8", "load 1"], (await metrics.ListMetricsAsync(new MetricListQuery { From = t0.AddMinutes(-1), To = t0.AddMinutes(1) }, Ct)).Select(m => $"{m.Name} {m.Points}"));
-        Assert.Equal("", await RunMetricAsync(metrics, "metric count(nothing)", t0.AddMinutes(-1), t0.AddMinutes(1)));
-        // A cumulative metric of a value in the lists: refused for it, the check's scope packed too (council r5).
-        await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunMetricAsync(metrics, "metric increase(jobs)", t0.AddMinutes(-1), t0.AddMinutes(1)));
-        // The check tests a cumulative point at its own time against the packed cutoff, to the microsecond (council r6).
-        Assert.Equal("", await RunMetricAsync(metrics, "metric increase(early)", t0.AddMinutes(-1), t0.AddMinutes(1)));
-        await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunMetricAsync(metrics, "metric increase(cut)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+        async Task<bool> ReadsAsync()
+        {
+            Assert.Equal("1", await RunMetricAsync(metrics, "metric increase(load)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            Assert.Equal("8", await RunMetricAsync(metrics, "metric count(cpu)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            Assert.Equal(["cpu 8", "load 1"], (await metrics.ListMetricsAsync(new MetricListQuery { From = t0.AddMinutes(-1), To = t0.AddMinutes(1) }, Ct)).Select(m => $"{m.Name} {m.Points}"));
+            Assert.Equal("", await RunMetricAsync(metrics, "metric count(nothing)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            // A cumulative metric of a value in the lists: refused for it, the check's scope packed too (council r5).
+            await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunMetricAsync(metrics, "metric increase(jobs)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            // The check tests a cumulative point at its own time against the cutoff, to the microsecond (council r6).
+            Assert.Equal("", await RunMetricAsync(metrics, "metric increase(early)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunMetricAsync(metrics, "metric increase(cut)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            return true;
+        }
+
+        // Past the field budget only the cheapest values are packed (the numbers, not the cutoff), so again with every value
+        // packed, the cutoff too (council r6).
+        Assert.True(await ReadsAsync());
+        Assert.True(await PackedAsync(ReadsAsync));
     }
 
     // A point of n = 0 (#433's test of a policy's metric filter of a thousand values): a gauge at its time, or a sum (a delta

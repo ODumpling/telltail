@@ -863,6 +863,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         var data = await MetricTimeAsync();
 
         Assert.Equal(allowed, await RunTimeAsync(ScopedMetrics(data, TimeScope(metricFilter)), query));
+        // The same with every value the store can pack packed, times included (council r6).
+        Assert.Equal(allowed, await PackedAsync(() => RunTimeAsync(ScopedMetrics(data, TimeScope(metricFilter)), query)));
         // Unrestricted, the points it leaves out count: the test data has them to leave out.
         Assert.NotEqual(allowed, await RunTimeAsync(data.Metrics, query));
     }
@@ -895,6 +897,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         var refused = await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunTimeAsync(ScopedMetrics(data, TimeScope(metricFilter)), query));
         Assert.Equal(AccessScope.CumulativeRefused, refused.Message);
+        await Assert.ThrowsAsync<CumulativeRefusedException>(() => PackedAsync(() => RunTimeAsync(ScopedMetrics(data, TimeScope(metricFilter)), query)));
         Assert.NotEqual("", await RunTimeAsync(data.Metrics, query));
     }
 
