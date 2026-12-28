@@ -170,6 +170,28 @@ public sealed class DuckDbTranslatorTests
         Assert.Throws<ArgumentException>(() => new AttributesAbsent([], default));
     }
 
+    // A metric filter's time condition (#433): a gauge at its time, a delta of known start at both ends of its interval (an
+    // hourly atom on an interval of at most an hour), any point where it holds whatever the time. Events never have one.
+    [Fact]
+    public void A_whole_interval_tests_a_points_interval()
+    {
+        var whole = new WholeInterval(TqlParser.Parse("tenant = 'a' and not (hour_of_day(@Timestamp) = 12)", TqlTarget.Metrics), default);
+        var result = SqlTranslator.Translate(whole, DuckDbDialect.Instance, target: TqlTarget.Metrics);
+
+        Assert.Equal(
+            "((type = $tql0 AND (coalesce(CASE WHEN json_type(attributes, $tql3) = 'VARCHAR' THEN json_extract_string(attributes, $tql3) END = $tql4, false) AND (NOT coalesce(CAST((epoch_us(timestamp) % 86400000000 + 86400000000) % 86400000000 // 3600000000 AS DOUBLE) = CAST($tql5 AS DOUBLE), false)))) OR (type <> $tql0 AND temporality = $tql1 AND start_time > $tql2 AND start_time < timestamp AND (coalesce(CASE WHEN json_type(attributes, $tql3) = 'VARCHAR' THEN json_extract_string(attributes, $tql3) END = $tql4, false) AND ((NOT coalesce(CAST((epoch_us(timestamp) % 86400000000 + 86400000000) % 86400000000 // 3600000000 AS DOUBLE) = CAST($tql5 AS DOUBLE), false)) AND (NOT coalesce(CAST((epoch_us(start_time) % 86400000000 + 86400000000) % 86400000000 // 3600000000 AS DOUBLE) = CAST($tql5 AS DOUBLE), false)) AND (epoch_us(timestamp) - epoch_us(start_time) <= 3600000000)))) OR (coalesce(CASE WHEN json_type(attributes, $tql3) = 'VARCHAR' THEN json_extract_string(attributes, $tql3) END = $tql4, false) AND false))",
+            result.Sql);
+        Assert.Equal(["Gauge", "Delta", DateTimeOffset.UnixEpoch, "/tenant", "a", 12d], result.Parameters.Select(p => p.Value));
+        Assert.Throws<NotSupportedException>(() => SqlTranslator.Translate(whole, DuckDbDialect.Instance, target: TqlTarget.Events));
+        Assert.Equal("(epoch_us(b) - epoch_us(a) <= 3600000000)", DuckDbDialect.Instance.IntervalAtMost("a", "b", TimeSpan.FromHours(1)));
+
+        // The cumulative 403 check's: a sum or histogram that isn't a delta (council r2).
+        var cumulative = SqlTranslator.Translate(new CumulativePoint(default), DuckDbDialect.Instance, target: TqlTarget.Metrics);
+        Assert.Equal("(type <> $tql0 AND temporality <> $tql1)", cumulative.Sql);
+        Assert.Equal(["Gauge", "Delta"], cumulative.Parameters.Select(p => p.Value));
+        Assert.Throws<NotSupportedException>(() => SqlTranslator.Translate(new CumulativePoint(default), DuckDbDialect.Instance, target: TqlTarget.Events));
+    }
+
     [Fact]
     public void Parameter_prefix_is_configurable()
     {

@@ -110,6 +110,8 @@ public sealed partial class EventPredicate
         ValueComparison c => ChangesCase(c.Left) || ChangesCase(c.Right),
         TextTest t => ChangesCase(t.Text) || ChangesCase(t.Affix),
         ArrayMatch m => ChangesCase(m.Condition),
+        // A metric filter that reads the time, tested over each point's interval (#433): its condition all the same.
+        WholeInterval w => ChangesCase(w.Condition),
         _ => false,
     };
 

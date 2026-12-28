@@ -314,9 +314,50 @@ public sealed partial class AccessControlTests
             Assert.NotNull(AccessScope.ParseMetricFilter(allowed));
         }
 
-        foreach (var time in new[] { "@Timestamp >= '2026-01-01T00:00:00Z'", "hour_of_day(@Timestamp) < 12", "tenant = 'a' or day_of_week(@Timestamp) = 1" })
+        // The time (#433), as each data point's whole interval can be tested against it.
+        foreach (var time in new[]
         {
-            Assert.Equal(AccessScope.MetricFilterTimeRefused, Assert.Throws<TqlException>(() => AccessScope.ParseMetricFilter(time)).Message);
+            "@Timestamp >= '2026-01-01T00:00:00Z'", "hour_of_day(@Timestamp) < 12", "tenant = 'a' or day_of_week(@Timestamp) = 1",
+            "not (@Timestamp in ['2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z']) and @Timestamp != '2026-01-03T00:00:00Z'",
+            "(if hour_of_day(@Timestamp) < 12 then tenant else 'x') = 'a'", "tags[?] = 'a' and (day_of_week(@Timestamp) = 1 or day_of_week(@Timestamp) >= 5)",
+            "@Timestamp <= '2026-01-01T00:00:00.000001000Z'", "@Timestamp > '1900-01-01T00:00:00Z' and @Timestamp < '2261-12-31T00:00:00Z'",
+        })
+        {
+            Assert.True(IntervalConditions.ReadsTime(AccessScope.ParseMetricFilter(time)), time);
+        }
+
+        // Any other read of the time is refused where it is.
+        foreach (var (time, at) in new[]
+        {
+            ("(if @Timestamp >= '2026-01-01T00:00:00Z' then 1 else 0) = 1", 4),
+            ("tenant = 'a' and @Timestamp = null", 17),
+            ("not (tenant = 'a' or (if @Timestamp > '2026-01-01T00:00:00Z' then 'b' else 'c') = tenant)", 25),
+        })
+        {
+            var refused = Assert.Throws<TqlException>(() => AccessScope.ParseMetricFilter(time));
+            Assert.Equal(IntervalConditions.Refused, refused.Message);
+            Assert.Equal(at, refused.Span.Start);
+        }
+
+        // A time finer than the microsecond, which stores keep times to, couldn't be compared with exactly (council r1).
+        foreach (var (time, at) in new[]
+        {
+            ("tenant = 'a' and @Timestamp < '2026-12-03T12:00:00.0000005Z'", 30),
+            ("@Timestamp in ['2026-01-01T00:00:00Z', '2026-01-01T00:00:00.0000001Z']", 39),
+            // Checked as written: the parser rounds past 100 ns (council r2).
+            ("@Timestamp >= '2026-12-03T12:00:00.00000004Z'", 14),
+            ("@Timestamp < '2026-12-03T12:00:00.00000096Z'", 13),
+            ("@Timestamp >= '2026-12-03T12:00:00.000000001Z'", 14),
+            // However the time is written (council r3).
+            ("@Timestamp >= '2026-12-03 1:02:03.00000004Z'", 14),
+            // Outside what ClickHouse's times hold (council r2).
+            ("@Timestamp < '2500-01-01T00:00:00Z'", 13),
+            ("@Timestamp > '1899-12-31T00:00:00Z'", 13),
+        })
+        {
+            var refused = Assert.Throws<TqlException>(() => AccessScope.ParseMetricFilter(time));
+            Assert.Equal(IntervalConditions.Precision, refused.Message);
+            Assert.Equal(at, refused.Span.Start);
         }
 
         foreach (var refused in new[] { "@TraceId = 'x'", "@Level = 'Error'", "@Timestamp > now()", "metric sum(cpu)", "select count(*)", "tenant = " })
@@ -332,6 +373,19 @@ public sealed partial class AccessControlTests
         Assert.Equal("(tenant = 'a')", Of(("@Service = 'web'", "tenant = 'a'")).SeriesFilter!.ToString());
         Assert.True(Of(("Tenant = 'b'", "tenant = 'a'")).Permits(AccessNeed.Series, []));
         Assert.Equal("(tenant = 'a')", Of((null, "tenant = 'a'")).RestrictMetrics(null)!.ToString());
+        // A metric filter that reads the time is tested over each data point's whole interval (#433); at their time only to
+        // tell whether cumulative points are why a query found none.
+        var timed = Of((null, "tenant = 'a' and @Timestamp >= '2026-01-01T00:00:00Z'"), (null, "@Name = 'cpu'"));
+        Assert.True(timed.SeriesReadsTime);
+        Assert.False(Of((null, "tenant = 'a'")).SeriesReadsTime);
+        var whole = Assert.IsType<WholeInterval>(Assert.IsType<AndPredicate>(timed.SeriesFilter).Left);
+        Assert.Equal(AccessScope.ParseMetricFilter("tenant = 'a' and @Timestamp >= '2026-01-01T00:00:00Z'").ToString(), whole.Condition.ToString());
+        Assert.Equal("(@Name = 'cpu')", Assert.IsType<AndPredicate>(timed.SeriesFilter).Right.ToString());
+        Assert.DoesNotContain("whole_interval", timed.RestrictMetricsAtTheirTime()!.ToString(), StringComparison.Ordinal);
+        Assert.Contains("whole_interval", timed.RestrictMetrics(null)!.ToString(), StringComparison.Ordinal);
+        // What it lets through depends on the store's case mapping when its condition changes case, as any filter's (#432).
+        Assert.False(timed.ChangesCase);
+        Assert.True(Of((null, "lower(tenant) = 'a' and @Timestamp >= '2026-01-01T00:00:00Z'")).ChangesCase);
         // Several policies AND: a metric filter with a filter carried over, and with another metric filter.
         Assert.Equal("((@Service = 'api') and (tenant = 'a'))", Of(("@Service = 'api'", null), ("Tenant = 'b'", "tenant = 'a'")).SeriesFilter!.ToString());
         Assert.Equal("((tenant = 'a') and (@Name = 'cpu'))", Of((null, "tenant = 'a'"), (null, "@Name = 'cpu'")).SeriesFilter!.ToString());
@@ -343,12 +397,18 @@ public sealed partial class AccessControlTests
         Assert.Throws<AccessDeniedException>(() => refusing.RestrictMetrics(null));
         // A metric filter isn't a row filter: HTTP checks and profiles still go by the filter (none here).
         Assert.True(Of((null, "tenant = 'a'")).Permits(AccessNeed.Unfiltered, []));
-        // One stored that reads the time (or no longer parses) can't be applied: everything is refused.
-        var broken = Of((null, "hour_of_day(@Timestamp) < 12"));
+        // One stored that reads the time other than over whole intervals (or no longer parses) can't be applied: everything is
+        // refused.
+        const string IfTime = "(if @Timestamp < '2026-01-01T00:00:00Z' then 1 else 0) = 1";
+        var broken = Of((null, IfTime));
         Assert.NotNull(broken.Problem);
         Assert.False(broken.Permits(AccessNeed.Scoped, []));
         // The Admin is told which (council r1); a blank one is none, as the scope reads it.
-        Assert.StartsWith("Its metric filter reads the time", TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "hour_of_day(@Timestamp) < 12" }), StringComparison.Ordinal);
+        Assert.Equal("Its metric filter can't be applied: " + IntervalConditions.Refused, TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = IfTime }));
+        Assert.Null(TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "hour_of_day(@Timestamp) < 12" }));
+        Assert.Equal(
+            "Its metric filter can't be applied: " + IntervalConditions.Precision,
+            TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "@Timestamp < '2026-01-01T00:00:00.0000005Z'" }));
         Assert.StartsWith("Its metric filter no longer parses", TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "tenant = " }), StringComparison.Ordinal);
         Assert.Null(TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "  " }));
 
@@ -427,12 +487,10 @@ public sealed partial class AccessControlTests
     }
 
     [Fact]
-    public async Task A_metric_filter_that_reads_the_time_or_more_than_the_series_is_refused()
+    public async Task A_metric_filter_that_reads_the_time_but_over_whole_intervals_or_more_than_the_series_is_refused()
     {
-        foreach (var time in new[] { "@Timestamp >= '2026-01-01T00:00:00Z'", "hour_of_day(@Timestamp) < 12", "day_of_week(@Timestamp) = 1" })
-        {
-            await AssertInvalidAsync(new { name = "Time", metricFilter = time }, "metricFilter", AccessScope.MetricFilterTimeRefused);
-        }
+        await AssertInvalidAsync(
+            new { name = "Time", metricFilter = "(if @Timestamp >= '2026-01-01T00:00:00Z' then 1 else 0) = 1" }, "metricFilter", IntervalConditions.Refused);
 
         await AssertInvalidAsync(new { name = "Level", metricFilter = "@Level = 'Error'" }, "metricFilter");
         await AssertInvalidAsync(new { name = "Now", metricFilter = "@Timestamp > now()" }, "metricFilter");
@@ -461,6 +519,61 @@ public sealed partial class AccessControlTests
         await PolicyAsync(new { name = "Fine", metricFilter = "  `http.route` like '/api/%' and @Name = 'requests'  " });
         // It may read a name the policy hides: the series carrying it are left out anyway (council r1).
         await PolicyAsync(new { name = "Hidden", hiddenAttributes = new[] { "Email" }, metricFilter = "Email = 'x' or host = 'a'" });
+    }
+
+    /// <summary>
+    /// A metric filter that reads the time (#433) saves, keeps metrics available, narrows a gauge to the points at times it
+    /// allows, and refuses a cumulative metric with a reason rather than showing no data.
+    /// </summary>
+    [Fact]
+    public async Task A_metric_filter_reading_the_time_narrows_gauges_and_refuses_cumulative_metrics()
+    {
+        MetricPoint Point(string name, MetricType type, int minutes, double value) => new()
+        {
+            Name = name,
+            Type = type,
+            Temporality = type == MetricType.Gauge ? MetricTemporalities.Unspecified : MetricTemporalities.Cumulative,
+            Monotonic = type != MetricType.Gauge,
+            Timestamp = T0.AddMinutes(minutes),
+            StartTime = type == MetricType.Gauge ? DateTimeOffset.UnixEpoch : T0.AddHours(-1),
+            Value = value,
+            Service = "api",
+            Resource = new Dictionary<string, string> { ["service.name"] = "api" },
+            Attributes = new Dictionary<string, JsonElement> { ["host"] = JsonSerializer.SerializeToElement("a") },
+            IngestedAt = T0,
+        };
+
+        await _server.Services.GetRequiredService<IMetricStore>().AppendAsync(
+        [
+            Point("load", MetricType.Gauge, -10, 3), Point("load", MetricType.Gauge, 10, 70),
+            Point("hits", MetricType.Sum, -10, 100), Point("hits", MetricType.Sum, 10, 900),
+        ], Ct);
+        var id = await PolicyAsync(new { name = "Mornings", metricFilter = "host = 'a' and @Timestamp < '2026-12-03T10:00:00Z'", roles = new[] { Role.Viewer, Role.Editor } });
+        var dto = (await _admin.GetFromJsonAsync<JsonElement>("/api/access-policies", Ct)).EnumerateArray().Single(p => p.GetProperty("id").GetInt32() == id);
+        Assert.False(dto.GetProperty("metricsRefused").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, dto.GetProperty("problem").ValueKind);
+
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        var state = await viewer.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct);
+        Assert.DoesNotContain("metrics", state.GetProperty("user").GetProperty("access").GetProperty("refused").EnumerateArray().Select(r => r.GetString()));
+        Assert.Equal("[[3]]", await MetricRowsAsync(viewer, "metric sum(load)"));
+        Assert.Equal("[[73]]", await MetricRowsAsync(_admin, "metric sum(load)"));
+        var listed = await viewer.GetFromJsonAsync<JsonElement>($"/api/metrics?{Range}", Ct);
+        Assert.Equal(["load 1"], listed.GetProperty("metrics").EnumerateArray().Select(m => $"{m.GetProperty("name").GetString()} {m.GetProperty("points").GetInt64()}"));
+
+        var cumulative = await viewer.PostAsJsonAsync("/api/query", new { query = "metric increase(hits)", from = T0.AddHours(-1), to = T0.AddHours(1) }, Ct);
+        Assert.Equal(HttpStatusCode.Forbidden, cumulative.StatusCode);
+        Assert.Contains(AccessScope.CumulativeRefused, await cumulative.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.Equal("[[900]]", await MetricRowsAsync(_admin, "metric increase(hits)"));
+
+        // A metric alert rule of theirs records the reason as its error, not a value of no data (council r2): evaluated
+        // when its window holds the point at 09:50, a time the filter allows.
+        await CreateUserAsync("ed", Role.Editor);
+        var rule = await CreateAlertAsync(await SignInAsync("ed"), new Rule("Hits", "metric increase(hits)"));
+        await Runner.EvaluateAsync(rule, T0.AddMinutes(-10).AddSeconds(30), Ct);
+        var evaluated = await AlertStateAsync(_admin, rule);
+        Assert.Equal(AccessScope.CumulativeRefused, evaluated.GetProperty("lastError").GetString());
+        Assert.Equal(JsonValueKind.Null, evaluated.GetProperty("lastValue").ValueKind);
     }
 
     private static async Task<string> MetricRowsAsync(HttpClient client, string query)

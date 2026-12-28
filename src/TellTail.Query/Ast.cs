@@ -259,6 +259,29 @@ public sealed record AttributesAbsent : Predicate
 }
 
 /// <summary>
+/// A metric data point (<see cref="TqlTarget.Metrics"/>) whose value is made only of instants <see cref="Condition"/>
+/// allows, a filter that reads the time (<see cref="IntervalConditions"/>): a gauge where it holds at the point's time; a
+/// delta sum or histogram with a known start where it holds at every instant from its start time to its time
+/// (<see cref="IntervalConditions"/> says how that is decided); any point, a cumulative one too, where it holds whatever the
+/// time. Never parsed or printed to be parsed: an access scope's metric filter builds it (<c>AccessScope.SeriesFilter</c>,
+/// #433), and only the SQL translator runs it.
+/// </summary>
+public sealed record WholeInterval(Predicate Condition, TextSpan Span) : Predicate(Span)
+{
+    public override string ToString() => $"whole_interval({Condition})";
+}
+
+/// <summary>
+/// A sum's or histogram's data point (<see cref="TqlTarget.Metrics"/>) that isn't a delta: cumulative, or of unspecified
+/// temporality, which a <see cref="WholeInterval"/> lets through only as it does a cumulative one. Never parsed: an access
+/// scope's check of whether such points are why a query found none builds it (#433), and only the SQL translator runs it.
+/// </summary>
+public sealed record CumulativePoint(TextSpan Span) : Predicate(Span)
+{
+    public override string ToString() => "cumulative_point()";
+}
+
+/// <summary>
 /// A condition on the elements of an array: true when <see cref="Condition"/> holds for any element
 /// (<see cref="Quantifier.Any"/>, <c>Tags[?] = 'beta'</c>) or for every element (<see cref="Quantifier.Every"/>,
 /// <c>Items[*].Qty &gt; 0</c>), where the condition's <see cref="ElementProperty"/> is that element. The parser builds
@@ -982,6 +1005,9 @@ public sealed record UuidLiteral(Guid Value, TextSpan Span) : Literal(Span)
 /// <summary>A string literal compared with <c>@Timestamp</c>, parsed as an ISO 8601 date/time (UTC unless it has an offset).</summary>
 public sealed record TimestampLiteral(DateTimeOffset Value, TextSpan Span) : Literal(Span)
 {
+    /// <summary>Whether the string had a nonzero digit past the 100 ns <see cref="Value"/> holds, so Value is rounded.</summary>
+    public bool Rounded { get; init; }
+
     public override string ToString() => $"'{Value.UtcDateTime:O}'";
 }
 

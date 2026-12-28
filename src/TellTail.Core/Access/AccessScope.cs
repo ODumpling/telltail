@@ -54,36 +54,48 @@ public sealed class AccessScope
         ResourceFilter = events is not null && events.Properties().All(r => r.Property
             is ResourceProperty
             or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment or BuiltIn.Timestamp }) ? events : null;
-        (SeriesFilter, RefusesSeries) = problem is null ? SeriesOf(rules) : (null, true);
+        (SeriesFilter, _seriesAtTheirTime, SeriesReadsTime, RefusesSeries) = problem is null ? SeriesOf(rules) : (null, null, false, true);
         HiddenSeries = HiddenSeriesOf(attributes, resources);
         ChangesCase = new[] { events, spans, SeriesFilter }.Any(f => f is not null && EventPredicate.ChangesCase(f));
     }
 
+    // The policies' conditions on data points, each tested at the point's own time only (RestrictMetricsAtTheirTime).
+    private readonly Predicate? _seriesAtTheirTime;
+
     // What the policies let through of metrics (#428), ANDed: each policy's metric filter when it has one (alone: its
     // filter isn't carried over then), else its filter when that reads only what is fixed per series (#399), else nothing
-    // when it has no filter. A policy with a filter that reads more, and no metric filter, refuses metrics.
-    private static (Predicate? Filter, bool Refused) SeriesOf(IReadOnlyList<AccessRule> rules)
+    // when it has no filter. A policy with a filter that reads more, and no metric filter, refuses metrics. A metric filter
+    // that reads the time lets through only the points whose whole interval it allows (#433: WholeInterval). Also the
+    // same conditions with each point tested at its own time, and whether any reads the time.
+    private static (Predicate? Filter, Predicate? AtTheirTime, bool ReadsTime, bool Refused) SeriesOf(IReadOnlyList<AccessRule> rules)
     {
         Predicate? series = null;
+        Predicate? atTheirTime = null;
+        var readsTime = false;
         foreach (var rule in rules)
         {
             if (!string.IsNullOrWhiteSpace(rule.MetricFilter))
             {
                 // Of() parsed it already: one that doesn't parse is the scope's Problem, and this isn't reached.
-                series = And(series, ParseMetricFilter(rule.MetricFilter));
+                var filter = ParseMetricFilter(rule.MetricFilter);
+                var timed = IntervalConditions.ReadsTime(filter);
+                readsTime |= timed;
+                series = And(series, timed ? new WholeInterval(filter, filter.Span) : filter);
+                atTheirTime = And(atTheirTime, filter);
             }
             else if (!string.IsNullOrWhiteSpace(rule.Filter))
             {
                 if (CarriedOver(rule.Filter) is not { } carried)
                 {
-                    return (null, true);
+                    return (null, null, false, true);
                 }
 
                 series = And(series, carried);
+                atTheirTime = And(atTheirTime, carried);
             }
         }
 
-        return (series, false);
+        return (series, atTheirTime, readsTime, false);
     }
 
     // A policy's filter parsed for data points, when it reads only @Service, @Environment and @Resource.<key> both for
@@ -108,43 +120,34 @@ public sealed class AccessScope
         }
     }
 
-    /// <summary>What a metric filter that reads the time is told.</summary>
-    public const string MetricFilterTimeRefused =
-        "A metric filter can't read the time: a cumulative point holds everything since its series started, so an increase between two points it lets through would show the time it leaves out.";
-
-    /// <summary>What a metric filter that reads anything not fixed per series (but the time) is told.</summary>
+    /// <summary>What a metric filter that reads anything not fixed per series, and not the time, is told.</summary>
     public const string MetricFilterReadsMore =
-        "A metric filter can read only what is fixed for a whole series: data-point attributes, @Name, @Service, @Environment and @Resource.<key>.";
+        "A metric filter can read only what is fixed for a whole series (data-point attributes, @Name, @Service, @Environment, @Resource.<key>) and the time, as a time condition.";
+
+    /// <summary>
+    /// What a caller is told whose metric query found no point they may read, when there are cumulative ones at times their
+    /// policies' metric filters allow (<see cref="RestrictMetricsAtTheirTime"/>).
+    /// </summary>
+    public const string CumulativeRefused =
+        "Cumulative sums and histograms aren't available to you: an access policy's metric filter reads the time, and a cumulative point holds everything since its series started, so it can be let through only by a part of the filter that doesn't read the time. Gauges and delta sums and histograms are.";
 
     /// <summary>
     /// A policy's metric filter (#428) as TQL: a <see cref="ParseFilter"/> filter on data points
-    /// (<see cref="TqlTarget.Metrics"/>) that reads only what is fixed for a whole series, which the series id hashes:
+    /// (<see cref="TqlTarget.Metrics"/>) that reads what is fixed for a whole series, which the series id hashes:
     /// data-point attributes, <c>@Name</c>, <c>@Service</c>, <c>@Environment</c> (taken from the resource) and
-    /// <c>@Resource.&lt;key&gt;</c>. So it keeps or drops whole series, and an increase, rate or histogram difference is
-    /// never taken between a point it allows and one it doesn't. Never the time (<c>@Timestamp</c>, <c>hour_of_day</c>,
-    /// <c>day_of_week</c>, whatever they name: <see cref="MetricFilterTimeRefused"/>).
+    /// <c>@Resource.&lt;key&gt;</c>; and the time, only as <see cref="IntervalConditions"/> can test it over a point's whole
+    /// interval (#433): <c>@Timestamp</c> compared with a time, <c>hour_of_day(@Timestamp)</c>, <c>day_of_week(@Timestamp)</c>
+    /// (else <see cref="IntervalConditions.Refused"/>).
     /// </summary>
     /// <exception cref="TqlException">It doesn't parse, or reads anything else.</exception>
     public static Predicate ParseMetricFilter(string text)
     {
         var filter = ParseFilter(text, TqlTarget.Metrics);
-        foreach (var node in filter.Nodes())
-        {
-            if (node is FunctionCall { Function: TqlFunction.HourOfDay or TqlFunction.DayOfWeek })
-            {
-                throw new TqlException(MetricFilterTimeRefused, node.Span);
-            }
-        }
-
+        _ = IntervalConditions.ReadsTime(filter);
         foreach (var read in filter.Properties())
         {
-            if (read.Property is BuiltInProperty { Field: BuiltIn.Timestamp })
-            {
-                throw new TqlException(MetricFilterTimeRefused, read.At);
-            }
-
             if (read.Property is not (AttributeProperty or ElementProperty or ResourceProperty
-                or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment or BuiltIn.Name }))
+                or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment or BuiltIn.Name or BuiltIn.Timestamp }))
             {
                 throw new TqlException(MetricFilterReadsMore, read.At);
             }
@@ -249,16 +252,21 @@ public sealed class AccessScope
     /// The metric data points (<see cref="TqlTarget.Metrics"/>) the policies let through, ANDed; null when they let every
     /// one through, or refuse metrics (<see cref="RefusesSeries"/>). Per policy: its metric filter when it has one
     /// (<see cref="ParseMetricFilter"/>: attributes, <c>@Name</c>, <c>@Service</c>, <c>@Environment</c>,
-    /// <c>@Resource.&lt;key&gt;</c>), alone; else its row filter parsed for data points when that reads only
+    /// <c>@Resource.&lt;key&gt;</c>, the time), alone; else its row filter parsed for data points when that reads only
     /// <c>@Service</c>, <c>@Environment</c> and <c>@Resource.&lt;key&gt;</c> (#399: an attribute of an event needn't mean
-    /// what a data point's of the same name does, nor <c>@Name</c>). Each reads only what is fixed for a whole series
-    /// (ingest derives service and environment from the resource, which a series is told apart by, with its name and
-    /// attributes), so it keeps or drops whole series, and an increase is never taken between a point it allows and one
-    /// it doesn't. Never the time (<c>@Timestamp</c>: a cumulative point holds what happened before it). A function that
-    /// reads a column without naming it would get past the properties, so <c>hour_of_day</c> and <c>day_of_week</c> (the
-    /// timestamp) are refused whatever they name; a new function that reads a column of its own must be too.
+    /// what a data point's of the same name does, nor <c>@Name</c>). What is fixed for a whole series (ingest derives
+    /// service and environment from the resource, which a series is told apart by, with its name and attributes) keeps or
+    /// drops whole series, so an increase is never taken between a point it allows and one it doesn't. A metric filter
+    /// that reads the time is a <see cref="WholeInterval"/> (#433): it lets through only a gauge at a time it allows, a
+    /// delta sum or histogram whose whole interval it allows, and a cumulative point only where it holds whatever the time
+    /// (so with its whole series), as each point's value is made of its interval only. A carried-over row filter never
+    /// reads the time (<c>@Timestamp</c>, <c>hour_of_day</c>, <c>day_of_week</c>, whatever they name); a new function that
+    /// reads a column of its own must be refused there too, and classified by <see cref="IntervalConditions"/>.
     /// </summary>
     public Predicate? SeriesFilter { get; }
+
+    /// <summary>Whether a policy's metric filter reads the time (so <see cref="SeriesFilter"/> has a <see cref="WholeInterval"/>).</summary>
+    public bool SeriesReadsTime { get; }
 
     /// <summary>
     /// Whether metrics are refused (<see cref="AccessNeed.Series"/>): a policy can't be applied (<see cref="Problem"/>),
@@ -521,6 +529,23 @@ public sealed class AccessScope
     }
 
     /// <summary>
+    /// What <see cref="RestrictMetrics"/> lets through, but with each policy's metric filter tested at a data point's own
+    /// time, whatever its interval: the points at times the policies allow. Only to tell
+    /// whether a query that found no point the caller may read found none because those points are cumulative
+    /// (<see cref="CumulativeRefused"/>): it says nothing of a point but that it is there at an allowed time, and with what
+    /// temporality (fixed per series). Never to read what a point holds.
+    /// </summary>
+    public Predicate? RestrictMetricsAtTheirTime()
+    {
+        if (!Permits(AccessNeed.Series, []))
+        {
+            throw new AccessDeniedException(Problem ?? DeniedMessage);
+        }
+
+        return And(_seriesAtTheirTime, HiddenSeries);
+    }
+
+    /// <summary>
     /// Refuses a query (filter, expression, aggregate or piped query, for events or spans) that reads a hidden attribute or
     /// resource attribute, directly or through a computed field or a piped query's field, with a <see cref="TqlException"/>
     /// pointing at it. Treating it as missing instead would still let the query tell values apart (through
@@ -736,4 +761,11 @@ public enum AccessNeed
 }
 
 /// <summary>A read the caller's access policy doesn't allow: a 403.</summary>
-public sealed class AccessDeniedException(string message) : Exception(message);
+public class AccessDeniedException(string message) : Exception(message);
+
+/// <summary>
+/// A metric query refused because the only points of its metric the caller may see are cumulative ones their metric
+/// filter's time condition leaves out (<see cref="AccessScope.CumulativeRefused"/>, #433): a 403 like any other, told
+/// apart by type where a read takes it as no data instead (an anomaly rule's older history).
+/// </summary>
+public sealed class CumulativeRefusedException() : AccessDeniedException(AccessScope.CumulativeRefused);

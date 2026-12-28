@@ -8,6 +8,7 @@ using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Traces;
@@ -545,6 +546,87 @@ public abstract partial class StorageConformanceTests<TBackend>
             $"Metric request fields at the parameter budget with spill settings on ClickHouse {await ClickHouseQueryLog.VersionAsync(data, Ct)} (#320)",
             $"budget {budget} (a plain read's {store.ParameterBudget()}): {at.Fields.Length} fields at it, {past.Fields.Length} one past it (packed)");
     }
+
+    /// <summary>
+    /// A caller's metric filter of a thousand values, reading the time (#433), runs on every store: in the metric query,
+    /// the list and the check of whether cumulative points are why a query found none. On ClickHouse a scope's values are
+    /// packed past the field budget as a query's are (council r4).
+    /// </summary>
+    [Fact]
+    public async Task A_policys_metric_filter_of_a_thousand_values_runs_on_the_store()
+    {
+        var t0 = DateTimeOffset.Parse("2026-12-03T10:00:00Z", CultureInfo.InvariantCulture);
+        int[] numbers = [0, 1, 249, 250, 500, 998, 999, 1000];
+        var points = numbers.Select((n, i) => new MetricPoint
+        {
+            Name = "cpu",
+            Type = MetricType.Gauge,
+            Timestamp = t0.AddSeconds(i),
+            Value = 1,
+            Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(n) },
+            IngestedAt = t0,
+        }).Append(new MetricPoint { Name = "cpu", Type = MetricType.Gauge, Timestamp = t0.AddSeconds(-1), Value = 1, IngestedAt = t0 })
+            .Concat(new[] { 1, 2 }.Select(i => new MetricPoint
+            {
+                Name = "jobs",
+                Type = MetricType.Sum,
+                Temporality = MetricTemporalities.Cumulative,
+                Monotonic = true,
+                Timestamp = t0.AddSeconds(i),
+                StartTime = t0.AddHours(-1),
+                Value = i,
+                Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(500) },
+                IngestedAt = t0,
+            }))
+            // Either side of the filter's cutoff, a microsecond before t0 (council r5: it keeps its fraction, packed or not).
+            .Concat(
+            [
+                Edge("cpu", MetricType.Gauge, null, t0.AddTicks(-20), 1), Edge("cpu", MetricType.Gauge, null, t0.AddTicks(-10), 1),
+                Edge("load", MetricType.Sum, t0.AddTicks(-20), t0.AddSeconds(30), 100), Edge("load", MetricType.Sum, t0.AddTicks(-10), t0.AddSeconds(30), 1),
+                Edge("early", MetricType.Sum, t0.AddHours(-1), t0.AddTicks(-20), 1, MetricTemporalities.Cumulative),
+                Edge("cut", MetricType.Sum, t0.AddHours(-1), t0.AddTicks(-10), 1, MetricTemporalities.Cumulative),
+            ]).ToArray();
+        var data = await Backend.DatasetAsync("metric-scope-fields", points);
+        var filter = $"@Timestamp >= '2026-12-03T09:59:59.999999Z' and ({FourLists()})";
+        Assert.True(filter.Length <= TqlParser.MaxLength, $"{filter.Length} characters");
+        var metrics = new ScopedMetricQuery(
+            data.Metrics, new FixedAccessScope(AccessScope.Of([new AccessRule(1, "P", null, [], filter)])));
+
+        async Task<bool> ReadsAsync()
+        {
+            Assert.Equal("1", await RunMetricAsync(metrics, "metric increase(load)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            Assert.Equal("8", await RunMetricAsync(metrics, "metric count(cpu)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            Assert.Equal(["cpu 8", "load 1"], (await metrics.ListMetricsAsync(new MetricListQuery { From = t0.AddMinutes(-1), To = t0.AddMinutes(1) }, Ct)).Select(m => $"{m.Name} {m.Points}"));
+            Assert.Equal("", await RunMetricAsync(metrics, "metric count(nothing)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            // A cumulative metric of a value in the lists: refused for it, the check's scope packed too (council r5).
+            await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunMetricAsync(metrics, "metric increase(jobs)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            // The check tests a cumulative point at its own time against the cutoff, to the microsecond (council r6).
+            Assert.Equal("", await RunMetricAsync(metrics, "metric increase(early)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunMetricAsync(metrics, "metric increase(cut)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+            return true;
+        }
+
+        // Past the field budget only the cheapest values are packed (the numbers, not the cutoff), so again with every value
+        // packed, the cutoff too (council r6).
+        Assert.True(await ReadsAsync());
+        Assert.True(await PackedAsync(ReadsAsync));
+    }
+
+    // A point of n = 0 (#433's test of a policy's metric filter of a thousand values): a gauge at its time, or a sum (a delta
+    // unless `temporality` says otherwise).
+    private static MetricPoint Edge(
+        string name, MetricType type, DateTimeOffset? start, DateTimeOffset at, double value, string temporality = MetricTemporalities.Delta) => new()
+        {
+            Name = name,
+            Type = type,
+            Temporality = type == MetricType.Gauge ? MetricTemporalities.Unspecified : temporality,
+            Monotonic = type != MetricType.Gauge,
+            Timestamp = at,
+            StartTime = start ?? DateTimeOffset.UnixEpoch,
+            Value = value,
+            Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(0) },
+            IngestedAt = at,
+        };
 
     /// <summary>
     /// Where the server refuses a request for its fields (#327): measured with the driver as the store uses it, reported

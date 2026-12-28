@@ -1,4 +1,5 @@
 using System.Globalization;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
@@ -210,6 +211,10 @@ public static class AnomalyHistory
     /// <paramref name="maxRows"/>: most rows per series, for up to <paramref name="seriesCap"/> series, and
     /// <paramref name="totalRows"/> in all; twice <paramref name="seriesCap"/> series are kept at most.
     /// </summary>
+    /// <exception cref="CumulativeRefusedException">
+    /// Nothing read for a caller whose metric filter reads the time, because the metric's points there are cumulative ones it
+    /// leaves out (#433).
+    /// </exception>
     public static async Task<HistoryRead> ReadAsync(
         IEventQuery events,
         IMetricQuery metrics,
@@ -234,12 +239,13 @@ public static class AnomalyHistory
         var keep = 2 * Math.Max(1, seriesCap);
         var capped = false;
         var cursor = end;
+        var listed = new Listed(metrics);
         while (cursor > start && read < Math.Min((long)maxRows * Math.Clamp(series.Count, 1, Math.Max(1, seriesCap)), totalRows))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var span = TimeSpan.FromTicks(window.Ticks * Math.Min(bucketsPerQuery, (cursor - start).Ticks / window.Ticks));
             var rangeFrom = cursor - span;
-            var result = await QueryTimeout.RunAsync(timeout, ct => RunAsync(events, metrics, query, window, rangeFrom, cursor, now, queryRows, ct), cancellationToken);
+            var result = await QueryTimeout.RunAsync(timeout, ct => RunAsync(events, listed, query, window, rangeFrom, cursor, now, queryRows, ct), cancellationToken);
             if (result.Truncated && bucketsPerQuery > 1)
             {
                 // More rows than one query returns: the range again, in halves.
@@ -254,6 +260,31 @@ public static class AnomalyHistory
             if (result.Rows.Count < queryRows / 4 && bucketsPerQuery < int.MaxValue / 2)
             {
                 bucketsPerQuery *= 2;
+            }
+        }
+
+        if (!listed.Found && cursor < end && query.Metric is { } metric)
+        {
+            // No range's list of the metric found a point the caller may read (so nothing was read, and the ranges, read to
+            // the start, list all of [cursor, end) between them): refused, as a query of the lookback would be, when
+            // cumulative points a caller's time condition can't narrow are why (#433), so the rule's preview, baseline and
+            // chart say why, not that there is no history (council r6). Not when a point the caller may read is there and the
+            // query's own where (or a chart's group) leaves it out: that is no history, as for a query (council r7). Taken
+            // from the ranges' own lists, so it costs no list of its own (council r8). Checked once, after the ranges are
+            // read, so it never keeps older deltas from being read; past the timeout, no history is the answer.
+            try
+            {
+                await QueryTimeout.RunAsync(
+                    timeout,
+                    async ct =>
+                    {
+                        await metrics.ExplainNoneAsync(metric, cursor, end, ct);
+                        return true;
+                    },
+                    cancellationToken);
+            }
+            catch (QueryTimeoutException)
+            {
             }
         }
 
@@ -350,6 +381,31 @@ public static class AnomalyHistory
 
     private static DateTimeOffset Ceiling(DateTimeOffset at, TimeSpan window) => Floor(at, window) is var floor && floor < at ? floor + window : floor;
 
+    // A history's metric reads, noting whether a list of the metric (each range's, as MetricQueries.RunAsync reads it before
+    // the query, as the caller) found a point; the rest passes through, the caller's checks too.
+    private sealed class Listed(IMetricQuery inner) : IMetricQuery
+    {
+        public bool Found { get; private set; }
+
+        public async Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default)
+        {
+            var found = await inner.ListMetricsAsync(query, cancellationToken);
+            Found |= found.Count > 0;
+            return found;
+        }
+
+        public Task<MetricAttributes> ListMetricAttributesAsync(MetricAttributeQuery query, CancellationToken cancellationToken = default) =>
+            inner.ListMetricAttributesAsync(query, cancellationToken);
+
+        public Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default) =>
+            inner.QueryMetricAsync(aggregation, cancellationToken);
+
+        public Task CheckAsync(MetricQuery query, CancellationToken cancellationToken = default) => inner.CheckAsync(query, cancellationToken);
+
+        public Task ExplainNoneAsync(MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default) =>
+            inner.ExplainNoneAsync(query, from, to, cancellationToken);
+    }
+
     // One query of buckets: the rule's query grouped by time(window) first (so rows come oldest first), then its groups.
     private static Task<AggregateResult> RunAsync(
         IEventQuery events, IMetricQuery metrics, AnomalyQuery query, TimeSpan window, DateTimeOffset from, DateTimeOffset to, DateTimeOffset now,
@@ -361,8 +417,14 @@ public static class AnomalyHistory
             return events.AggregateAsync(new EventAggregation { Query = bucketed, From = from, To = to, Now = now, Limit = limit }, cancellationToken);
         }
 
+        // A range in which a caller whose metric filter reads the time may read only cumulative points it leaves out (#433)
+        // is none there for them, read on as any range without data is, so how the rest is read (and whether older deltas
+        // they may read are reached) depends only on what they may read; nor is the range's time spent finding out why
+        // (council r6). A history with nothing read says why (ReadAsync), as the rule's evaluations do; refusing a range here
+        // would keep a metric with delta and cumulative series from ever learning.
         var metric = query.Metric!;
-        return metrics.RunAsync(metric with { GroupBy = [new TimeBucket(window, metric.Span), .. metric.GroupBy] }, from, to, now, limit, cancellationToken);
+        return metrics.RunAsync(
+            metric with { GroupBy = [new TimeBucket(window, metric.Span), .. metric.GroupBy] }, from, to, now, limit, cancellationToken, explainNone: false);
     }
 
     // Adds a query's rows to their series, keeping at most `keep`: from the first range read (none kept yet), the groups

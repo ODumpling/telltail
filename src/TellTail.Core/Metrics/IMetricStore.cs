@@ -34,6 +34,14 @@ public interface IMetricQuery
     /// looked up (<see cref="MetricQueries.RunAsync"/>): nothing to refuse but for a caller an access policy restricts.
     /// </summary>
     Task CheckAsync(MetricQuery query, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    /// <summary>
+    /// Refuses <paramref name="query"/>, which found no data point in the range, when that is because of what the caller
+    /// may read rather than because there are none (<see cref="MetricQueries.RunAsync"/>): nothing to refuse but for a
+    /// caller an access policy restricts.
+    /// </summary>
+    Task ExplainNoneAsync(MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
 }
 
 /// <summary>One metric: its name and type, and what its newest points say about it.</summary>

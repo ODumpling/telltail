@@ -141,6 +141,8 @@ public static class TqlTree
         ValueComparison v => [v.Left, v.Right],
         HasPredicate h => [h.Property],
         AttributesAbsent a => a.KeyProperties,
+        WholeInterval w => [w.Condition],
+        CumulativePoint => [],
         ArrayMatch m => [m.Array, m.Condition],
         TextTest t => [t.Text, t.Affix],
         ElementProperty e => [e.Array],

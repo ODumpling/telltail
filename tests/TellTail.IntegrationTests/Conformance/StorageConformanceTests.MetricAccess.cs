@@ -765,4 +765,386 @@ public abstract partial class StorageConformanceTests<TBackend>
             Point("web.only", MetricType.Gauge, 0, "web", Resource("web", "eu"), Attributes(("route", "/web"))) with { Value = 1 },
         ];
     }
+
+    // #433: metric filters that read the time. B is noon UTC on Thursday 2026-12-03; every point the filters leave out holds
+    // a value no sum of the allowed ones makes (a power of ten of its own), so any of it showing up shows in the result.
+    private static readonly DateTimeOffset B = DateTimeOffset.Parse("2026-12-03T12:00:00Z", CultureInfo.InvariantCulture);
+
+    private const string Before = "tenant = 'a' and @Timestamp < '2026-12-03T12:00:00Z'";
+
+    private static AccessScope TimeScope(params string[] metricFilters) =>
+        AccessScope.Of([.. metricFilters.Select((f, i) => new AccessRule(i + 1, $"P{i}", "Tenant = 'a'", [], f))]);
+
+    private static Task<string> RunTimeAsync(IMetricQuery metrics, string query) => RunMetricAsync(metrics, query, B.AddDays(-2), B.AddDays(2));
+
+    private static async Task<string> RunMetricAsync(IMetricQuery metrics, string query, DateTimeOffset from, DateTimeOffset to)
+    {
+        var result = await metrics.RunAsync(TqlParser.ParseMetric(query), from, to, to, 100, Ct);
+        return string.Join("; ", result.Rows.Select(r => string.Join(" ", r.Select(c => c switch
+        {
+            null => "null",
+            DateTimeOffset t => t.ToUniversalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+            double d => Math.Round(d, 6).ToString(CultureInfo.InvariantCulture),
+            _ => Convert.ToString(c, CultureInfo.InvariantCulture),
+        }))).Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    // Gauges at a time before noon: a's 1 and 2 (not 4000 at noon, 100 after it, b's 10000).
+    [InlineData(Before, "metric sum(temp)", "3")]
+    [InlineData(Before, "metric count(temp)", "2")]
+    [InlineData(Before, "metric avg(temp)", "1.5")]
+    [InlineData(Before, "metric max(temp)", "2")]
+    [InlineData(Before, "metric last(temp)", "2")]
+    // Delta sums whose whole interval is before noon: 1 and 2. Not the one straddling noon (1000), after it (10000), of an
+    // unknown start (50000), zero-width (200000), two hours long (400000), from 12:59:30 (2000000), Wednesday to Friday
+    // (8000000), b's.
+    [InlineData(Before, "metric increase(sent)", "3")]
+    [InlineData(Before, "metric sum(sent)", "3")]
+    [InlineData(Before, "metric count(sent)", "2")]
+    [InlineData(Before, "metric max(sent)", "2")]
+    [InlineData(Before, "metric last(sent)", "2")]
+    [InlineData(Before, "metric rate(sent) group by time(1m)", "11:58:00 0.016667; 11:59:00 0.033333")]
+    // A cutoff inside a bucket: a rate is of the bucket's whole minute, not the part of it the condition allows (council r9).
+    [InlineData("tenant = 'a' and @Timestamp < '2026-12-03T11:59:30Z'", "metric rate(sent) group by time(1m)", "11:58:00 0.016667; 11:59:00 0.033333")]
+    [InlineData(Before, "metric increase(sent) group by tenant", "a 3")]
+    // A delta histogram: the 2 observations (1 to 5) before noon, not the straddling 100 (0.5 to 900) or the later 50.
+    [InlineData(Before, "metric count(wait)", "2")]
+    [InlineData(Before, "metric sum(wait)", "6")]
+    [InlineData(Before, "metric avg(wait)", "3")]
+    [InlineData(Before, "metric max(wait)", "5")]
+    [InlineData(Before, "metric min(wait)", "1")]
+    [InlineData(Before, "metric percentile(wait, 99)", "4.96")]
+    // A name with a delta series and a cumulative one: the delta's 6 only, not the counter's 1000 → 3000.
+    [InlineData(Before, "metric increase(mix)", "6")]
+    // The same set of times written otherwise.
+    [InlineData("tenant = 'a' and not (@Timestamp >= '2026-12-03T12:00:00Z')", "metric increase(sent)", "3")]
+    [InlineData("not (tenant != 'a' or @Timestamp >= '2026-12-03T12:00:00Z')", "metric sum(temp)", "3")]
+    // Not exactly noon: every interval that holds noon is left out (the straddling one, the two-hour one, Wednesday to
+    // Friday), the gauge at noon too.
+    [InlineData("tenant = 'a' and @Timestamp != '2026-12-03T12:00:00Z'", "metric increase(sent)", "2010012")]
+    [InlineData("tenant = 'a' and not (@Timestamp in ['2026-12-03T12:00:00Z', '2026-12-04T12:00:00Z'])", "metric increase(sent)", "2010007")]
+    [InlineData("tenant = 'a' and @Timestamp != '2026-12-03T12:00:00Z'", "metric sum(temp)", "103")]
+    // In a list of instants: a gauge at one; no delta has a zero-length interval of known start.
+    [InlineData("tenant = 'a' and @Timestamp in ['2026-12-03T11:58:00Z', '2026-12-03T12:01:00Z']", "metric sum(temp)", "101")]
+    [InlineData("tenant = 'a' and @Timestamp in ['2026-12-03T11:58:00Z', '2026-12-03T12:01:00Z']", "metric increase(sent)", "")]
+    // Not in hour 12: an interval that touches it is left out, the two-hour one from 11:00 to 13:00 too (both its ends are
+    // allowed); 1, 2 and 4 (13:00:30 to 13:01:30) are counted.
+    [InlineData("tenant = 'a' and hour_of_day(@Timestamp) != 12", "metric increase(sent)", "7")]
+    [InlineData("tenant = 'a' and not (hour_of_day(@Timestamp) = 12)", "metric increase(sent)", "7")]
+    [InlineData("tenant = 'a' and hour_of_day(@Timestamp) != 12", "metric max(wait)", "5")]
+    [InlineData("tenant = 'a' and hour_of_day(@Timestamp) != 12", "metric min(wait)", "1")]
+    // Not on Thursday: only Friday's 5; Wednesday to Friday holds Thursday (both its ends are allowed).
+    [InlineData("tenant = 'a' and day_of_week(@Timestamp) != 4", "metric increase(sent)", "5")]
+    // A day and a microsecond is past the bound, whatever its ends; exactly a day isn't (council r10).
+    [InlineData("day_of_week(@Timestamp) != 4", "metric increase(daily)", "10")]
+    // Branches: a before noon, b from noon (b's straddling 70000 and earlier 800000 aren't).
+    [InlineData("(tenant = 'a' and @Timestamp < '2026-12-03T12:00:00Z') or (tenant = 'b' and @Timestamp >= '2026-12-03T12:00:00Z')", "metric increase(sent)", "303")]
+    [InlineData("(tenant = 'a' and @Timestamp < '2026-12-03T12:00:00Z') or (tenant = 'b' and @Timestamp >= '2026-12-03T12:00:00Z')", "metric increase(sent) group by tenant", "a 3; b 300")]
+    // A branch that holds whatever the time lets a cumulative series through whole: every increase of it.
+    [InlineData("tenant = 'a' and (@Timestamp < '2026-12-03T12:00:00Z' or @Name = 'total')", "metric increase(total)", "507")]
+    [InlineData("tenant = 'a' and (@Timestamp < '2026-12-03T12:00:00Z' or @Name = 'total')", "metric increase(sent)", "3")]
+    // edge (council r1): 11:30 to 12:20 (1), 10:00 to 11:00 (10), 09:00 to a microsecond after 10:00 (100), Wednesday 23:00
+    // to Thursday 01:00 (1000), 12:00 to 12:30 (10000); a sum of unspecified temporality (100000) only whatever the time.
+    // Sent to the 100 ns, stored floored to the microsecond (council r2): 100 ns before 10:00 to 10:30 (1000000), 10:30 to
+    // 100 ns after 11:00 (10000000).
+    // Within an hour across one, both hours allowed: counted; a microsecond over an hour: not.
+    [InlineData("tenant = 'a' and hour_of_day(@Timestamp) >= 9 and hour_of_day(@Timestamp) <= 12", "metric increase(edge)", "11010011")]
+    // Within a day across midnight, both days allowed: counted.
+    [InlineData("tenant = 'a' and day_of_week(@Timestamp) >= 3 and day_of_week(@Timestamp) <= 4", "metric increase(edge)", "11011111")]
+    [InlineData("tenant = 'a' and day_of_week(@Timestamp) = 4", "metric increase(edge)", "11010111")]
+    // > and >= at the start; <= at the end, where a stored end may stand for one up to a microsecond later: 10:00 to
+    // 11:00 isn't let through by <= 11:00, but is by <= a microsecond after it.
+    [InlineData("tenant = 'a' and @Timestamp > '2026-12-03T10:00:00Z'", "metric increase(edge)", "10010001")]
+    [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T10:00:00Z'", "metric increase(edge)", "10010011")]
+    [InlineData("tenant = 'a' and @Timestamp <= '2026-12-03T11:00:00Z'", "metric increase(edge)", "1001100")]
+    [InlineData("tenant = 'a' and @Timestamp <= '2026-12-03T11:00:00.000001Z'", "metric increase(edge)", "11001110")]
+    [InlineData("tenant = 'a' and not (@Timestamp > '2026-12-03T11:00:00Z')", "metric increase(edge)", "1001100")]
+    // = on a gauge: the one at that time.
+    [InlineData("tenant = 'a' and @Timestamp = '2026-12-03T11:59:00Z'", "metric sum(temp)", "2")]
+    // A calendar read inside an if is read at both ends too: only deltas of tenant a from 12:00 on, within an hour.
+    [InlineData("(if hour_of_day(@Timestamp) >= 12 then tenant else 'x') = 'a'", "metric increase(sent)", "2010009")]
+    // An or between conditions is tested branch by branch: 11:59:30 to 12:00:30 is in neither hour whole, so left out;
+    // inside one comparison the or is of the comparison's value, which holds at both ends of that delta (council r9).
+    [InlineData("tenant = 'a' and (hour_of_day(@Timestamp) = 11 or hour_of_day(@Timestamp) = 12)", "metric increase(sent)", "10008")]
+    [InlineData("tenant = 'a' and (if hour_of_day(@Timestamp) = 11 or hour_of_day(@Timestamp) = 12 then 1 else 0) = 1", "metric increase(sent)", "11008")]
+    // Inside an array match too: the delta across noon starts at hour 11, which isn't in hours (council r7).
+    [InlineData("hours[?] = hour_of_day(@Timestamp)", "metric increase(hours)", "10")]
+    public async Task A_time_condition_counts_only_points_it_covers_whole(string metricFilter, string query, string allowed)
+    {
+        var data = await MetricTimeAsync();
+
+        Assert.Equal(allowed, await RunTimeAsync(ScopedMetrics(data, TimeScope(metricFilter)), query));
+        // The same with every value the store can pack packed, times included (council r6).
+        Assert.Equal(allowed, await PackedAsync(() => RunTimeAsync(ScopedMetrics(data, TimeScope(metricFilter)), query)));
+        // Unrestricted, the points it leaves out count: the test data has them to leave out.
+        Assert.NotEqual(allowed, await RunTimeAsync(data.Metrics, query));
+    }
+
+    /// <summary>
+    /// Cumulative sums and histograms aren't let through by a time condition (a point holds everything since its series
+    /// started, and the reset one since a start after noon): a query of one is refused with the reason, not answered with
+    /// nothing, whatever function it asks for.
+    /// </summary>
+    [Theory]
+    [InlineData(Before, "metric increase(total)")]
+    [InlineData(Before, "metric rate(total) group by time(1m)")]
+    [InlineData(Before, "metric last(total)")]
+    [InlineData(Before, "metric sum(total) group by tenant")]
+    [InlineData(Before, "metric percentile(\"wait.total\", 50)")]
+    [InlineData(Before, "metric count(\"wait.total\")")]
+    [InlineData("tenant = 'a' and hour_of_day(@Timestamp) != 12", "metric increase(total)")]
+    [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T12:00:00Z'", "metric increase(total)")]
+    // Any cumulative point at an allowed time, whatever else has the same time (council r2): at 12:01, a cumulative point
+    // and a delta from 11:59, written in either order.
+    [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T12:00:00Z'", "metric increase(\"tie.a\")")]
+    [InlineData("tenant = 'a' and @Timestamp >= '2026-12-03T12:00:00Z'", "metric increase(\"tie.b\")")]
+    // A sum of unspecified temporality is let through only as a cumulative one is, and refused as one (council r2).
+    [InlineData(Before, "metric increase(loose)")]
+    // The caller's own where isn't why: b's total, which a may not read, is refused as a's is.
+    [InlineData(Before, "metric increase(total) where tenant = 'b'")]
+    public async Task A_time_condition_refuses_cumulative_metrics_with_the_reason(string metricFilter, string query)
+    {
+        var data = await MetricTimeAsync();
+
+        var refused = await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunTimeAsync(ScopedMetrics(data, TimeScope(metricFilter)), query));
+        Assert.Equal(AccessScope.CumulativeRefused, refused.Message);
+        await Assert.ThrowsAsync<CumulativeRefusedException>(() => PackedAsync(() => RunTimeAsync(ScopedMetrics(data, TimeScope(metricFilter)), query)));
+        Assert.NotEqual("", await RunTimeAsync(data.Metrics, query));
+    }
+
+    [Fact]
+    public async Task A_time_condition_finding_nothing_but_deltas_it_leaves_out_or_no_points_is_no_data()
+    {
+        var data = await MetricTimeAsync();
+
+        // Deltas that only straddle the times it allows, metrics with no point at an allowed time, and a cumulative
+        // metric at no allowed time: no data, not refused (nothing there tells them apart from no data).
+        Assert.Equal("", await RunMetricAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(sent)", B.AddSeconds(-20), B.AddSeconds(40)));
+        Assert.Equal("", await RunTimeAsync(ScopedMetrics(data, TimeScope("tenant = 'a' and @Timestamp < '2026-12-01T00:00:00Z'")), "metric increase(total)"));
+        Assert.Equal("", await RunTimeAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(\"nothing.here\")"));
+        // A metric with points it lets through isn't refused for a where that matches only its cumulative ones: the check
+        // reads only the name and the range (council r1). Nor is a where on the clock looked at.
+        Assert.Equal("null", await RunTimeAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(mix) where kind = 'cumulative'"));
+        var clock = await Assert.ThrowsAsync<CumulativeRefusedException>(
+            () => RunTimeAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(total) where @Timestamp >= now() - 10m"));
+        Assert.Equal(AccessScope.CumulativeRefused, clock.Message);
+        // The check reads only what the caller may: not a series a hidden name leaves out, nor a tenant another policy does
+        // (council r3), so those are no data, as the same with no point would be.
+        await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunTimeAsync(ScopedMetrics(data, TimeScope(Before)), "metric increase(secretive)"));
+        var hiding = AccessScope.Of([new AccessRule(1, "P", "Tenant = 'a'", ["secret"], Before)]);
+        Assert.Equal("", await RunTimeAsync(ScopedMetrics(data, hiding), "metric increase(secretive)"));
+        Assert.Equal("", await RunTimeAsync(ScopedMetrics(data, TimeScope(Before, "tenant = 'b'")), "metric increase(total)"));
+        // Nor a cumulative point the policies let through whole (a branch that holds whatever the time): refusing for one
+        // ingested since the query found nothing would be wrong (council r3).
+        var whole = ScopedMetrics(data, TimeScope("tenant = 'a' and (@Timestamp < '2026-12-03T12:00:00Z' or @Name = 'total')"));
+        await whole.ExplainNoneAsync(TqlParser.ParseMetric("metric increase(total)"), B.AddDays(-2), B.AddDays(2), Ct);
+        await Assert.ThrowsAsync<CumulativeRefusedException>(
+            () => ScopedMetrics(data, TimeScope(Before)).ExplainNoneAsync(TqlParser.ParseMetric("metric increase(total)"), B.AddDays(-2), B.AddDays(2), Ct));
+        // A filter without a time condition reads cumulative metrics as before (#428).
+        Assert.Equal("507", await RunTimeAsync(ScopedMetrics(data, TimeScope("tenant = 'a'")), "metric increase(total)"));
+    }
+
+    [Fact]
+    public async Task A_time_condition_lists_only_metrics_and_names_of_points_it_covers_whole()
+    {
+        var data = await MetricTimeAsync();
+        var metrics = ScopedMetrics(data, TimeScope(Before));
+        var range = new MetricListQuery { From = B.AddDays(-2), To = B.AddDays(2) };
+
+        // total and wait.total are cumulative; later.only has no point before noon.
+        Assert.Equal(
+            ["edge sum 5", "mix sum 1", "sent sum 2", "temp gauge 2", "wait histogram 1"],
+            (await metrics.ListMetricsAsync(range, Ct)).Select(m => $"{m.Name} {m.Type.ToString().ToLowerInvariant()} {m.Points}"));
+        Assert.Contains("total", (await data.Metrics.ListMetricsAsync(range, Ct)).Select(m => m.Name));
+        // Last seen at the newest point let through, not one left out (council r8).
+        Assert.Equal(B.AddMinutes(-1), Assert.Single(await metrics.ListMetricsAsync(range with { Name = "sent" }, Ct)).LastSeen);
+        Assert.NotEqual(B.AddMinutes(-1), Assert.Single(await data.Metrics.ListMetricsAsync(range with { Name = "sent" }, Ct)).LastSeen);
+
+        // late is an attribute only of a series after noon: not listed, nor a label value.
+        var names = await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("temp", B.AddDays(-2), B.AddDays(2)), Ct);
+        Assert.Equal(["tenant"], names.Attributes);
+        Assert.Contains("late", (await data.Metrics.ListMetricAttributesAsync(new MetricAttributeQuery("temp", B.AddDays(-2), B.AddDays(2)), Ct)).Attributes);
+        Assert.Equal("null 3", await RunTimeAsync(metrics, "metric sum(temp) group by late"));
+        Assert.Equal("11:58:00 1; 11:59:00 2", await RunTimeAsync(metrics, "metric sum(temp) group by time(1m)"));
+        Assert.Empty((await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("later.only", B.AddDays(-2), B.AddDays(2)), Ct)).Attributes);
+    }
+
+    /// <summary>
+    /// A metric's attribute names under a time condition come from deltas it covers whole, sampled after the scope: a
+    /// full sample of newer deltas that straddle its cutoff (their ends allowed, their starts not) shows none of theirs
+    /// (council r10).
+    /// </summary>
+    [Fact]
+    public async Task A_time_conditions_attribute_names_are_sampled_from_deltas_it_covers_whole()
+    {
+        MetricPoint Delta(DateTimeOffset start, DateTimeOffset at, string attribute) => new()
+        {
+            Name = "jobs.sampled",
+            Type = MetricType.Sum,
+            Temporality = MetricTemporalities.Delta,
+            Monotonic = true,
+            Timestamp = at,
+            StartTime = start,
+            Value = 1,
+            Service = "api",
+            Resource = new Dictionary<string, string> { ["service.name"] = "api" },
+            Attributes = Attributes((attribute, "x")),
+            IngestedAt = at,
+        };
+
+        MetricPoint[] points =
+        [
+            Delta(B, B.AddMinutes(1), "visible"),
+            .. Enumerable.Range(0, MetricAttributes.SampleSize).Select(i => Delta(B.AddMinutes(-1), B.AddMinutes(2).AddMilliseconds(i), "excluded")),
+        ];
+        var data = await Backend.DatasetAsync("metric-time-sample", points);
+        var metrics = ScopedMetrics(data, TimeScope("@Timestamp >= '2026-12-03T12:00:00Z'"));
+        var query = new MetricAttributeQuery("jobs.sampled", B.AddHours(-1), B.AddHours(1));
+
+        Assert.Equal(["visible"], (await metrics.ListMetricAttributesAsync(query, Ct)).Attributes);
+        Assert.Equal(["excluded"], (await data.Metrics.ListMetricAttributesAsync(query, Ct)).Attributes);
+    }
+
+    [Fact]
+    public async Task A_time_condition_ands_with_other_policies_and_the_callers_own_where()
+    {
+        var data = await MetricTimeAsync();
+
+        // Two policies: before noon, and not temp.
+        var both = ScopedMetrics(data, TimeScope(Before, "@Name != 'temp'"));
+        Assert.Equal("", await RunTimeAsync(both, "metric sum(temp)"));
+        Assert.Equal("3", await RunTimeAsync(both, "metric increase(sent)"));
+        // One policy's branch that lets total through whatever the time doesn't let it through another's time condition
+        // (council r4): it isn't listed, and a query of it is refused.
+        var noon = ScopedMetrics(data, TimeScope(
+            "tenant = 'a' and (@Name = 'total' or @Timestamp < '2026-12-03T12:00:00Z')", "@Timestamp >= '2026-12-03T12:00:00Z'"));
+        Assert.DoesNotContain("total", (await noon.ListMetricsAsync(new MetricListQuery { From = B.AddDays(-2), To = B.AddDays(2) }, Ct)).Select(m => m.Name));
+        Assert.Equal(AccessScope.CumulativeRefused, (await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunTimeAsync(noon, "metric increase(total)"))).Message);
+        // The caller's own or (on the time too) can't widen it.
+        var before = ScopedMetrics(data, TimeScope(Before));
+        Assert.Equal("3", await RunTimeAsync(before, "metric increase(sent) where @Timestamp >= '2026-12-03T12:00:00Z' or tenant = 'a' or tenant = 'b'"));
+        Assert.Equal("null", await RunTimeAsync(before, "metric increase(sent) where @Timestamp >= '2026-12-03T12:00:00Z'"));
+        Assert.Equal("1", await RunTimeAsync(before, "metric increase(sent) where hour_of_day(@Timestamp) = 11 and @Timestamp < '2026-12-03T11:58:30Z'"));
+    }
+
+    // Points before noon sealed, the rest hot.
+    private Task<Dataset> MetricTimeAsync()
+    {
+        var points = MetricTimePoints();
+        return Backend.DatasetAsync("metric-time", points.Where(p => p.Timestamp < B).ToArray(), points.Where(p => p.Timestamp >= B).ToArray());
+    }
+
+    private static MetricPoint[] MetricTimePoints()
+    {
+        DateTimeOffset At(string time) => DateTimeOffset.Parse(time.Length <= 8 ? $"2026-12-03T{time}Z" : time, CultureInfo.InvariantCulture);
+
+        MetricPoint Point(string name, MetricType type, string temporality, string start, string time, string tenant, params (string Key, object Value)[] attributes) => new()
+        {
+            Name = name,
+            Unit = "1",
+            Type = type,
+            Temporality = temporality,
+            Monotonic = type == MetricType.Sum,
+            Timestamp = At(time),
+            StartTime = start == "" ? DateTimeOffset.UnixEpoch : At(start),
+            Service = "api",
+            Environment = "prod",
+            Resource = new Dictionary<string, string> { ["service.name"] = "api" },
+            Attributes = Attributes([("tenant", tenant), .. attributes]),
+            IngestedAt = At(time),
+        };
+
+        MetricPoint Temp(string time, double value, string tenant = "a", params (string Key, object Value)[] attributes) =>
+            Point("temp", MetricType.Gauge, MetricTemporalities.Unspecified, "", time, tenant, attributes) with { Value = value };
+
+        MetricPoint Sent(string start, string time, double value, string tenant = "a") =>
+            Point("sent", MetricType.Sum, MetricTemporalities.Delta, start, time, tenant) with { Value = value };
+
+        MetricPoint Edge(string start, string time, double value) =>
+            Point("edge", MetricType.Sum, MetricTemporalities.Delta, start, time, "a") with { Value = value };
+
+        MetricPoint Total(string start, string time, double value) =>
+            Point("total", MetricType.Sum, MetricTemporalities.Cumulative, start, time, "a") with { Value = value };
+
+        MetricPoint Wait(string name, string temporality, string start, string time, long count, long[] buckets, double sum, double min, double max) =>
+            Point(name, MetricType.Histogram, temporality, start, time, "a") with
+            {
+                Count = count,
+                Sum = sum,
+                Min = min,
+                Max = max,
+                Bounds = [10, 100],
+                BucketCounts = buckets,
+            };
+
+        return
+        [
+            Temp("11:58:00", 1),
+            Temp("11:59:00", 2),
+            Temp("12:00:00", 4000),
+            Temp("12:01:00", 100, "a", ("late", "x")),
+            Temp("11:58:00", 10000, "b"),
+
+            Sent("11:57:00", "11:58:00", 1),
+            Sent("11:58:00", "11:59:00", 2),
+            Sent("11:59:30", "12:00:30", 1000),
+            Sent("12:00:30", "12:01:30", 10000),
+            Sent("", "11:50:00", 50000),
+            Sent("11:55:00", "11:55:00", 200000),
+            Sent("11:00:00", "13:00:00", 400000),
+            Sent("12:59:30", "13:00:30", 2000000),
+            Sent("13:00:30", "13:01:30", 4),
+            Sent("2026-12-02T12:00:00Z", "2026-12-04T12:00:00Z", 8000000),
+            Sent("2026-12-04T12:00:00Z", "2026-12-04T12:01:00Z", 5),
+            Sent("11:57:00", "11:58:00", 800000, "b"),
+            Sent("11:59:30", "12:00:30", 70000, "b"),
+            Sent("12:02:00", "12:03:00", 300, "b"),
+
+            Wait("wait", MetricTemporalities.Delta, "11:58:00", "11:59:00", 2, [2, 0, 0], 6, 1, 5),
+            Wait("wait", MetricTemporalities.Delta, "11:59:30", "12:00:30", 100, [1, 0, 99], 50000, 0.5, 900),
+            Wait("wait", MetricTemporalities.Delta, "12:01:00", "12:02:00", 50, [0, 50, 0], 2500, 20, 90),
+            Wait("wait.total", MetricTemporalities.Cumulative, "11:00:00", "11:58:00", 10, [10, 0, 0], 30, 1, 5),
+            Wait("wait.total", MetricTemporalities.Cumulative, "11:00:00", "12:01:00", 70, [10, 0, 60], 30030, 1, 900),
+
+            // A counter from 11:00, reset after noon (a start at 12:00:40).
+            Total("11:00:00", "11:58:00", 100),
+            Total("11:00:00", "11:59:00", 110),
+            Total("11:00:00", "12:01:00", 500),
+            Total("12:00:40", "12:02:00", 7),
+            Point("total", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:58:00", "b") with { Value = 0 },
+            Point("total", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:59:00", "b") with { Value = 90000000 },
+
+            Point("loose", MetricType.Sum, MetricTemporalities.Unspecified, "11:10:00", "11:20:00", "a") with { Value = 3 },
+            Point("secretive", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:59:00", "a", ("secret", "x")) with { Value = 5 },
+            Point("tie.a", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "12:01:00", "a") with { Value = 10 },
+            Point("tie.a", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },
+            Point("tie.b", MetricType.Sum, MetricTemporalities.Delta, "11:59:00", "12:01:00", "a", ("kind", "delta")) with { Value = 1 },
+            Point("tie.b", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "12:01:00", "a") with { Value = 10 },
+
+            // A day's bound (council r10): Wednesday's last microsecond to Friday, all of Thursday between ends of other
+            // days; and Friday to Saturday, exactly a day.
+            Point("daily", MetricType.Sum, MetricTemporalities.Delta, "2026-12-02T23:59:59.999999Z", "2026-12-04T00:00:00Z", "c") with { Value = 1 },
+            Point("daily", MetricType.Sum, MetricTemporalities.Delta, "2026-12-04T00:00:00Z", "2026-12-05T00:00:00Z", "c") with { Value = 10 },
+
+            // An hour read inside an array match (council r7): of hours = [12], a delta across noon and one after it.
+            Point("hours", MetricType.Sum, MetricTemporalities.Delta, "11:59:30", "12:00:30", "c", ("hours", new[] { 12 })) with { Value = 1 },
+            Point("hours", MetricType.Sum, MetricTemporalities.Delta, "12:00:30", "12:01:00", "c", ("hours", new[] { 12 })) with { Value = 10 },
+
+            Edge("11:30:00", "12:20:00", 1),
+            Edge("10:00:00", "11:00:00", 10),
+            Edge("09:00:00", "2026-12-03T10:00:00.000001Z", 100),
+            Edge("2026-12-02T23:00:00Z", "01:00:00", 1000),
+            Edge("12:00:00", "12:30:00", 10000),
+            Edge("2026-12-03T09:59:59.9999999Z", "10:30:00", 1000000),
+            Edge("10:30:00", "2026-12-03T11:00:00.0000001Z", 10000000),
+            Point("edge", MetricType.Sum, MetricTemporalities.Unspecified, "11:10:00", "11:20:00", "a", ("kind", "unspecified")) with { Value = 100000 },
+
+            Point("mix", MetricType.Sum, MetricTemporalities.Delta, "11:58:00", "11:59:00", "a", ("kind", "delta")) with { Value = 6 },
+            Point("mix", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:58:00", "a", ("kind", "cumulative")) with { Value = 1000 },
+            Point("mix", MetricType.Sum, MetricTemporalities.Cumulative, "11:00:00", "11:59:00", "a", ("kind", "cumulative")) with { Value = 3000 },
+
+            Temp("12:05:00", 1, "a") with { Name = "later.only", Attributes = Attributes(("tenant", "a"), ("after", "x")) },
+        ];
+    }
 }

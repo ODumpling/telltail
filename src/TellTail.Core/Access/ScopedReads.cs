@@ -214,7 +214,9 @@ public sealed class ScopedTraceQuery(ITraceQuery inner, IAccessScopeSource sourc
 /// Metrics through a caller's <see cref="AccessScope"/> (#399, #428): narrowed by what its policies let through of data
 /// points (<see cref="AccessScope.SeriesFilter"/>: a policy's metric filter, else its row filter when that reads only
 /// service, environment and resource attributes), refused when a row filter reads anything else and its policy has no
-/// metric filter. The series carrying a hidden attribute or resource attribute are left out
+/// metric filter. A metric filter that reads the time (#433) lets through only the points whose whole interval it allows
+/// (<see cref="WholeInterval"/>), and a query that finds none because its metric's are cumulative is refused with the
+/// reason (<see cref="ExplainNoneAsync"/>). The series carrying a hidden attribute or resource attribute are left out
 /// (<see cref="AccessScope.HiddenSeries"/>), a query reading one is refused, and hidden names are never listed. The
 /// stores apply the scope to the points read, before anything else of the query (<see cref="MetricListQuery.Scope"/>,
 /// <see cref="MetricAttributeQuery.Scope"/>, the query's <c>where</c>).
@@ -271,6 +273,53 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
     {
         ArgumentNullException.ThrowIfNull(query);
         Check(await source.GetAsync(cancellationToken), query);
+    }
+
+    /// <summary>
+    /// For a caller whose policies' metric filters read the time (#433), refuses with
+    /// <see cref="AccessScope.CumulativeRefused"/> a query whose metric has no point they may read in the range, when it has
+    /// cumulative points at times those filters allow (<see cref="AccessScope.RestrictMetricsAtTheirTime"/>): such points
+    /// hold what happened before their time, so none is let through, but that isn't "no data".
+    /// </summary>
+    /// <remarks>
+    /// Only the metric's name and the range are looked at, not the query's own conditions: so all it tells is whether the
+    /// name has cumulative points at times the caller may see, and it reads no clock (a condition's <c>now()</c>). One more
+    /// list of the name, run only when the query found nothing.
+    /// </remarks>
+    /// <exception cref="AccessDeniedException">So.</exception>
+    public async Task ExplainNoneAsync(MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        var caller = await source.GetAsync(cancellationToken);
+        if (!caller.IsRestricted || !caller.SeriesReadsTime)
+        {
+            return;
+        }
+
+        Check(caller, query);
+        // Read as the caller's other reads are (#430: no archived segments, unless the archive lets restricted reads have them).
+        using var restricted = RestrictedReads.Enter();
+        // Any cumulative point (or sum or histogram of unspecified temporality, let through only as one), not the newest
+        // point's temporality: a list picks that among points of one time as it finds them, so two of the same time, one
+        // cumulative, would answer either way; and a delta it can't let through would tell when its interval ends.
+        // And only one the policies don't let through (as when a branch lets its whole series through whatever the time):
+        // else a point ingested since the query found nothing, or one a time-free branch allows, would be refused for.
+        var cumulative = new AndPredicate(new CumulativePoint(default), new NotPredicate(caller.RestrictMetrics(null)!, default), default);
+        var allowed = caller.RestrictMetricsAtTheirTime();
+        var there = await inner.ListMetricsAsync(
+            new MetricListQuery
+            {
+                Name = query.Metric,
+                From = from,
+                To = to,
+                Scope = allowed is null ? cumulative : new AndPredicate(allowed, cumulative, allowed.Span),
+                Limit = 1,
+            },
+            cancellationToken);
+        if (there.Count > 0)
+        {
+            throw new CumulativeRefusedException();
+        }
     }
 
     private static void Check(AccessScope caller, MetricQuery query)

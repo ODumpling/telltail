@@ -207,7 +207,7 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var source = await MetricSourceAsync(
-            connection, "name, timestamp, attributes, resource" + (query.Scope is null ? "" : ", service, environment"), from, to, cancellationToken);
+            connection, "name, timestamp, attributes, resource" + (query.Scope is null ? "" : ", service, environment, start_time, type, temporality"), from, to, cancellationToken);
         await using var command = connection.CreateCommand();
         var conditions = TimeConditions(from, to);
         conditions.Add("name = $name");
@@ -341,8 +341,9 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
         return [$"({translated.Sql})"];
     }
 
-    // The columns a scope may read besides those a list reads: service, environment, attributes and resource.
-    private static string MetricScopeColumns(Predicate? scope) => scope is null ? "" : ", service, environment, attributes, resource";
+    // The columns a scope may read besides those a list reads: service, environment, attributes and resource, and a time
+    // condition's start time (WholeInterval, #433: with the type, temporality and timestamp a list reads already).
+    private static string MetricScopeColumns(Predicate? scope) => scope is null ? "" : ", service, environment, attributes, resource, start_time";
 
     private static List<string> TimeConditions(DateTimeOffset? from, DateTimeOffset? to)
     {

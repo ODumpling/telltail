@@ -154,6 +154,21 @@ public sealed class ClickHouseTranslatorTests
 
     // Absent keys (an access scope's hidden attributes, #431): one test of the object's keys, each key bound whole.
     [Fact]
+    public void A_whole_interval_tests_a_points_interval()
+    {
+        // The interval's length in nanoseconds (DateTime64(9) columns); <= at the end as < (a stored end may be up to a
+        // microsecond early).
+        var whole = new WholeInterval(TqlParser.Parse("@Timestamp <= '2026-12-03T11:00:00Z' or hour_of_day(@Timestamp) != 12", TqlTarget.Metrics), default);
+        var result = SqlTranslator.Translate(whole, ClickHouseDialect.Instance, target: TqlTarget.Metrics);
+
+        Assert.Equal(
+            "((type = {tql0:String} AND ((timestamp <= {tql3:DateTime64(9, 'UTC')}) OR (NOT coalesce(toFloat64(toHour(timestamp)) = toFloat64({tql4:String}), false)))) OR (type <> {tql0:String} AND temporality = {tql1:String} AND start_time > {tql2:DateTime64(9, 'UTC')} AND start_time < timestamp AND (((timestamp < {tql3:DateTime64(9, 'UTC')}) AND (start_time <= {tql3:DateTime64(9, 'UTC')})) OR ((NOT coalesce(toFloat64(toHour(timestamp)) = toFloat64({tql4:String}), false)) AND (NOT coalesce(toFloat64(toHour(start_time)) = toFloat64({tql4:String}), false)) AND (toUnixTimestamp64Nano(timestamp) - toUnixTimestamp64Nano(start_time) <= 3600000000000)))) OR (false OR false))",
+            result.Sql);
+        Assert.Equal(["Gauge", "Delta", DateTimeOffset.UnixEpoch, DateTimeOffset.Parse("2026-12-03T11:00:00Z", System.Globalization.CultureInfo.InvariantCulture)], result.Parameters.Select(p => p.Value).Take(4));
+        Assert.Equal("(toUnixTimestamp64Nano(b) - toUnixTimestamp64Nano(a) <= 3600000000000)", ClickHouseDialect.Instance.IntervalAtMost("a", "b", TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
     public void Absent_attribute_keys_test_the_set_of_keys_once()
     {
         var result = SqlTranslator.Translate(new AttributesAbsent(["email", "user.email", "it's"], default), ClickHouseDialect.Instance, target: TqlTarget.Metrics);

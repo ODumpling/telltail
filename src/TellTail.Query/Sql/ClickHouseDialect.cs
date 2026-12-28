@@ -502,6 +502,11 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public SqlFragment EndsWith(SqlFragment text, SqlFragment suffix) => $"endsWith({text}, {suffix})";
 
+    // In nanoseconds, the precision of the metric points' DateTime64(9) columns: microseconds, each rounded down, could make
+    // a span a little over the length come out at it.
+    public string IntervalAtMost(string start, string end, TimeSpan length) =>
+        $"(toUnixTimestamp64Nano({end}) - toUnixTimestamp64Nano({start}) <= {(length.Ticks * 100).ToString(CultureInfo.InvariantCulture)})";
+
     // The timestamp column is in UTC.
     public string HourOfDay(string timestamp) => $"toFloat64(toHour({timestamp}))";
 
