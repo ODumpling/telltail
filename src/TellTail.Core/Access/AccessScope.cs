@@ -72,9 +72,13 @@ public sealed class AccessScope
         }
 
         // Parsed for data points, it must still read only what it read for events: never a property of another meaning.
-        return filter is not null && filter.Properties().All(r => r.Property
-            is ResourceProperty
-            or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment }) ? filter : null;
+        // Nor a function of the time, whatever it is written with: hour_of_day and day_of_week read the timestamp column
+        // (today they must name @Timestamp, which the properties catch; this holds should one ever not).
+        return filter is not null
+            && filter.Properties().All(r => r.Property is ResourceProperty or BuiltInProperty { Field: BuiltIn.Service or BuiltIn.Environment })
+            && !filter.Nodes().Any(n => n is FunctionCall { Function: TqlFunction.HourOfDay or TqlFunction.DayOfWeek })
+            ? filter
+            : null;
     }
 
     // For each hidden attribute, the key is absent: not has(key) (false for a value of any type, one typeof doesn't name
@@ -183,7 +187,9 @@ public sealed class AccessScope
     /// is never taken between a point it allows and one it doesn't. Null when a filter reads anything else (an attribute,
     /// which a data point may have of another meaning; <c>@Timestamp</c>, as a cumulative point holds what happened
     /// before it), or doesn't parse for data points, or there is none: then a scope that <see cref="FiltersRows"/> refuses
-    /// metrics (<see cref="AccessNeed.Series"/>).
+    /// metrics (<see cref="AccessNeed.Series"/>). A function that reads a column without naming it would get past the
+    /// properties, so <c>hour_of_day</c> and <c>day_of_week</c> (the timestamp) are refused here whatever they name; a
+    /// new function that reads a column of its own must be too.
     /// </summary>
     public Predicate? SeriesFilter { get; }
 

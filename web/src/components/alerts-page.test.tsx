@@ -334,7 +334,7 @@ describe('Alerts', () => {
       })
     const filtered = 'Metric rules aren’t available to you: an access policy filters on more than where data was sent from'
     // A policy that can't be applied says why instead, as the server does.
-    const broken = 'Metric rules aren’t available to you: The access policy “P” can’t be applied.'
+    const broken = 'The access policy “P” can’t be applied.'
     for (const [refused, problem, denied, shown] of [
       [['metrics'], null, filtered, true],
       [['metrics'], 'The access policy “P” can’t be applied.', broken, true],

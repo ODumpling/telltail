@@ -53,9 +53,9 @@ const rowFiltered: NamedRead[] = ['profiles', 'httpChecks', 'storage', 'metrics'
 
 /**
  * A Viewer whose access policies filter rows (or only hide attributes), and the reads the server says they refuse: by
- * default, as it would say with nothing else hidden.
+ * default, as it would say with nothing else hidden (storage totals to any restricted caller).
  */
-const restricted = (filtersRows: boolean, refused: NamedRead[] = filtersRows ? rowFiltered : []) => () =>
+const restricted = (filtersRows: boolean, refused: NamedRead[] = filtersRows ? rowFiltered : ['storage']) => () =>
   Response.json({
     enabled: true,
     setupRequired: false,
@@ -314,7 +314,7 @@ describe('Access policies for a restricted user', () => {
   })
 
   it('hide and explain what a hidden attribute is made into', async () => {
-    stubApi({}, restricted(false, ['serviceMap']))
+    stubApi({}, restricted(false, ['serviceMap', 'storage']))
 
     renderApp('/service-map')
 
@@ -356,9 +356,9 @@ describe('Access policies for a restricted user', () => {
     // Each page, and a user it refuses the linked page to: error groups and the service map narrow by a row filter, and
     // are refused only when a policy hides an attribute they are made from.
     const pages: [string, () => Promise<HTMLElement>, () => Response][] = [
-      [`/events?event=${id}`, () => screen.findByText('System.Exception: boom'), restricted(false, ['errors'])],
+      [`/events?event=${id}`, () => screen.findByText('System.Exception: boom'), restricted(false, ['errors', 'storage'])],
       [`/traces/${traceId}`, () => screen.findByRole('complementary', { name: 'Span details' }), restricted(true)],
-      ['/traces?range=1h', () => screen.findByRole('heading', { name: 'Traces' }), restricted(false, ['serviceMap'])],
+      ['/traces?range=1h', () => screen.findByRole('heading', { name: 'Traces' }), restricted(false, ['serviceMap', 'storage'])],
     ]
 
     for (const [path, ready, refused] of pages) {
