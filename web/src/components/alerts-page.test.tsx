@@ -1013,6 +1013,21 @@ describe('Alerts', () => {
     ).toBeInTheDocument()
   })
 
+  it('says why a baseline couldn’t be learned, and not what it would need', async () => {
+    const actor = userEvent.setup()
+    const error = 'Anomaly rules learn from at least 2 days of history, but rules read under access policies read only 1d. An Admin can turn on Storage:Archive:RestrictedReads.'
+    stubApi('Viewer', {
+      'GET /api/alerts': () => Response.json([rule({ window: '1h', anomaly: anomaly({ status: 'error', error, series: 0, ready: 0 }) })]),
+      'GET /api/alerts/1/history': () => Response.json(history),
+      'GET /api/alerts/1/anomaly?days=3': () => Response.json(chart({ status: 'error', message: error })),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'Error spike' }))
+    expect(await screen.findByText(`Couldn’t learn it: ${error}`)).toBeInTheDocument()
+    expect(screen.queryByText(/Needs .* of history to fire/)).not.toBeInTheDocument()
+  })
+
   it('says why the baseline chart can’t be drawn when the rule’s signals have grown too large', async () => {
     const actor = userEvent.setup()
     const reason = 'The selected signals and the query are too large to run together: 10,412 terms, at most 10,000.'

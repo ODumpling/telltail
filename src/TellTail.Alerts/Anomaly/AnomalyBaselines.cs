@@ -92,14 +92,20 @@ public sealed partial class AnomalyBaselines(
     /// <summary>This server's <see cref="Lookback(AlertOptions, QueryLimitOptions, StorageOptions, bool)"/>.</summary>
     public TimeSpan Lookback(bool restricted) => Lookback(options.Value, limits.Value, storage.Value, restricted);
 
+    /// <summary>How <see cref="RestrictedUnusableError(bool)"/> starts: a rule whose last refresh failed with it is due again once it no longer holds.</summary>
+    public const string RestrictedUnusable = "Anomaly rules learn from at least 2 days of history, but rules read under access policies read only ";
+
     /// <summary>
     /// Why a rule read through <paramref name="scope"/> can't learn: restricted, it reads less than 2 days of history
     /// (<see cref="Usable"/>), as <c>Storage:Archive:After</c> keeps no more local (#430). Null when it can (or when only
     /// <c>Query:MaxRange</c> is too short: a rule isn't saved then).
     /// </summary>
-    public string? RestrictedUnusableError(AccessScope scope) =>
-        scope.IsRestricted && Lookback(restricted: true) is var lookback && !Usable(lookback) && Usable(Lookback())
-            ? $"Anomaly rules learn from at least 2 days of history, but rules read under access policies read only {AlertDuration.Format(lookback)} "
+    public string? RestrictedUnusableError(AccessScope scope) => RestrictedUnusableError(scope.IsRestricted);
+
+    /// <summary><see cref="RestrictedUnusableError(AccessScope)"/> for a rule read through a scope that is <paramref name="restricted"/> or not.</summary>
+    public string? RestrictedUnusableError(bool restricted) =>
+        restricted && Lookback(restricted: true) is var lookback && !Usable(lookback) && Usable(Lookback())
+            ? RestrictedUnusable + $"{AlertDuration.Format(lookback)} "
                 + "(Storage:Archive:After: older data is archived, and left out of their reads). An Admin can turn on Storage:Archive:RestrictedReads, or archive later."
             : null;
 
