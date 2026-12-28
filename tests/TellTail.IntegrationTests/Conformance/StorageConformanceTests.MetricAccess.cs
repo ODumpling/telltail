@@ -73,12 +73,14 @@ public abstract partial class StorageConformanceTests<TBackend>
             ["cpu", "emails.sent", "latency", "nullmail", "requests", "web.only"],
             (await data.Metrics.ListMetricsAsync(range, Ct)).Select(m => m.Name));
 
-        // Names from the allowed points; email (null on nullmail, which has() doesn't see) and host never.
+        // Names from the allowed points; email and host never.
         var requests = await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("requests", MA0.AddHours(-1), MA0.AddHours(1)), Ct);
         Assert.Equal(["route"], requests.Attributes);
         Assert.Equal(["region", "service.name"], requests.Resource);
         var nullmail = await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("nullmail"), Ct);
-        Assert.Equal(["route"], nullmail.Attributes);
+        Assert.Equal(["kind"], nullmail.Attributes);
+        Assert.Equal("2", await RunMetricAsync(metrics, "metric sum(nullmail)"));
+        Assert.Equal("3", await RunMetricAsync(data.Metrics, "metric sum(nullmail)"));
         Assert.Empty((await metrics.ListMetricAttributesAsync(new MetricAttributeQuery("emails.sent"), Ct)).Attributes);
         Assert.Contains("email", (await data.Metrics.ListMetricAttributesAsync(new MetricAttributeQuery("requests"), Ct)).Attributes);
     }
@@ -114,6 +116,10 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("metric count(cpu) group by @Resource.host")]
     [InlineData("metric count(cpu) where @Resource.host = 'h1'")]
     [InlineData("metric count(cpu) where starts_with(email, 'a')")]
+    // Metrics with no allowed series, or none at all: refused all the same, not empty (council r1).
+    [InlineData("metric count(\"emails.sent\") group by email")]
+    [InlineData("metric last(\"nothing.here\") where @Resource.host = 'h1'")]
+    [InlineData("metric increase(cpu) group by email")]
     public async Task Scoped_metric_queries_refuse_reading_hidden_names(string query)
     {
         var data = await MetricAccessAsync();
@@ -267,8 +273,10 @@ public abstract partial class StorageConformanceTests<TBackend>
             Latency(0, 0, [0, 0, 0], "us"),
             Latency(60, 100, [50, 50, 0], "us"),
 
-            // A metric whose only series carries a null email (has() doesn't see it): readable, but the name never shows.
+            // A metric with a series whose email is a JSON null (has() is false for it, but the key is there: left out, council
+            // r1) and one without email at all (allowed).
             Point("nullmail", MetricType.Gauge, 0, "api", Resource("api", "eu"), nullEmail) with { Value = 1 },
+            Point("nullmail", MetricType.Gauge, 0, "api", Resource("api", "eu"), Attributes(("kind", "plain"))) with { Value = 2 },
 
             // Metrics whose only series are outside the scope.
             Point("emails.sent", MetricType.Gauge, 0, "api", Resource("api", "eu"), Attributes(("email", "b@example.com"))) with { Value = 1 },

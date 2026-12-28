@@ -164,7 +164,10 @@ public static partial class SqlTranslator
         ISqlDialect dialect, MetricFunction function, MetricType type, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups,
         IReadOnlyList<string> where, string? inRange, string? started)
     {
-        const string Partition = "series_id";
+        // Service and environment too: redaction re-derives them from a series' resource, so one series id can be stored
+        // with more than one (a dropped deployment.environment.name, a kept deployment.environment). A filter on them (an
+        // access policy's) then keeps or drops whole partitions, never a point whose increase reads one it can't see.
+        const string Partition = "series_id, service, environment";
         var order = type == MetricType.Histogram
             ? "timestamp, ingested_at, start_time, hist_count, hist_sum, bounds, bucket_counts"
             : "timestamp, ingested_at, start_time, value";

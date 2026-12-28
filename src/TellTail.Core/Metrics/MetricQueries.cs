@@ -1,3 +1,4 @@
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Query;
 
@@ -15,6 +16,12 @@ public static class MetricQueries
         this IMetricQuery store, MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, DateTimeOffset now, int limit,
         CancellationToken cancellationToken = default)
     {
+        if (store is ScopedMetricQuery scoped)
+        {
+            // Refused before the metric's type is looked up, not by an empty result or a type error (council r1).
+            await scoped.CheckAsync(query, cancellationToken);
+        }
+
         var metrics = await store.ListMetricsAsync(new MetricListQuery { Name = query.Metric, From = from, To = to }, cancellationToken);
         if (metrics.Count == 0)
         {

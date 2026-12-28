@@ -56,7 +56,7 @@ public sealed partial class AccessControlTests
         var hiding = AccessScope.Of([new AccessRule(1, "No emails", null, ["Email", "@Resource.host.name"])]);
         Assert.Null(hiding.SeriesFilter);
         Assert.True(hiding.Permits(AccessNeed.Series, []));
-        Assert.Equal("((not has(Email)) and (not has(@Resource.host.name)))", hiding.RestrictMetrics(null)!.ToString());
+        Assert.Equal("((typeof(Email) = null) and (not has(@Resource.host.name)))", hiding.RestrictMetrics(null)!.ToString());
         // A policy that can't be applied reads nothing.
         Assert.False(AccessScope.Refused("Sign in again.").Permits(AccessNeed.Series, []));
     }

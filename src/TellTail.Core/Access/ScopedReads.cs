@@ -189,7 +189,7 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
         var caller = await source.GetAsync(cancellationToken);
         var scope = await ScopeAsync(query.Scope, cancellationToken);
         var found = await inner.ListMetricAttributesAsync(query with { Scope = scope }, cancellationToken);
-        // A key whose value is null isn't left out by HiddenSeries (has() is false for it): its name still never shows.
+        // HiddenSeries leaves out the series carrying a hidden key; the names are taken out too, should one slip through.
         return caller.HiddenAttributes.Count == 0 && caller.HiddenResources.Count == 0 ? found : new MetricAttributes(
             [.. found.Attributes.Where(a => !caller.HiddenAttributes.Contains(a))],
             [.. found.Resource.Where(r => !caller.HiddenResources.Contains(r))]);
@@ -204,10 +204,29 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
             return await inner.QueryMetricAsync(aggregation, cancellationToken);
         }
 
-        caller.Demand(AccessNeed.Series);
-        caller.CheckReads(aggregation.Query);
+        Check(caller, aggregation.Query);
         var query = aggregation.Query with { Where = caller.RestrictMetrics(aggregation.Query.Where) };
         return await inner.QueryMetricAsync(aggregation with { Query = query }, cancellationToken);
+    }
+
+    /// <summary>
+    /// Refuses <paramref name=query/> as <see cref="QueryMetricAsync"/> would (metrics refused, or a hidden name read),
+    /// before anything about the metric is looked up: so a refused query never comes back empty or with its metric's type.
+    /// </summary>
+    /// <exception cref="AccessDeniedException">The caller's scope refuses the query.</exception>
+    public async Task CheckAsync(MetricQuery query, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        Check(await source.GetAsync(cancellationToken), query);
+    }
+
+    private static void Check(AccessScope caller, MetricQuery query)
+    {
+        if (caller.IsRestricted)
+        {
+            caller.Demand(AccessNeed.Series);
+            caller.CheckReads(query);
+        }
     }
 
     // A read's scope narrowed to the caller's: refused when their row filter reads more than what is fixed per series.
