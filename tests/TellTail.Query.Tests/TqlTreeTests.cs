@@ -71,4 +71,35 @@ public sealed class TqlTreeTests
         Assert.Equal(3, TqlParser.Parse($"@Message = '{new string('x', 4000)}'").Size());
         Assert.Equal(300 * 4 - 1, TqlParser.Parse(string.Join(" or ", Enumerable.Range(0, 300).Select(i => $"a{i} = {i}"))).Size());
     }
+
+    // Absent keys (#431) read each key as a whole attribute, and print as the per-key tests they stand for, which parse back.
+    [Fact]
+    public void Absent_attribute_keys_read_and_print_as_the_tests_they_stand_for()
+    {
+        var absent = new AttributesAbsent(["email", "user.email"], default);
+
+        Assert.Equal(["email", "user.email"], absent.Properties().Select(r => Assert.IsType<AttributeProperty>(r.Property).Path.Single()).Order(StringComparer.Ordinal));
+        Assert.Equal("(((not has(email)) and (typeof(email) = null)) and ((not has(`user.email`)) and (typeof(`user.email`) = null)))", absent.ToString());
+        Assert.Equal(absent.Expanded().ToString(), TqlParser.Parse(absent.ToString(), TqlTarget.Metrics).ToString());
+
+        // Many keys: and-ed as a balanced tree, so the text nests within the parser's depth limit (a chain of 70 doesn't).
+        var many = new AttributesAbsent([.. Enumerable.Range(0, 70).Select(i => $"k{i}")], default);
+        Assert.Equal(many.Expanded().ToString(), TqlParser.Parse(many.ToString(), TqlTarget.Metrics).ToString());
+    }
+
+    // Equal by its keys' content; a copy of the keys, so a change to the caller's list changes neither what runs nor what is read.
+    [Fact]
+    public void Absent_attribute_keys_compare_by_content_and_copy_their_keys()
+    {
+        string[] keys = ["email", "user.email"];
+        var absent = new AttributesAbsent(keys, default);
+        keys[0] = "other";
+
+        Assert.Equal(new AttributesAbsent(["email", "user.email"], default), absent);
+        Assert.Equal(new AttributesAbsent(["email", "user.email"], default).GetHashCode(), absent.GetHashCode());
+        Assert.NotEqual(new AttributesAbsent(["user.email", "email"], default), absent);
+        Assert.Equal(["email", "user.email"], absent.Keys);
+        Assert.Equal(["email", "user.email"], absent.KeyProperties.Select(p => p.Path.Single()));
+        Assert.Throws<ArgumentException>(() => new AttributesAbsent(["email", null!], default));
+    }
 }
