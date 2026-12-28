@@ -84,6 +84,31 @@ public sealed class AnomalyHistoryAccessTests : IDisposable
         Assert.Equal(await GroupsAsync("plain"), await GroupsAsync("jobs"));
     }
 
+    /// <summary>
+    /// The newest range refused too (its only point a cumulative one left out) is read as none there, so the deltas the
+    /// caller may read further back are learned from (council r5).
+    /// </summary>
+    [Fact]
+    public async Task A_refused_newest_range_doesnt_keep_the_history_from_older_deltas()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await store.AppendAsync(
+        [
+            Jobs("a", MetricTemporalities.Delta, Now.AddHours(-11), Now.AddHours(-10), 4),
+            Jobs("b", MetricTemporalities.Cumulative, Now.AddDays(-4), Now.AddHours(-2), 10),
+        ], Ct);
+        var scope = AccessScope.Of([new AccessRule(1, "This year", null, [], "@Timestamp >= '2026-01-01T00:00:00Z'")]);
+        var metrics = new ScopedMetricQuery(store, new FixedAccessScope(scope));
+        var query = TqlParser.ParseMetric("metric increase(jobs)");
+        await Assert.ThrowsAsync<CumulativeRefusedException>(() => metrics.RunAsync(query, Now.AddHours(-8), Now, Now, 100, Ct));
+
+        var history = await AnomalyHistory.ReadAsync(
+            null!, metrics, new AnomalyQuery(null, query), TimeSpan.FromHours(1), Now.AddDays(-1), Now, Now,
+            queryRows: 8, maxRows: 10_000, seriesCap: 10, totalRows: 100_000, TimeSpan.FromSeconds(30), groupsHint: 1, Ct);
+
+        Assert.Equal([4d], Assert.Single(history.Series).Values.Select(v => v.Value));
+    }
+
     private static MetricPoint Jobs(string service, string temporality, DateTimeOffset start, DateTimeOffset at, double value) => new()
     {
         Name = "jobs",

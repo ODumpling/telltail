@@ -565,7 +565,19 @@ public abstract partial class StorageConformanceTests<TBackend>
             Value = 1,
             Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(n) },
             IngestedAt = t0,
-        }).Append(new MetricPoint { Name = "cpu", Type = MetricType.Gauge, Timestamp = t0.AddSeconds(-1), Value = 1, IngestedAt = t0 }).ToArray();
+        }).Append(new MetricPoint { Name = "cpu", Type = MetricType.Gauge, Timestamp = t0.AddSeconds(-1), Value = 1, IngestedAt = t0 })
+            .Concat(new[] { 1, 2 }.Select(i => new MetricPoint
+            {
+                Name = "jobs",
+                Type = MetricType.Sum,
+                Temporality = MetricTemporalities.Cumulative,
+                Monotonic = true,
+                Timestamp = t0.AddSeconds(i),
+                StartTime = t0.AddHours(-1),
+                Value = i,
+                Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(500) },
+                IngestedAt = t0,
+            })).ToArray();
         var data = await Backend.DatasetAsync("metric-scope-fields", points);
         var filter = $"@Timestamp >= '2026-01-01T00:00:00Z' and ({FourLists()})";
         Assert.True(filter.Length <= TqlParser.MaxLength, $"{filter.Length} characters");
@@ -575,6 +587,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("7", await RunMetricAsync(metrics, "metric count(cpu)", t0.AddMinutes(-1), t0.AddMinutes(1)));
         Assert.Equal(["cpu 7"], (await metrics.ListMetricsAsync(new MetricListQuery { From = t0.AddMinutes(-1), To = t0.AddMinutes(1) }, Ct)).Select(m => $"{m.Name} {m.Points}"));
         Assert.Equal("", await RunMetricAsync(metrics, "metric count(nothing)", t0.AddMinutes(-1), t0.AddMinutes(1)));
+        // A cumulative metric of a value in the lists: refused for it, the check's scope packed too (council r5).
+        await Assert.ThrowsAsync<CumulativeRefusedException>(() => RunMetricAsync(metrics, "metric increase(jobs)", t0.AddMinutes(-1), t0.AddMinutes(1)));
     }
 
     /// <summary>
