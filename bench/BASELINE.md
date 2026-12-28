@@ -279,7 +279,8 @@ hot the table. Both forms run in the same session; each cell is two runs back to
 The key set is faster on every store, width and number of keys, so both stores use it. Per key grows with the
 keys (two JSON reads each); the key set reads the keys once, so it grows with the attributes per point instead (hot
 DuckDB, 6 → 40 attributes: 5 → 220 ms; ClickHouse 30–80 → 130–760 ms, the widest spread run to run). Sealed DuckDB
-stays at ~7 ms: the 500 series' attribute texts repeat, and the Parquet dictionary pages hold each text once. Runs 1–3
+stays at ~7 ms whatever the width or keys, which per key doesn't (an observation, not a measured cause: the 500
+series' attribute texts repeat, likely dictionary-encoded in the Parquet files). Runs 1–3
 (6 attributes, sealed DuckDB and ClickHouse, with `avg(cpu) group by time(5m), route` as well) gave the same
 ratios: 10 keys, DuckDB 1,081–1,311 → 6.3–7.1 ms (count), 1,211–1,314 → 51–52 ms (avg); ClickHouse 762–1,659 → 60–70 ms
 (count), 870–1,216 → 144–217 ms (avg).
