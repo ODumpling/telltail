@@ -62,10 +62,18 @@ public static partial class SqlTranslator
         }
 
         // @Timestamp compared with a time over [start_time, timestamp]: a convex set of times (=, <, <=, >, >=) holds all
-        // through when it holds at both ends; != L when the interval ends before L or starts after it.
-        private SqlFragment Instant(Comparison c) => c.Operator == ComparisonOperator.NotEqual
-            ? $"({Comparison(c with { Operator = ComparisonOperator.LessThan })} OR {AtStart(() => Comparison(c with { Operator = ComparisonOperator.GreaterThan }))})"
-            : $"({Comparison(c)} AND {AtStart(() => Comparison(c))})";
+        // through when it holds at both ends; != L when the interval ends before L or starts after it. Stored times are
+        // floored to the microsecond, so the interval may end up to a microsecond after timestamp: <= L at its end is
+        // timestamp < L (L is to the microsecond, IntervalConditions.Precision). Each other test of a stored end holds for
+        // any time within the microsecond after it too, but = L, which a delta (start_time < timestamp) never meets.
+        private SqlFragment Instant(Comparison c) => c.Operator switch
+        {
+            ComparisonOperator.NotEqual =>
+                $"({Comparison(c with { Operator = ComparisonOperator.LessThan })} OR {AtStart(() => Comparison(c with { Operator = ComparisonOperator.GreaterThan }))})",
+            ComparisonOperator.LessThanOrEqual =>
+                $"({Comparison(c with { Operator = ComparisonOperator.LessThan })} AND {AtStart(() => Comparison(c))})",
+            _ => $"({Comparison(c)} AND {AtStart(() => Comparison(c))})",
+        };
 
         // The condition whatever the time: every atom that reads it is false.
         private SqlFragment Always(Predicate atom, bool negated) =>

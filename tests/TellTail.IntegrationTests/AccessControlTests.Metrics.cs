@@ -320,6 +320,7 @@ public sealed partial class AccessControlTests
             "@Timestamp >= '2026-01-01T00:00:00Z'", "hour_of_day(@Timestamp) < 12", "tenant = 'a' or day_of_week(@Timestamp) = 1",
             "not (@Timestamp in ['2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z']) and @Timestamp != '2026-01-03T00:00:00Z'",
             "(if hour_of_day(@Timestamp) < 12 then tenant else 'x') = 'a'", "tags[?] = 'a' and (day_of_week(@Timestamp) = 1 or day_of_week(@Timestamp) >= 5)",
+            "@Timestamp <= '2026-01-01T00:00:00.000001Z'",
         })
         {
             Assert.True(IntervalConditions.ReadsTime(AccessScope.ParseMetricFilter(time)), time);
@@ -335,6 +336,18 @@ public sealed partial class AccessControlTests
         {
             var refused = Assert.Throws<TqlException>(() => AccessScope.ParseMetricFilter(time));
             Assert.Equal(IntervalConditions.Refused, refused.Message);
+            Assert.Equal(at, refused.Span.Start);
+        }
+
+        // A time finer than the microsecond, which stores keep times to, couldn't be compared with exactly (council r1).
+        foreach (var (time, at) in new[]
+        {
+            ("tenant = 'a' and @Timestamp < '2026-12-03T12:00:00.0000005Z'", 30),
+            ("@Timestamp in ['2026-01-01T00:00:00Z', '2026-01-01T00:00:00.0000001Z']", 39),
+        })
+        {
+            var refused = Assert.Throws<TqlException>(() => AccessScope.ParseMetricFilter(time));
+            Assert.Equal(IntervalConditions.Precision, refused.Message);
             Assert.Equal(at, refused.Span.Start);
         }
 
@@ -359,7 +372,7 @@ public sealed partial class AccessControlTests
         var whole = Assert.IsType<WholeInterval>(Assert.IsType<AndPredicate>(timed.SeriesFilter).Left);
         Assert.Equal(AccessScope.ParseMetricFilter("tenant = 'a' and @Timestamp >= '2026-01-01T00:00:00Z'").ToString(), whole.Condition.ToString());
         Assert.Equal("(@Name = 'cpu')", Assert.IsType<AndPredicate>(timed.SeriesFilter).Right.ToString());
-        Assert.DoesNotContain("whole_interval", timed.RestrictMetricsAtTheirTime(null)!.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("whole_interval", timed.RestrictMetricsAtTheirTime()!.ToString(), StringComparison.Ordinal);
         Assert.Contains("whole_interval", timed.RestrictMetrics(null)!.ToString(), StringComparison.Ordinal);
         // Several policies AND: a metric filter with a filter carried over, and with another metric filter.
         Assert.Equal("((@Service = 'api') and (tenant = 'a'))", Of(("@Service = 'api'", null), ("Tenant = 'b'", "tenant = 'a'")).SeriesFilter!.ToString());
@@ -381,6 +394,9 @@ public sealed partial class AccessControlTests
         // The Admin is told which (council r1); a blank one is none, as the scope reads it.
         Assert.Equal("Its metric filter can't be applied: " + IntervalConditions.Refused, TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = IfTime }));
         Assert.Null(TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "hour_of_day(@Timestamp) < 12" }));
+        Assert.Equal(
+            "Its metric filter can't be applied: " + IntervalConditions.Precision,
+            TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "@Timestamp < '2026-01-01T00:00:00.0000005Z'" }));
         Assert.StartsWith("Its metric filter no longer parses", TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "tenant = " }), StringComparison.Ordinal);
         Assert.Null(TellTail.Data.Access.AccessPolicyService.Problem(new() { Name = "P", MetricFilter = "  " }));
 

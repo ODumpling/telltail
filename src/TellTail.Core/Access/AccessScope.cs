@@ -121,7 +121,7 @@ public sealed class AccessScope
 
     /// <summary>What a metric filter that reads anything not fixed per series, and not the time, is told.</summary>
     public const string MetricFilterReadsMore =
-        "A metric filter can read only what is fixed for a whole series: data-point attributes, @Name, @Service, @Environment, @Resource.<key>, and the time.";
+        "A metric filter can read only what is fixed for a whole series (data-point attributes, @Name, @Service, @Environment, @Resource.<key>) and the time, as a time condition.";
 
     /// <summary>
     /// What a caller is told whose metric query found no point they may read, when there are cumulative ones at times their
@@ -501,20 +501,20 @@ public sealed class AccessScope
     }
 
     /// <summary>
-    /// <paramref name="filter"/> narrowed as <see cref="RestrictMetrics"/> does, but with each policy's metric filter
-    /// tested at a data point's own time, whatever its interval: the points at times the policies allow. Only to tell
+    /// What <see cref="RestrictMetrics"/> lets through, but with each policy's metric filter tested at a data point's own
+    /// time, whatever its interval: the points at times the policies allow. Only to tell
     /// whether a query that found no point the caller may read found none because those points are cumulative
     /// (<see cref="CumulativeRefused"/>): it says nothing of a point but that it is there at an allowed time, and with what
     /// temporality (fixed per series). Never to read what a point holds.
     /// </summary>
-    public Predicate? RestrictMetricsAtTheirTime(Predicate? filter)
+    public Predicate? RestrictMetricsAtTheirTime()
     {
         if (!Permits(AccessNeed.Series, []))
         {
             throw new AccessDeniedException(Problem ?? DeniedMessage);
         }
 
-        return And(And(_seriesAtTheirTime, HiddenSeries), filter);
+        return And(_seriesAtTheirTime, HiddenSeries);
     }
 
     /// <summary>

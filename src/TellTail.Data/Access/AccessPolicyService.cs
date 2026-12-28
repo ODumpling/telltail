@@ -561,7 +561,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time,
             {
                 _ = AccessScope.ParseMetricFilter(policy.MetricFilter);
             }
-            catch (TqlException ex) when (ex.Message is AccessScope.MetricFilterReadsMore or IntervalConditions.Refused)
+            catch (TqlException ex) when (ex.Message is AccessScope.MetricFilterReadsMore or IntervalConditions.Refused or IntervalConditions.Precision)
             {
                 return "Its metric filter can't be applied: " + ex.Message;
             }

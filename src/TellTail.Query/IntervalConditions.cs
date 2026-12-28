@@ -24,12 +24,22 @@ namespace TellTail.Query;
 /// By induction, that is never true unless the filter holds at every instant of <c>[s, e]</c>.
 /// With every instant and calendar atom replaced by <c>false</c> instead, the same form is monotone in its atoms, so true
 /// only when the filter holds whatever the time.
+/// <para>Times are those stored, which the stores floor to the microsecond: a delta's stored <c>[s, e]</c> may stand for one
+/// ending up to a microsecond after <c>e</c> (and starting up to one after <c>s</c>). With the filter's times to the
+/// microsecond (<see cref="Precision"/>), each test above holds for the whole microsecond after a stored end, which stays in
+/// the same UTC hour and day, but <c>e &lt;= L</c>, so that is tested as <c>e &lt; L</c>; <c>e = L</c> never holds with
+/// <c>s &lt; e</c>. A gauge is an instant, taken at its stored time as an event is.</para>
 /// </remarks>
 public static class IntervalConditions
 {
     /// <summary>What a filter reading the time in any other way is told.</summary>
     public const string Refused =
         "A metric filter can read the time only by comparing @Timestamp with a time (@Timestamp >= '2026-06-01T00:00:00Z'), or through hour_of_day(@Timestamp) and day_of_week(@Timestamp): then each data point is tested over its whole interval.";
+
+    /// <summary>What a filter comparing @Timestamp with a time finer than the microsecond is told: stores keep times to the
+    /// microsecond, so the comparison couldn't be made exactly.</summary>
+    public const string Precision =
+        "A metric filter's times can be to the microsecond at most, as data points' times are stored.";
 
     /// <summary>How long an interval a <see cref="TimeRead.Hourly"/> atom is tested over by its ends.</summary>
     public static readonly TimeSpan Hour = TimeSpan.FromHours(1);
@@ -89,9 +99,19 @@ public static class IntervalConditions
         switch (atom)
         {
             case Comparison { Property: BuiltInProperty { Field: BuiltIn.Timestamp } property } c:
-                return c.Value is TimestampLiteral ? TimeRead.Instant : throw new TqlException(Refused, property.Span);
+                return c.Value is TimestampLiteral time ? Exact(time) : throw new TqlException(Refused, property.Span);
             case InList { Property: BuiltInProperty { Field: BuiltIn.Timestamp } property } l:
-                return l.Values.Count > 0 && l.Values.All(v => v is TimestampLiteral) ? TimeRead.Instant : throw new TqlException(Refused, property.Span);
+                if (l.Values.Count == 0 || !l.Values.All(v => v is TimestampLiteral))
+                {
+                    throw new TqlException(Refused, property.Span);
+                }
+
+                foreach (var value in l.Values)
+                {
+                    Exact((TimestampLiteral)value);
+                }
+
+                return TimeRead.Instant;
         }
 
         var (hour, day) = (false, false);
@@ -123,6 +143,11 @@ public static class IntervalConditions
 
         return hour ? TimeRead.Hourly : day ? TimeRead.Daily : TimeRead.None;
     }
+
+    // A time the stores can compare with exactly: they keep times to the microsecond.
+    private static TimeRead Exact(TimestampLiteral time) => time.Value.UtcTicks % TimeSpan.TicksPerMicrosecond == 0
+        ? TimeRead.Instant
+        : throw new TqlException(Precision, time.Span);
 }
 
 /// <summary>How an atom of a metric filter reads the time (<see cref="IntervalConditions.Classify"/>).</summary>

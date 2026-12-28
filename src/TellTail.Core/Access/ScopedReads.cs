@@ -225,10 +225,15 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
 
     /// <summary>
     /// For a caller whose policies' metric filters read the time (#433), refuses with
-    /// <see cref="AccessScope.CumulativeRefused"/> a query that found no point they may read, when the newest point of its
-    /// metric at a time those filters allow (<see cref="AccessScope.RestrictMetricsAtTheirTime"/>) is cumulative: such points
-    /// hold what happened before their time, so none is let through, but that isn't "no data".
+    /// <see cref="AccessScope.CumulativeRefused"/> a query whose metric has no point they may read in the range, when its
+    /// newest point at a time those filters allow (<see cref="AccessScope.RestrictMetricsAtTheirTime"/>) is cumulative: such
+    /// points hold what happened before their time, so none is let through, but that isn't "no data".
     /// </summary>
+    /// <remarks>
+    /// Only the metric's name and the range are looked at, not the query's own conditions: so all it tells is whether the
+    /// name has cumulative points at times the caller may see, and it reads no clock (a condition's <c>now()</c>). One more
+    /// list of the name, run only when the query found nothing.
+    /// </remarks>
     /// <exception cref="AccessDeniedException">So.</exception>
     public async Task ExplainNoneAsync(MetricQuery query, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default)
     {
@@ -241,7 +246,7 @@ public sealed class ScopedMetricQuery(IMetricQuery inner, IAccessScopeSource sou
 
         Check(caller, query);
         var there = await inner.ListMetricsAsync(
-            new MetricListQuery { Name = query.Metric, From = from, To = to, Scope = caller.RestrictMetricsAtTheirTime(query.Where) }, cancellationToken);
+            new MetricListQuery { Name = query.Metric, From = from, To = to, Scope = caller.RestrictMetricsAtTheirTime() }, cancellationToken);
         if (there.MaxBy(m => m.LastSeen) is { Temporality: MetricTemporalities.Cumulative })
         {
             throw new AccessDeniedException(AccessScope.CumulativeRefused);

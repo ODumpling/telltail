@@ -29,16 +29,17 @@ A metric filter can read the time, such as `tenant = 'a' and @Timestamp >= '2026
 | --- | --- |
 | Gauge | its time (a gauge is a sample at that time; OTLP ignores a gauge's start time) |
 | Delta sum or histogram, with a start time before its time | every instant from its start time to its time: a point that straddles a boundary (11:59:30 to 12:00:30 under `@Timestamp < '…T12:00:00Z'`), or a two-hour one from 11:00 to 13:00 under `hour_of_day(@Timestamp) != 12`, is left out whole, never counted at its time |
-| Cumulative sum or histogram, or a delta without a known start | never, unless the metric filter lets its whole series through whatever the time (`tenant = 'a' and (@Timestamp >= '…' or @Name = 'jobs.done')` lets all of `jobs.done` through, with every increase) |
+| Cumulative sum or histogram, a sum of unspecified temporality, or a delta without a known start | never, unless the metric filter lets its whole series through whatever the time (`tenant = 'a' and (@Timestamp >= '…' or @Name = 'jobs.done')` lets all of `jobs.done` through, with every increase) |
 
-The time is read only as `@Timestamp` compared with a time (`=`, `!=`, `<`, `<=`, `>`, `>=`, `in [...]`) or through `hour_of_day(@Timestamp)` and `day_of_week(@Timestamp)`. Saving refuses `@Timestamp` used any other way, such as inside an `if`. Each condition is tested at both ends of the interval, which proves it holds all through:
+The time is read only as `@Timestamp` compared with a time (`=`, `!=`, `<`, `<=`, `>`, `>=`, `in [...]`; a time to the microsecond at most) or through `hour_of_day(@Timestamp)` and `day_of_week(@Timestamp)`. Saving refuses `@Timestamp` used any other way, such as inside an `if`. Each condition is tested at both ends of the interval, which proves it holds all through:
 - A comparison with a time holds on one stretch of time.
 - `!=` holds unless the time is inside the interval.
 - `hour_of_day` is tested only on intervals of at most an hour, and `day_of_week` only on intervals of at most a day, so the interval meets just the hours (days) of its ends.
+- Times are compared as stored, to the microsecond, as an event's are. A delta sent with a finer end may end up to a microsecond after its stored time, so `<=` is tested as `<` at its end: under `@Timestamp <= '…T12:00:00Z'`, a delta ending at exactly noon is left out too.
 
 An `or` is tested branch by branch, so an interval that two branches cover only between them is left out.
 
-What is left out is never read. Every aggregate, `last()`, percentile, group, the metric list and the attribute names come from the points let through: nothing in them is made from a time the condition leaves out. A metric query whose points are all cumulative is refused (`403`) with `Cumulative sums and histograms aren't available to you: …`, not answered with no data. Ask exporters for delta temporality (the OpenTelemetry SDKs have a setting for it) where a time condition should apply to counters and histograms.
+What is left out is never read for what it holds. Every aggregate, `last()`, percentile, group, the metric list and the attribute names come from the points let through: nothing in them is made from a time the condition leaves out. A metric with no point let through in the query's range is refused (`403`) with `Cumulative sums and histograms aren't available to you: …`, not answered with no data, when its newest point at a time the condition allows (tested at the point's time) is cumulative. That check looks at the metric's name and the range only, not at the query's own `where`, and it reads only whether such points are there and their temporality. So a query whose `where` matches only cumulative points of a metric that has points let through finds no data; and where a metric has both delta and cumulative series, a query counts the delta ones only. Ask exporters for delta temporality (the OpenTelemetry SDKs have a setting for it) where a time condition should apply to counters and histograms.
 
 ## Groups
 
