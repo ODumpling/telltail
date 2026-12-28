@@ -74,6 +74,25 @@ public sealed class MetricSeriesIdTests
         Assert.Equal(JoinedHash(point), point.SeriesId);
     }
 
+    // Ids of series that hold a separator, from the length-prefixed form: stored since #438, so they must not change either.
+    public static TheoryData<string, MetricPoint, ulong> PrefixedIds => new()
+    {
+        { "U+0001 in the name", Point(name: "a\u0001b"), 369072790712798434UL },
+        {
+            "U+0001 and U+0002 in the resource, U+0000 in an attribute key",
+            Point(new Dictionary<string, string> { ["k\u0001"] = "v\u0002", ["host.name"] = "web-1" }, Attributes(("x\0", 1), ("route", "/a")), scopeName: "s", scopeVersion: "1"),
+            3701952184762566166UL
+        },
+        { "no resource, an attribute key holding U+0002", Point(attributes: Attributes(("\u0002", "x"))), 17640546692310076454UL },
+    };
+
+    [Theory]
+    [MemberData(nameof(PrefixedIds))]
+    public void A_series_with_separators_keeps_its_length_prefixed_id(string series, MetricPoint point, ulong id)
+    {
+        Assert.True(id == point.SeriesId, $"{series}: {point.SeriesId}");
+    }
+
     // Pairs whose fields joined with the separators read the same (#438): a value running into the next key, a value
     // running into the attributes, a scope name into the version, a name into the scope. The second of the attribute
     // pair holds no separator: its id is the one stored before, and the other one's differs from it.

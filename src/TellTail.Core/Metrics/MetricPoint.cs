@@ -81,11 +81,12 @@ public sealed record MetricPoint
     /// </summary>
     /// <remarks>
     /// The hashed text joins the fields with U+0000, a key and its value with U+0001, and the resource and the attributes
-    /// with U+0002. Those characters can be in a series' own text (OTLP takes them in resource keys and values and in
-    /// attribute keys), and joined text would then not tell two series apart (#438), so a series whose text holds any
-    /// of them is hashed from length-prefixed fields instead, after a leading U+0002. That keeps every other series'
-    /// id as it was stored before, and the two forms never meet: joined text starts with the name, which then holds no
-    /// U+0002. Each form gives every series text of its own.
+    /// with U+0002. Those characters can be in a series' own text (OTLP takes U+0001 and U+0002 in names, scopes and
+    /// resource keys and values, and all three in attribute keys), and joined text would then not tell two series apart
+    /// (#438), so a series whose text holds any of them is hashed from length-prefixed fields instead (lengths in UTF-16
+    /// code units), after a leading U+0002. That keeps every other series' id as it was stored before, and the two forms
+    /// never meet: joined text starts with the name, which then holds no U+0002. Each form gives every series text of
+    /// its own. Both forms' ids are stored, so neither may change (MetricSeriesIdTests pins them).
     /// </remarks>
     public ulong SeriesId
     {
